@@ -1,5 +1,7 @@
 /target
 /dist
+/.worktrees
+/.superpowers
 **/*.rs.bk
 *.pdb
 .DS_Store
