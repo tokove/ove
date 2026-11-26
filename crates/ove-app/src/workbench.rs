@@ -13,7 +13,7 @@ use ove_core::{
     TabId, TabKind, TabManager, TelemetryTracker, WorkspaceLayoutState, classify_search_input,
     fuzzy_search_files, language_from_path,
 };
-use ove_web::{WebSurfaceHost, normalize_address_bar_url};
+use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
 
 use crate::center_stage::render_center_stage;
@@ -33,6 +33,7 @@ pub enum FocusZone {
     Search,
     Editor,
     WebView,
+    AddressBar,
     Terminal(u64),
 }
 
@@ -43,9 +44,43 @@ impl FocusZone {
             Self::Search => "Search".to_string(),
             Self::Editor => "Editor".to_string(),
             Self::WebView => "WebView".to_string(),
+            Self::AddressBar => "AddressBar".to_string(),
             Self::Terminal(id) => format!("Terminal #{id}"),
         }
     }
+}
+
+pub(crate) fn should_refocus_editor(
+    current_epoch: u64,
+    expected_epoch: u64,
+    active_tab_id: Option<TabId>,
+    target_tab_id: TabId,
+    focus_zone: &FocusZone,
+) -> bool {
+    current_epoch == expected_epoch
+        && active_tab_id == Some(target_tab_id)
+        && matches!(focus_zone, FocusZone::Editor)
+}
+
+pub(crate) fn should_sync_address_bar(
+    input_focused: bool,
+    current_input: &str,
+    nav_url: &str,
+) -> bool {
+    !input_focused && !nav_url.is_empty() && current_input != nav_url
+}
+
+pub(crate) fn derive_web_tab_title(document_title: Option<&str>, url: &str) -> String {
+    if let Some(title) = document_title.map(str::trim).filter(|t| !t.is_empty()) {
+        return title.to_string();
+    }
+    url.trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .filter(|h| !h.is_empty())
+        .unwrap_or(url)
+        .to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +105,7 @@ pub struct OveWorkbench {
     pub show_sidebar: bool,
     pub show_terminals: bool,
     pub focus_zone: FocusZone,
+    pub focus_epoch: u64,
     pub active_terminal_id: u64,
 
     // Search & project index
@@ -89,6 +125,7 @@ pub struct OveWorkbench {
     // Unified center stage
     pub tabs: TabManager,
     pub code_editors: HashMap<TabId, Entity<EditorState>>,
+    pub web_lifecycle: Entity<WebLifecycleCoordinator>,
     pub web_hosts: HashMap<TabId, Entity<WebSurfaceHost>>,
     pub web_url_inputs: HashMap<TabId, Entity<InputState>>,
     pub diff_contents: HashMap<TabId, Vec<DiffLine>>,
@@ -143,7 +180,7 @@ impl OveWorkbench {
                 }
                 InputEvent::Focus => {
                     this.release_all_webview_focus(cx);
-                    this.focus_zone = FocusZone::Search;
+                    this.set_focus_zone(FocusZone::Search);
                     cx.notify();
                 }
                 InputEvent::Blur => {}
@@ -179,6 +216,8 @@ impl OveWorkbench {
             }
         }
 
+        let web_lifecycle = cx.new(|_| WebLifecycleCoordinator::new());
+
         let mut this = Self {
             palette: OvePalette::warm_paper(),
             workspace_root: config.workspace_root.clone(),
@@ -188,6 +227,7 @@ impl OveWorkbench {
             show_sidebar: true,
             show_terminals: true,
             focus_zone: FocusZone::Editor,
+            focus_epoch: 0,
             active_terminal_id,
             search_input,
             search_intent: SearchIntent::Empty,
@@ -201,6 +241,7 @@ impl OveWorkbench {
             staged_diff_paths: HashSet::new(),
             tabs: TabManager::new(),
             code_editors: HashMap::new(),
+            web_lifecycle,
             web_hosts: HashMap::new(),
             web_url_inputs: HashMap::new(),
             diff_contents: HashMap::new(),
@@ -238,8 +279,8 @@ impl OveWorkbench {
         this.spawn_background_index();
         this.trigger_git_refresh(cx);
 
-        // 3. Start coalesced 16ms (~60Hz) terminal + background sync timer.
-        this.start_coalesced_sync_loop(cx);
+        // 3. Start coalesced 16ms (~60Hz) terminal + web nav + background sync timer.
+        this.start_coalesced_sync_loop(window, cx);
 
         // 4. Register clean shutdown hook: persist split layout & terminate all terminals on exit.
         let entity_for_close = cx.entity().downgrade();
@@ -344,11 +385,7 @@ impl OveWorkbench {
         }
 
         self.record_recent_file(rel_path);
-        self.sync_webview_visibility(cx);
-        self.focus_zone = FocusZone::Editor;
-        if let Some(editor) = self.code_editors.get(&tab_id) {
-            editor.update(cx, |state, cx| state.focus(window, cx));
-        }
+        self.focus_code_editor_with_epoch_guard(tab_id, window, cx);
         cx.notify();
     }
 
@@ -444,8 +481,10 @@ impl OveWorkbench {
     ) {
         let (tab_id, newly_created) = self.tabs.open_web_tab(url.clone(), display_host.clone());
         if newly_created {
-            // Lazy browser initialization: WebSurfaceHost is ONLY instantiated here on first Web tab!
-            let host = cx.new(|_| WebSurfaceHost::new(url.clone()));
+            // Lazy browser initialization: WebSurfaceHost is ONLY instantiated on Web tab open,
+            // and its in-flight async init task is owned by `self.web_lifecycle`.
+            let host_id = self.web_lifecycle.update(cx, |c, _| c.allocate_host_id());
+            let host = cx.new(|_| WebSurfaceHost::new(host_id, url.clone()));
             let url_input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Enter URL or localhost:3000")
@@ -455,23 +494,33 @@ impl OveWorkbench {
             let sub = cx.subscribe_in(
                 &url_input,
                 window,
-                move |this, state, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
+                move |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => {
                         let raw = state.read(cx).value().to_string();
                         if let Some(normalized) = normalize_address_bar_url(&raw) {
                             this.navigate_web_tab(tab_id, normalized, window, cx);
                         }
                     }
+                    InputEvent::Focus => {
+                        this.release_all_webview_focus(cx);
+                        this.set_focus_zone(FocusZone::AddressBar);
+                        cx.notify();
+                    }
+                    _ => {}
                 },
             );
             self._subscriptions.push(sub);
+
+            let coordinator = self.web_lifecycle.clone();
+            host.update(cx, |h, cx| h.start_init(coordinator, window, cx));
+
             self.web_hosts.insert(tab_id, host);
             self.web_url_inputs.insert(tab_id, url_input);
         }
 
         self.record_recent_web(url, display_host);
         self.sync_webview_visibility(cx);
-        self.focus_zone = FocusZone::WebView;
+        self.set_focus_zone(FocusZone::WebView);
         cx.notify();
     }
 
@@ -492,13 +541,7 @@ impl OveWorkbench {
             && let TabKind::Web(web) = &mut tab.kind
         {
             web.url = url.clone();
-            let host = url
-                .trim_start_matches("http://")
-                .trim_start_matches("https://")
-                .split('/')
-                .next()
-                .unwrap_or(&url)
-                .to_string();
+            let host = derive_web_tab_title(None, &url);
             web.title = host.clone();
             tab.title = host;
         }
@@ -510,7 +553,11 @@ impl OveWorkbench {
             host.update(cx, |h, cx| h.go_back(cx));
             let next = host.read(cx).snapshot().current_url;
             if let Some(input) = self.web_url_inputs.get(&tab_id) {
-                input.update(cx, |s, cx| s.set_value(next, window, cx));
+                let focused = input.read(cx).focus_handle(cx).is_focused(window);
+                let current = input.read(cx).value().to_string();
+                if should_sync_address_bar(focused, &current, &next) {
+                    input.update(cx, |s, cx| s.set_value(next, window, cx));
+                }
             }
         }
         cx.notify();
@@ -521,15 +568,25 @@ impl OveWorkbench {
             host.update(cx, |h, cx| h.go_forward(cx));
             let next = host.read(cx).snapshot().current_url;
             if let Some(input) = self.web_url_inputs.get(&tab_id) {
-                input.update(cx, |s, cx| s.set_value(next, window, cx));
+                let focused = input.read(cx).focus_handle(cx).is_focused(window);
+                let current = input.read(cx).value().to_string();
+                if should_sync_address_bar(focused, &current, &next) {
+                    input.update(cx, |s, cx| s.set_value(next, window, cx));
+                }
             }
         }
         cx.notify();
     }
 
-    pub fn web_reload(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+    pub fn web_reload(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(host) = self.web_hosts.get(&tab_id) {
-            host.update(cx, |h, cx| h.reload(cx));
+            let is_failed = host.read(cx).snapshot().init_error.is_some();
+            if is_failed {
+                let coord = self.web_lifecycle.clone();
+                host.update(cx, |h, cx| h.retry_if_failed(coord, window, cx));
+            } else {
+                host.update(cx, |h, cx| h.reload(cx));
+            }
         }
     }
 
@@ -553,8 +610,9 @@ impl OveWorkbench {
             removed,
         });
         self.diff_contents.insert(tab_id, lines);
+        self.release_all_webview_focus(cx);
         self.sync_webview_visibility(cx);
-        self.focus_zone = FocusZone::Editor;
+        self.set_focus_zone(FocusZone::Editor);
         cx.notify();
     }
 
@@ -631,23 +689,57 @@ impl OveWorkbench {
         cx.notify();
     }
 
+    fn set_focus_zone(&mut self, zone: FocusZone) -> u64 {
+        self.focus_epoch = self.focus_epoch.wrapping_add(1);
+        self.focus_zone = zone;
+        self.focus_epoch
+    }
+
+    fn focus_code_editor_with_epoch_guard(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.release_all_webview_focus(cx);
+        self.sync_webview_visibility(cx);
+        let expected_epoch = self.set_focus_zone(FocusZone::Editor);
+        if let Some(editor) = self.code_editors.get(&tab_id) {
+            editor.update(cx, |s, cx| s.focus(window, cx));
+        }
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if should_refocus_editor(
+                    this.focus_epoch,
+                    expected_epoch,
+                    this.tabs.active_id(),
+                    tab_id,
+                    &this.focus_zone,
+                ) && let Some(editor) = this.code_editors.get(&tab_id)
+                {
+                    editor.update(cx, |s, cx| s.focus(window, cx));
+                }
+            });
+        });
+    }
+
     pub fn activate_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tabs.activate(id) {
             return;
         }
-        self.sync_webview_visibility(cx);
         match self.tabs.active_tab().map(|t| &t.kind) {
             Some(TabKind::Code(_)) => {
-                self.focus_zone = FocusZone::Editor;
-                if let Some(editor) = self.code_editors.get(&id) {
-                    editor.update(cx, |s, cx| s.focus(window, cx));
-                }
+                self.focus_code_editor_with_epoch_guard(id, window, cx);
             }
             Some(TabKind::Web(_)) => {
-                self.focus_zone = FocusZone::WebView;
+                self.sync_webview_visibility(cx);
+                self.set_focus_zone(FocusZone::WebView);
             }
             Some(TabKind::Diff(_)) | None => {
-                self.focus_zone = FocusZone::Editor;
+                self.release_all_webview_focus(cx);
+                self.sync_webview_visibility(cx);
+                self.set_focus_zone(FocusZone::Editor);
             }
         }
         cx.notify();
@@ -655,7 +747,9 @@ impl OveWorkbench {
 
     pub fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(host) = self.web_hosts.remove(&id) {
-            host.update(cx, |h, cx| h.set_visible(false, cx));
+            let (host_id, was_ready) = host.update(cx, |h, cx| (h.host_id(), h.dispose(cx)));
+            self.web_lifecycle
+                .update(cx, |coord, _| coord.retire_host(host_id, was_ready));
         }
         self.web_url_inputs.remove(&id);
         self.code_editors.remove(&id);
@@ -686,13 +780,13 @@ impl OveWorkbench {
         self.left_tab = LeftTab::Search;
         self.release_all_webview_focus(cx);
         self.search_input.update(cx, |s, cx| s.focus(window, cx));
-        self.focus_zone = FocusZone::Search;
+        self.set_focus_zone(FocusZone::Search);
         cx.notify();
     }
 
     pub fn on_editor_focused(&mut self, cx: &mut Context<Self>) {
         self.release_all_webview_focus(cx);
-        self.focus_zone = FocusZone::Editor;
+        self.set_focus_zone(FocusZone::Editor);
         cx.notify();
     }
 
@@ -796,7 +890,7 @@ impl OveWorkbench {
             TerminalPaneEvent::Focused(pane_id) => {
                 self.release_all_webview_focus(cx);
                 self.active_terminal_id = pane_id;
-                self.focus_zone = FocusZone::Terminal(pane_id);
+                self.set_focus_zone(FocusZone::Terminal(pane_id));
                 cx.notify();
             }
             TerminalPaneEvent::SplitRequested { pane_id, axis } => {
@@ -848,7 +942,7 @@ impl OveWorkbench {
             self.show_terminals = true;
             self.release_all_webview_focus(cx);
             window.focus(&focus, cx);
-            self.focus_zone = FocusZone::Terminal(new_id);
+            self.set_focus_zone(FocusZone::Terminal(new_id));
             let _ = self.layout_state.save(&self.layout_state_path);
             cx.notify();
         }
@@ -901,7 +995,7 @@ impl OveWorkbench {
         if let Some(active) = self.terminal_panes.get(&self.active_terminal_id) {
             let focus = active.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
-            self.focus_zone = FocusZone::Terminal(self.active_terminal_id);
+            self.set_focus_zone(FocusZone::Terminal(self.active_terminal_id));
         }
         let _ = self.layout_state.save(&self.layout_state_path);
         cx.notify();
@@ -939,29 +1033,34 @@ impl OveWorkbench {
             .ok();
     }
 
-    fn start_coalesced_sync_loop(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |weak, cx| {
-            let mut tick_count: u64 = 0;
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                tick_count = tick_count.wrapping_add(1);
+    fn start_coalesced_sync_loop(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let mut tick_count: u64 = 0;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                    tick_count = tick_count.wrapping_add(1);
 
-                let alive = weak
-                    .update(cx, |this, cx| {
-                        this.on_sync_tick(tick_count, cx);
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
+                    let alive = cx
+                        .update(|window, cx| {
+                            weak.update(cx, |this, cx| {
+                                this.on_sync_tick(tick_count, window, cx);
+                            })
+                            .is_ok()
+                        })
+                        .unwrap_or(false);
+                    if !alive {
+                        break;
+                    }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
     }
 
-    fn on_sync_tick(&mut self, tick_count: u64, cx: &mut Context<Self>) {
+    fn on_sync_tick(&mut self, tick_count: u64, window: &mut Window, cx: &mut Context<Self>) {
         // 1. Poll coalesced terminal updates (~60Hz cap prevents UI starvation under heavy output).
         let mut any_dirty = false;
         let mut agg_rate: u64 = 0;
@@ -978,6 +1077,38 @@ impl OveWorkbench {
         }
         self.telemetry
             .update_terminal_throughput(agg_rate, 0, agg_coalesced);
+
+        // 1b. Poll dirty native WebView2 navigation/loading/SPA source/history events.
+        let dirty_web_tabs: Vec<(TabId, Entity<WebSurfaceHost>)> = self
+            .web_hosts
+            .iter()
+            .filter_map(|(&tab_id, host)| {
+                host.read(cx)
+                    .take_nav_dirty()
+                    .then(|| (tab_id, host.clone()))
+            })
+            .collect();
+
+        for (tab_id, host) in dirty_web_tabs {
+            let snap = host.read(cx).snapshot();
+            let title = derive_web_tab_title(snap.document_title.as_deref(), &snap.current_url);
+            if let Some(tab) = self.tabs.tab_mut(tab_id)
+                && let TabKind::Web(web) = &mut tab.kind
+            {
+                web.url = snap.current_url.clone();
+                web.title = title.clone();
+                tab.title = title;
+            }
+            if let Some(input) = self.web_url_inputs.get(&tab_id) {
+                let focused = input.read(cx).focus_handle(cx).is_focused(window);
+                let current_val = input.read(cx).value().to_string();
+                if should_sync_address_bar(focused, &current_val, &snap.current_url) {
+                    let next_url = snap.current_url.clone();
+                    input.update(cx, |s, cx| s.set_value(next_url, window, cx));
+                }
+            }
+            any_dirty = true;
+        }
 
         // 2. Consume completed background project index.
         if let Some(index) = self.bg_index_slot.lock().take() {
@@ -1055,9 +1186,14 @@ impl OveWorkbench {
         for pane in self.terminal_panes.values() {
             pane.update(cx, |view, _| view.shutdown());
         }
-        for host in self.web_hosts.values() {
-            host.update(cx, |h, cx| h.set_visible(false, cx));
+        let hosts: Vec<Entity<WebSurfaceHost>> = self.web_hosts.drain().map(|(_, h)| h).collect();
+        for host in hosts {
+            let (host_id, was_ready) = host.update(cx, |h, cx| (h.host_id(), h.dispose(cx)));
+            self.web_lifecycle
+                .update(cx, |coord, _| coord.retire_host(host_id, was_ready));
         }
+        self.web_lifecycle
+            .update(cx, |coord, _| coord.begin_app_shutdown());
     }
 
     fn record_recent_file(&mut self, rel_path: &str) {
@@ -1115,7 +1251,7 @@ impl OveWorkbench {
                 if let Some(pane) = self.terminal_panes.get(&self.active_terminal_id) {
                     let fh = pane.read(cx).focus_handle(cx);
                     window.focus(&fh, cx);
-                    self.focus_zone = FocusZone::Terminal(self.active_terminal_id);
+                    self.set_focus_zone(FocusZone::Terminal(self.active_terminal_id));
                 }
                 cx.notify();
                 cx.stop_propagation();
@@ -1550,4 +1686,65 @@ fn stable_hash(path: &std::path::Path) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+#[cfg(test)]
+mod web_focus_tests {
+    use super::{
+        FocusZone, derive_web_tab_title, should_refocus_editor, should_sync_address_bar,
+    };
+
+    #[::core::prelude::v1::test]
+    fn focus_epoch_guard_respects_subsequent_click_before_deferred_refocus() {
+        assert!(should_refocus_editor(5, 5, Some(2), 2, &FocusZone::Editor));
+        // User clicked a terminal pane before next frame arrived -> epoch advanced & zone changed.
+        assert!(!should_refocus_editor(
+            6,
+            5,
+            Some(2),
+            2,
+            &FocusZone::Terminal(1)
+        ));
+        // User clicked another code tab before next frame arrived -> tab id & epoch changed.
+        assert!(!should_refocus_editor(6, 5, Some(3), 2, &FocusZone::Editor));
+        // User focused address bar or search before next frame arrived -> zone changed.
+        assert!(!should_refocus_editor(
+            6,
+            5,
+            Some(2),
+            2,
+            &FocusZone::AddressBar
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn sync_skips_address_bar_overwrite_while_focused() {
+        assert!(!should_sync_address_bar(
+            true,
+            "http://local",
+            "http://localhost:3000/spa"
+        ));
+        assert!(should_sync_address_bar(
+            false,
+            "http://localhost:3000/",
+            "http://localhost:3000/spa"
+        ));
+        assert!(!should_sync_address_bar(
+            false,
+            "http://localhost:3000/spa",
+            "http://localhost:3000/spa"
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn derive_web_tab_title_prefers_document_title_then_host() {
+        assert_eq!(
+            derive_web_tab_title(Some("Step 2 — SPA"), "http://localhost:3000/spa/view-b"),
+            "Step 2 — SPA"
+        );
+        assert_eq!(
+            derive_web_tab_title(None, "http://localhost:3000/page2"),
+            "localhost:3000"
+        );
+    }
 }

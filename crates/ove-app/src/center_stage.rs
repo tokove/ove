@@ -358,10 +358,16 @@ fn render_web_view(
 
     let can_back = nav_snap.as_ref().is_some_and(|s| s.can_go_back);
     let can_fwd = nav_snap.as_ref().is_some_and(|s| s.can_go_forward);
+    let current_url_for_ext = nav_snap
+        .as_ref()
+        .map(|s| s.current_url.clone())
+        .unwrap_or_else(|| web.url.clone());
     let (status_dot, status_text) = match &nav_snap {
         Some(s) if s.init_error.is_some() => (p.red, "Error"),
-        Some(s) if s.initialized => (p.ok_dot, "200 · WebView2"),
-        _ => (p.ok_dot, "200"),
+        Some(s) if !s.initialized => (p.amber, "Starting…"),
+        Some(s) if s.is_loading => (p.amber, "Loading…"),
+        Some(_) => (p.ok_dot, "200 · WebView2"),
+        None => (p.ok_dot, "200"),
     };
 
     div()
@@ -397,8 +403,8 @@ fn render_web_view(
                 )
                 .child(
                     nav_btn(("web-reload", tab_id), IconName::RotateCw, true, p).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.web_reload(tab_id, cx);
+                        cx.listener(move |this, _, window, cx| {
+                            this.web_reload(tab_id, window, cx);
                         }),
                     ),
                 )
@@ -453,8 +459,8 @@ fn render_web_view(
                 )
                 .child(
                     bar_icon_btn(("web-open-ext", tab_id), IconName::ExternalLink, p).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.web_reload(tab_id, cx);
+                        cx.listener(move |_this, _, _, cx| {
+                            cx.open_url(&current_url_for_ext);
                         }),
                     ),
                 ),
