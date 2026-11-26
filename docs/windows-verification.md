@@ -51,10 +51,16 @@ When packaging or redistributing a Windows Release bundle, include the following
 
 ## 3. Run the First Technical Verification Prototype
 
-Run the helper script, which starts a local interactive HTTP server at `http://127.0.0.1:3000/` and launches `ove.exe` with telemetry logging enabled:
+Run the helper script, which starts a concurrent local HTTP server at `http://localhost:3000/` (serving `/`, `/page2`, `/spa`, and non-blocking 8s `/slow`) and launches `ove.exe` with telemetry logging enabled:
 
 ```powershell
 .\scripts\verify-prototype.ps1 -RepoPath "D:\path\to\your\git-repo"
+```
+
+To keep the concurrent test server running while restarting `ove.exe` multiple times, pass `-ServerOnly`:
+
+```powershell
+.\scripts\verify-prototype.ps1 -ServerOnly
 ```
 
 Or launch directly:
@@ -72,11 +78,16 @@ Or launch directly:
 2. **Unified Search (`Search files or enter a URL`)**
    - Press `Ctrl+P` (or click `Search`). Confirm input starts empty with placeholder `Search files or enter a URL`.
    - Type a filename/path (e.g. `workbench.rs`): confirm instant matches and record `MATCHES` latency (`ms`).
-   - Type `localhost:3000` and press `Enter`: confirm WebView2 lazily initializes on first Web tab open and renders the local test page.
-3. **Code ↔ Web Switching, Focus & Browser Controls**
-   - Click inside the WebView2 page, type in its input field, click links to test `←` Back, `→` Forward, `↻` Reload, and edit the URL bar.
-   - Switch back to the Code tab (`Ctrl+2` or tab click): confirm WebView2 hides cleanly (no z-order bleed) and typing immediately inserts characters into the GPUI Kit editor.
-   - Switch back to the Web tab: confirm page state is preserved without full reload.
+   - Type `localhost:3000` and press `Enter`: confirm WebView2 lazily initializes on first Web tab open in the shared center tab bar without crashing and renders the local test page.
+3. **Codex-Style Web Tabs: Non-Blocking Load, Focus Respect, SPA Sync & Close-While-Loading**
+   - **Non-blocking loading**: Open `localhost:3000/slow` (8s concurrent delay). While it loads (`Loading…`), switch to a Code tab and verify typing and scrolling stay responsive.
+   - **Immediate typing + DOM/scroll state preservation**: On `localhost:3000/`, type into `<input id="probe">`, increment the click counter, and scroll midway down (note the floating `Scroll Y` and `Request #`). Switch to a Code tab: confirm WebView2 hides cleanly (no z-order bleed) and the very first keystroke types directly into the editor without an extra click. Switch back to the Web tab: confirm input value, click count, `Request #`, and scroll offset remain intact without reloading.
+   - **Respect subsequent clicks**: Switch from Web → Code and immediately click a Terminal pane (or Search/address bar): confirm keyboard focus stays where you clicked and the editor does not steal focus back.
+   - **Browser controls & SPA navigation**: Edit the address bar and press `Enter`; navigate to `/page2` (full reload) and `/spa` (click `pushState`, `replaceState`, `#hash` buttons). Confirm the address bar, tab title, loading indicator, and `← Back` / `→ Forward` / `↻ Reload` track WebView2 native events accurately (without reloading `/spa`), and typing in a focused address bar is never overwritten by page navigation events.
+   - **Close while loading, then reopen (both kinds)**:
+     - **Kind A (Component startup / `Pending`)**: Enter `localhost:3000` and immediately close the web tab while `"Initializing WebView2…"` / `Starting…` is still shown, then immediately reopen `localhost:3000` → confirm no crash and clean render.
+     - **Kind B (Network request in flight / `/slow`)**: Open `localhost:3000/slow`, close the tab before the 8s response arrives, then immediately open `localhost:3000/` → confirm `/` loads immediately (concurrent server not blocked) and behaves normally.
+   - **Empirical cleanup check**: After repeated open/close cycles (including Kind A & Kind B) and exiting `ove.exe`, inspect Task Manager / `Get-Process msedgewebview2` to verify WebView2 processes and child surfaces clean up cleanly (only confirm "zero leak" after this real Windows Release check).
 4. **Split Terminals (ConPTY, tmux-style Horizontal & Vertical), Focus, CJK, Resize & `Ctrl+C`**
    - Confirm startup opens with a single PowerShell/ConPTY terminal on the right, and no extra black Windows Console window appears when double-clicking `ove.exe`.
    - Test mixed Chinese + English terminal output (`echo "中文abc测试123"`): verify crisp non-overlapping alignment and accurate cursor positioning.
@@ -103,17 +114,20 @@ Or launch directly:
 | File search latency (`Search` keystroke -> results, ms) | _Pending Windows run_ | Read `last_search_ms` |
 | Typing & scrolling responsiveness (Frame p95, ms) | _Pending Windows run_ | Read `frame_p95_ms` |
 | Dual-terminal continuous output while typing/scrolling/switching tabs | _Pending Windows run_ | Record `p95` + visual stutter check |
-| Web tab switch + focus handoff (`WebView2 <-> Editor <-> Terminal`) | _Pending Windows run_ | Check zero bleed & immediate typing |
+| Web tab switch + focus handoff (`WebView2 <-> Editor <-> Terminal`) | _Pending Windows run_ | Check zero bleed, immediate typing, and click respect |
+| Close-while-loading (`Pending` & `/slow`) + reopen + WebView2 cleanup | _Pending Windows run_ | Verify no crash, instant `/` reopen, and empirical process/resource cleanup |
 
 ## 6. Current Verification Status & Known Open Items
 
 - **Verified on WSL2 Linux (`rustc 1.97.1`, locked offline)**:
   - Workspace compilation & binary build (`cargo check --locked --workspace --offline`, `cargo build --locked --bin ove --offline`)
-  - Full workspace unit & integration tests (`cargo test --locked --workspace --offline`, 14/14 passed):
+  - Full workspace unit & integration tests (`cargo test --locked --workspace --offline`, 23/23 passed):
     - `ove-core` (10/10): search/URL classification, fuzzy ranking, file tree index, line diff, real Git repo non-ASCII (`中文.txt` modify + `HEAD` read / delete / untracked subdir+space / rename with `core.quotepath=true`), single-default & nested tmux split layout JSON persistence, unified tabs + external disk-conflict detection, telemetry tracker
     - `ove-terminal` (3/3): key encoding, wide CJK + ASCII cell-run isolation (no overlap), and real PTY integration test (`alacritty_terminal 0.26` spawning real shell & capturing grid output)
-    - `ove-app` (1/1): `HighlightTheme` JSON deserialization, embedded unmodified upstream `EBGaramond-Regular.otf` (`OTTO`, `316,832` bytes), and 15 custom SVGs
+    - `ove-web` (6/6): `WebLifecycleCoordinator` state machine (late init success after close, late init failure after close, app shutdown teardown, host retirement), `SharedNavState` SPA `SourceChanged` / `HistoryChanged` / `DocumentTitleChanged` / loading dirty-flag tracking
+    - `ove-app` (4/4): `HighlightTheme` JSON deserialization, embedded unmodified upstream `EBGaramond-Regular.otf` (`OTTO`, `316,832` bytes), 15 custom SVGs, `focus_epoch` deferred refocus guard, focused address-bar sync protection, web tab title derivation
 - **Not Yet Executed on Windows 11**:
   - Native Windows `x86_64-pc-windows-msvc` Release binary build (`ove.exe`) via GitHub Actions `.github/workflows/ci.yml` (`windows-release`) or local MSVC toolchain
-  - Real Windows 11 WebView2 child HWND runtime focus/resize/back-forward/z-order verification
+  - Real Windows 11 WebView2 child HWND runtime focus/resize/SPA-events/back-forward/z-order verification
+  - Real Windows 11 Kind A (`Pending` startup) & Kind B (`/slow` request) close-reopen and empirical WebView2 process/resource zero-leak confirmation
   - Real Windows ConPTY + Win32 Job Object orphan-process cleanup & dual-terminal sustained-output stress verification (fill Section 5 table after running on Windows)
