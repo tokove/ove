@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::*;
 use parking_lot::Mutex;
@@ -10,15 +11,140 @@ use parking_lot::Mutex;
 ))]
 use gpui_webview::WebView;
 
+#[cfg(target_os = "windows")]
+use crate::lifecycle::InitResolution;
+use crate::lifecycle::WebLifecycleCoordinator;
+
 /// Latest navigation metadata synchronized from the embedded browser engine.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebNavSnapshot {
     pub current_url: String,
     pub document_title: Option<String>,
     pub initialized: bool,
+    pub is_loading: bool,
     pub init_error: Option<String>,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+}
+
+/// Thread-safe, dirty-flagged navigation state updated directly by native browser
+/// callbacks without ever borrowing GPUI `App` or `Window`.
+#[derive(Clone)]
+pub(crate) struct SharedNavState {
+    inner: Arc<Mutex<WebNavSnapshot>>,
+    dirty: Arc<AtomicBool>,
+}
+
+#[cfg_attr(
+    not(any(
+        target_os = "windows",
+        target_os = "macos",
+        feature = "linux-x11-webview"
+    )),
+    allow(dead_code)
+)]
+impl SharedNavState {
+    pub fn new(initial_url: String) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(WebNavSnapshot {
+                current_url: initial_url,
+                document_title: None,
+                initialized: false,
+                is_loading: false,
+                init_error: None,
+                can_go_back: false,
+                can_go_forward: false,
+            })),
+            dirty: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn snapshot(&self) -> WebNavSnapshot {
+        self.inner.lock().clone()
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    pub fn set_current_url(&self, url: String) {
+        let mut guard = self.inner.lock();
+        if guard.current_url != url {
+            guard.current_url = url;
+            drop(guard);
+            self.mark_dirty();
+        }
+    }
+
+    pub fn on_navigation_starting(&self) {
+        let mut guard = self.inner.lock();
+        guard.is_loading = true;
+        guard.init_error = None;
+        drop(guard);
+        self.mark_dirty();
+    }
+
+    pub fn on_navigation_completed(&self) {
+        let mut guard = self.inner.lock();
+        if guard.is_loading {
+            guard.is_loading = false;
+            drop(guard);
+            self.mark_dirty();
+        }
+    }
+
+    pub fn on_source_changed(&self, url: String) {
+        let mut guard = self.inner.lock();
+        if guard.current_url != url {
+            guard.current_url = url;
+            drop(guard);
+            self.mark_dirty();
+        }
+    }
+
+    pub fn on_history_changed(&self, can_back: bool, can_fwd: bool) {
+        let mut guard = self.inner.lock();
+        if guard.can_go_back != can_back || guard.can_go_forward != can_fwd {
+            guard.can_go_back = can_back;
+            guard.can_go_forward = can_fwd;
+            drop(guard);
+            self.mark_dirty();
+        }
+    }
+
+    pub fn on_title_changed(&self, title: String) {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        if guard.document_title.as_deref() != Some(trimmed) {
+            guard.document_title = Some(trimmed.to_string());
+            drop(guard);
+            self.mark_dirty();
+        }
+    }
+
+    pub fn on_init_ready(&self) {
+        let mut guard = self.inner.lock();
+        guard.initialized = true;
+        guard.init_error = None;
+        drop(guard);
+        self.mark_dirty();
+    }
+
+    pub fn on_init_failed(&self, message: String) {
+        let mut guard = self.inner.lock();
+        guard.initialized = false;
+        guard.is_loading = false;
+        guard.init_error = Some(message);
+        drop(guard);
+        self.mark_dirty();
+    }
 }
 
 #[cfg(any(
@@ -34,25 +160,32 @@ enum NativeBackend {
     Ready {
         webview: Entity<WebView>,
         _web_context: Box<wry::WebContext>,
+        #[cfg(target_os = "windows")]
+        events: crate::platform::windows_events::NativeEventSubscriptions,
     },
     Failed(String),
+    Disposed,
 }
 
-/// Lazy-initialized embedded WebView host.
+/// Lazy-initialized embedded WebView host for a single web tab.
 ///
 /// Design invariants:
 /// - Never created at application startup: only instantiated when the user opens a Web tab.
-/// - On Windows, synchronous `WebViewBuilder::build_as_child` calls `webview2_com::wait_with_pump`,
-///   which pumps Win32 messages re-entrantly on the UI thread and triggers a GPUI `RefCell`
-///   `BorrowMutError` panic if invoked while `App` is borrowed (even inside `window.defer`).
-///   Therefore Windows builds always use `window.spawn` + `WebViewBuilder::build_as_child_async`,
-///   yielding back to GPUI's normal event loop while COM initializes WebView2 asynchronously.
-/// - Switching away from a Web tab calls `set_visible(false)`, hiding the native child HWND
-///   and returning keyboard focus cleanly to the parent GPUI window (`focus_parent()`).
+/// - Holds NO async `Task` handle; in-flight WebView2 initialization tasks are owned by the
+///   workbench's `Entity<WebLifecycleCoordinator>` so closing a tab mid-init never cancels
+///   `build_as_child_async` prematurely before `InnerWebView` can be cleanly disposed.
+/// - On Windows, WebView2 initializes asynchronously via `window.spawn` + `build_as_child_async`
+///   (never `wait_with_pump`), and native `ICoreWebView2` events update `SharedNavState` without
+///   borrowing GPUI `App` or `Window`.
+/// - Switching away from a Web tab hides the native child HWND (`set_visible(false)`) and
+///   returns keyboard focus (`focus_parent()`), preserving DOM form inputs and scroll position.
 pub struct WebSurfaceHost {
+    host_id: u64,
     visible: bool,
-    nav: Arc<Mutex<WebNavSnapshot>>,
+    nav: SharedNavState,
+    #[cfg(not(target_os = "windows"))]
     history: Vec<String>,
+    #[cfg(not(target_os = "windows"))]
     history_index: usize,
     #[cfg(any(
         target_os = "windows",
@@ -60,25 +193,19 @@ pub struct WebSurfaceHost {
         feature = "linux-x11-webview"
     ))]
     backend: NativeBackend,
-    #[cfg(target_os = "windows")]
-    _init_task: Option<Task<()>>,
 }
 
 impl WebSurfaceHost {
-    pub fn new(initial_url: String) -> Self {
-        let nav = Arc::new(Mutex::new(WebNavSnapshot {
-            current_url: initial_url.clone(),
-            document_title: None,
-            initialized: false,
-            init_error: None,
-            can_go_back: false,
-            can_go_forward: false,
-        }));
+    pub fn new(host_id: u64, initial_url: String) -> Self {
+        let nav = SharedNavState::new(initial_url.clone());
 
         Self {
+            host_id,
             visible: true,
             nav,
+            #[cfg(not(target_os = "windows"))]
             history: vec![initial_url.clone()],
+            #[cfg(not(target_os = "windows"))]
             history_index: 0,
             #[cfg(any(
                 target_os = "windows",
@@ -89,16 +216,84 @@ impl WebSurfaceHost {
                 initial_url,
                 scheduled: false,
             },
-            #[cfg(target_os = "windows")]
-            _init_task: None,
         }
     }
 
+    pub fn host_id(&self) -> u64 {
+        self.host_id
+    }
+
+    /// Consumes and clears the dirty flag set by native navigation/loading/title callbacks.
+    pub fn take_nav_dirty(&self) -> bool {
+        self.nav.take_dirty()
+    }
+
     pub fn snapshot(&self) -> WebNavSnapshot {
-        let mut snap = self.nav.lock().clone();
-        snap.can_go_back = self.history_index > 0;
-        snap.can_go_forward = self.history_index + 1 < self.history.len();
-        snap
+        #[cfg(target_os = "windows")]
+        {
+            self.nav.snapshot()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut snap = self.nav.snapshot();
+            snap.can_go_back = self.history_index > 0;
+            snap.can_go_forward = self.history_index + 1 < self.history.len();
+            snap
+        }
+    }
+
+    /// Starts lazy native browser initialization, handing the in-flight task handle to
+    /// `coordinator` so it outlives tab closure for deterministic teardown.
+    pub fn start_init(
+        &mut self,
+        coordinator: Entity<WebLifecycleCoordinator>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(target_os = "windows")]
+        {
+            self.start_windows_init(coordinator, window, cx);
+        }
+        #[cfg(all(
+            not(target_os = "windows"),
+            any(target_os = "macos", feature = "linux-x11-webview")
+        ))]
+        {
+            self.start_non_windows_init(coordinator, window, cx);
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            target_os = "macos",
+            feature = "linux-x11-webview"
+        )))]
+        {
+            let _ = (coordinator, window, cx);
+        }
+    }
+
+    /// Retries initialization if a previous attempt failed (e.g. when clicking Reload on an Error tab).
+    pub fn retry_if_failed(
+        &mut self,
+        coordinator: Entity<WebLifecycleCoordinator>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(any(
+            target_os = "windows",
+            target_os = "macos",
+            feature = "linux-x11-webview"
+        ))]
+        if matches!(self.backend, NativeBackend::Failed(_)) {
+            let url = self.nav.snapshot().current_url;
+            self.backend = NativeBackend::Pending {
+                initial_url: url,
+                scheduled: false,
+            };
+            self.start_init(coordinator, window, cx);
+            cx.notify();
+            return;
+        }
+        let _ = (coordinator, window, cx);
     }
 
     /// Shows or hides the native child webview surface (must be hidden on Code/Diff tabs).
@@ -142,16 +337,64 @@ impl WebSurfaceHost {
         let _ = cx;
     }
 
+    /// Explicitly detaches native callbacks, stops active loading, returns parent focus,
+    /// hides, and drops the underlying WebView + WebContext.
+    ///
+    /// Returns `true` if a `Ready` native backend was disposed; `false` otherwise.
+    /// Idempotent if called multiple times.
+    pub fn dispose(&mut self, cx: &mut Context<Self>) -> bool {
+        self.visible = false;
+        #[cfg(any(
+            target_os = "windows",
+            target_os = "macos",
+            feature = "linux-x11-webview"
+        ))]
+        {
+            let prev = std::mem::replace(&mut self.backend, NativeBackend::Disposed);
+            match prev {
+                NativeBackend::Ready {
+                    webview,
+                    _web_context,
+                    #[cfg(target_os = "windows")]
+                    mut events,
+                } => {
+                    webview.update(cx, |view, _| {
+                        #[cfg(target_os = "windows")]
+                        {
+                            events.detach(view.raw());
+                            crate::platform::windows_events::stop(view.raw());
+                        }
+                        let _ = view.raw().focus_parent();
+                        view.hide();
+                    });
+                    drop(webview);
+                    drop(_web_context);
+                    return true;
+                }
+                NativeBackend::Pending { .. } | NativeBackend::Failed(_) | NativeBackend::Disposed => {
+                    return false;
+                }
+            }
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            target_os = "macos",
+            feature = "linux-x11-webview"
+        )))]
+        {
+            let _ = cx;
+            false
+        }
+    }
+
     pub fn navigate(&mut self, url: String, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "windows"))]
         if self.history.get(self.history_index).map(String::as_str) != Some(url.as_str()) {
             self.history.truncate(self.history_index + 1);
             self.history.push(url.clone());
             self.history_index = self.history.len() - 1;
         }
-        {
-            let mut nav = self.nav.lock();
-            nav.current_url = url.clone();
-        }
+        self.nav.set_current_url(url.clone());
 
         #[cfg(any(
             target_os = "windows",
@@ -163,83 +406,98 @@ impl WebSurfaceHost {
                 *initial_url = url;
             }
             NativeBackend::Ready { webview, .. } => {
+                self.nav.on_navigation_starting();
                 webview.update(cx, |view, _| view.load_url(&url));
             }
-            NativeBackend::Failed(_) => {}
+            NativeBackend::Failed(_) | NativeBackend::Disposed => {}
         }
 
         cx.notify();
     }
 
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
-        if self.history_index > 0 {
-            self.history_index -= 1;
-            let target = self.history[self.history_index].clone();
-            self.nav.lock().current_url = target.clone();
-            #[cfg(any(
-                target_os = "windows",
-                target_os = "macos",
-                feature = "linux-x11-webview"
-            ))]
+        #[cfg(target_os = "windows")]
+        {
             if let NativeBackend::Ready { webview, .. } = &self.backend {
                 webview.update(cx, |view, _| {
-                    if view.back().is_err() {
-                        view.load_url(&target);
-                    }
+                    crate::platform::windows_events::go_back(view.raw());
                 });
             }
             cx.notify();
-        } else {
-            #[cfg(any(
-                target_os = "windows",
-                target_os = "macos",
-                feature = "linux-x11-webview"
-            ))]
-            if let NativeBackend::Ready { webview, .. } = &self.backend {
-                webview.update(cx, |view, _| {
-                    let _ = view.back();
-                });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if self.history_index > 0 {
+                self.history_index -= 1;
+                let target = self.history[self.history_index].clone();
+                self.nav.set_current_url(target.clone());
+                #[cfg(any(target_os = "macos", feature = "linux-x11-webview"))]
+                if let NativeBackend::Ready { webview, .. } = &self.backend {
+                    webview.update(cx, |view, _| {
+                        if view.back().is_err() {
+                            view.load_url(&target);
+                        }
+                    });
+                }
+                cx.notify();
+            } else {
+                #[cfg(any(target_os = "macos", feature = "linux-x11-webview"))]
+                if let NativeBackend::Ready { webview, .. } = &self.backend {
+                    webview.update(cx, |view, _| {
+                        let _ = view.back();
+                    });
+                }
             }
         }
     }
 
     pub fn go_forward(&mut self, cx: &mut Context<Self>) {
-        if self.history_index + 1 < self.history.len() {
-            self.history_index += 1;
-            let target = self.history[self.history_index].clone();
-            self.nav.lock().current_url = target.clone();
-            #[cfg(any(
-                target_os = "windows",
-                target_os = "macos",
-                feature = "linux-x11-webview"
-            ))]
+        #[cfg(target_os = "windows")]
+        {
             if let NativeBackend::Ready { webview, .. } = &self.backend {
                 webview.update(cx, |view, _| {
-                    if view.forward().is_err() {
-                        view.load_url(&target);
-                    }
+                    crate::platform::windows_events::go_forward(view.raw());
                 });
             }
             cx.notify();
-        } else {
-            #[cfg(any(
-                target_os = "windows",
-                target_os = "macos",
-                feature = "linux-x11-webview"
-            ))]
-            if let NativeBackend::Ready { webview, .. } = &self.backend {
-                webview.update(cx, |view, _| {
-                    let _ = view.forward();
-                });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if self.history_index + 1 < self.history.len() {
+                self.history_index += 1;
+                let target = self.history[self.history_index].clone();
+                self.nav.set_current_url(target.clone());
+                #[cfg(any(target_os = "macos", feature = "linux-x11-webview"))]
+                if let NativeBackend::Ready { webview, .. } = &self.backend {
+                    webview.update(cx, |view, _| {
+                        if view.forward().is_err() {
+                            view.load_url(&target);
+                        }
+                    });
+                }
+                cx.notify();
+            } else {
+                #[cfg(any(target_os = "macos", feature = "linux-x11-webview"))]
+                if let NativeBackend::Ready { webview, .. } = &self.backend {
+                    webview.update(cx, |view, _| {
+                        let _ = view.forward();
+                    });
+                }
             }
         }
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        #[cfg(any(
-            target_os = "windows",
-            target_os = "macos",
-            feature = "linux-x11-webview"
+        #[cfg(target_os = "windows")]
+        if let NativeBackend::Ready { webview, .. } = &self.backend {
+            self.nav.on_navigation_starting();
+            webview.update(cx, |view, _| {
+                crate::platform::windows_events::reload(view.raw());
+            });
+        }
+        #[cfg(all(
+            not(target_os = "windows"),
+            any(target_os = "macos", feature = "linux-x11-webview")
         ))]
         if let NativeBackend::Ready { webview, .. } = &self.backend {
             webview.update(cx, |view, _| {
@@ -250,17 +508,18 @@ impl WebSurfaceHost {
     }
 
     #[cfg(target_os = "windows")]
-    fn ensure_deferred_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let initial_url = match &mut self.backend {
-            NativeBackend::Pending {
-                initial_url,
-                scheduled,
-            } if !*scheduled => {
+    fn start_windows_init(
+        &mut self,
+        coordinator: Entity<WebLifecycleCoordinator>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &mut self.backend {
+            NativeBackend::Pending { scheduled, .. } if !*scheduled => {
                 *scheduled = true;
-                initial_url.clone()
             }
             _ => return,
-        };
+        }
 
         let raw_window_handle = match wry::raw_window_handle::HasWindowHandle::window_handle(window)
         {
@@ -268,22 +527,30 @@ impl WebSurfaceHost {
             Err(err) => {
                 let message = format!("failed to obtain native window handle: {err}");
                 log::error!("{message}");
-                {
-                    let mut nav = self.nav.lock();
-                    nav.initialized = false;
-                    nav.init_error = Some(message.clone());
-                }
+                self.nav.on_init_failed(message.clone());
                 self.backend = NativeBackend::Failed(message);
                 cx.notify();
                 return;
             }
         };
 
+        let host_id = self.host_id;
         let host_entity = cx.entity().downgrade();
         let nav_state = self.nav.clone();
+        nav_state.on_navigation_starting();
+
+        let (retired_flag, closing_app) = coordinator.update(cx, |coord, _| {
+            (coord.prepare_in_flight(host_id), coord.closing_app_flag())
+        });
+        let coordinator_weak = coordinator.downgrade();
 
         // Build WebView2 asynchronously on the UI foreground task so COM callbacks resolve
-        // through GPUI's normal Win32 message loop without re-entering an active `App` borrow.
+        // through GPUI's normal Win32 message loop without invoking `wait_with_pump`.
+        // The task handle is stored in `WebLifecycleCoordinator` (not on `WebSurfaceHost`)
+        // so closing a tab mid-init never cancels `build_as_child_async` prematurely.
+        // We intentionally omit `.with_url(...)` here and navigate only AFTER attaching native
+        // `ICoreWebView2` event handlers so fast local loads never miss `NavigationCompleted`
+        // and retired tabs never kick off unnecessary network fetches.
         let task = window.spawn(cx, async move |cx| {
             struct OwnedWindowHandle(wry::raw_window_handle::RawWindowHandle);
             impl wry::raw_window_handle::HasWindowHandle for OwnedWindowHandle {
@@ -293,85 +560,142 @@ impl WebSurfaceHost {
                     wry::raw_window_handle::WindowHandle<'_>,
                     wry::raw_window_handle::HandleError,
                 > {
-                    // SAFETY: Task is scoped to the parent window and cancelled if this host
-                    // drops; the Win32 HWND remains valid while the window is open.
+                    // SAFETY: Task is owned by `WebLifecycleCoordinator` and dropped on app
+                    // shutdown before parent window destruction.
                     Ok(unsafe { wry::raw_window_handle::WindowHandle::borrow_raw(self.0) })
                 }
             }
 
             let parent_handle = OwnedWindowHandle(raw_window_handle);
             let mut web_context = Box::new(crate::platform::windows::create_web_context());
-            let nav_for_url = nav_state.clone();
-            let nav_for_title = nav_state.clone();
 
             let built = {
                 let base = wry::WebViewBuilder::new_with_web_context(&mut web_context)
-                    .with_url(&initial_url)
                     .with_focused(false)
-                    .with_visible(false)
-                    .with_navigation_handler(move |next_url| {
-                        nav_for_url.lock().current_url = next_url;
-                        true
-                    })
-                    .with_document_title_changed_handler(move |title| {
-                        let trimmed = title.trim();
-                        if !trimmed.is_empty() {
-                            nav_for_title.lock().document_title = Some(trimmed.to_string());
-                        }
-                    });
+                    .with_visible(false);
                 let builder = crate::platform::windows::configure_builder(base);
                 builder.build_as_child_async(&parent_handle).await
             };
 
+            // If the application is shutting down, dispose synchronously without touching UI.
+            if closing_app.load(Ordering::Acquire) {
+                if let Ok(raw_webview) = built {
+                    crate::platform::windows_events::stop(&raw_webview);
+                    drop(raw_webview);
+                }
+                drop(web_context);
+                return;
+            }
+
+            let succeeded = built.is_ok();
             let _ = cx.update(|window, cx| {
-                let _ = host_entity.update(cx, |host, cx| match built {
+                let resolution = coordinator_weak
+                    .update(cx, |coord, _| coord.resolve_init(host_id, succeeded))
+                    .unwrap_or(InitResolution::IgnoreClosing);
+
+                let should_dispose = matches!(
+                    resolution,
+                    InitResolution::DisposeRetired | InitResolution::IgnoreClosing
+                ) || retired_flag.load(Ordering::Acquire);
+
+                if should_dispose {
+                    match built {
+                        Ok(raw_webview) => {
+                            crate::platform::windows_events::stop(&raw_webview);
+                            drop(raw_webview);
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "retired WebView2 host #{host_id} failed during late init: {err}"
+                            );
+                        }
+                    }
+                    drop(web_context);
+                    return;
+                }
+
+                match built {
                     Ok(raw_webview) => {
-                        let mut view = WebView::new(raw_webview, window, cx);
+                        let events = crate::platform::windows_events::NativeEventSubscriptions::attach(
+                            &raw_webview,
+                            nav_state.clone(),
+                        );
+                        let view = WebView::new(raw_webview, window, cx);
                         let _ = view.set_theme(wry::Theme::Light);
-                        let latest_url = host.nav.lock().current_url.clone();
-                        if latest_url != initial_url {
-                            view.load_url(&latest_url);
+                        let mut events_slot = Some(events);
+                        let mut view_slot = Some(view);
+                        let mut ctx_slot = Some(web_context);
+
+                        let updated = host_entity.update(cx, |host, cx| {
+                            if matches!(host.backend, NativeBackend::Disposed) {
+                                return;
+                            }
+                            let mut view = view_slot.take().expect("view taken once");
+                            let events = events_slot.take().expect("events taken once");
+                            let web_context = ctx_slot.take().expect("web_context taken once");
+                            if host.visible {
+                                view.show();
+                            } else {
+                                view.hide();
+                            }
+                            let target_url = host.nav.snapshot().current_url;
+                            if !target_url.is_empty() {
+                                view.load_url(&target_url);
+                            }
+                            let webview_entity = cx.new(|_| view);
+                            host.nav.on_init_ready();
+                            host.backend = NativeBackend::Ready {
+                                webview: webview_entity,
+                                _web_context: web_context,
+                                events,
+                            };
+                            cx.notify();
+                        });
+
+                        // If host entity was already dropped or marked Disposed, tear down immediately.
+                        if updated.is_err() || view_slot.is_some() {
+                            if let Some(mut view) = view_slot.take() {
+                                if let Some(mut events) = events_slot.take() {
+                                    events.detach(view.raw());
+                                }
+                                crate::platform::windows_events::stop(view.raw());
+                                view.hide();
+                                drop(view);
+                            }
+                            drop(ctx_slot.take());
                         }
-                        if host.visible {
-                            view.show();
-                        } else {
-                            view.hide();
-                        }
-                        let webview_entity = cx.new(|_| view);
-                        {
-                            let mut nav = host.nav.lock();
-                            nav.initialized = true;
-                            nav.init_error = None;
-                        }
-                        host.backend = NativeBackend::Ready {
-                            webview: webview_entity,
-                            _web_context: web_context,
-                        };
-                        cx.notify();
                     }
                     Err(err) => {
                         let message = format!("{err}");
                         log::error!("WebView2 initialization failed: {message}");
-                        {
-                            let mut nav = host.nav.lock();
-                            nav.initialized = false;
-                            nav.init_error = Some(message.clone());
-                        }
-                        host.backend = NativeBackend::Failed(message);
-                        cx.notify();
+                        nav_state.on_init_failed(message.clone());
+                        let _ = host_entity.update(cx, |host, cx| {
+                            if !matches!(host.backend, NativeBackend::Disposed) {
+                                host.backend = NativeBackend::Failed(message);
+                                cx.notify();
+                            }
+                        });
+                        drop(web_context);
                     }
-                });
+                }
             });
         });
 
-        self._init_task = Some(task);
+        coordinator.update(cx, |coord, _| {
+            coord.attach_in_flight_task(host_id, task);
+        });
     }
 
     #[cfg(all(
         not(target_os = "windows"),
         any(target_os = "macos", feature = "linux-x11-webview")
     ))]
-    fn ensure_deferred_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_non_windows_init(
+        &mut self,
+        coordinator: Entity<WebLifecycleCoordinator>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let initial_url = match &mut self.backend {
             NativeBackend::Pending {
                 initial_url,
@@ -383,8 +707,11 @@ impl WebSurfaceHost {
             _ => return,
         };
 
+        let host_id = self.host_id;
         let host_entity = cx.entity().downgrade();
         let nav_state = self.nav.clone();
+        let coordinator_weak = coordinator.downgrade();
+        let _retired = coordinator.update(cx, |c, _| c.prepare_in_flight(host_id));
 
         window.defer(cx, move |window, cx| {
             let mut web_context = Box::new(crate::platform::native::create_web_context());
@@ -396,31 +723,29 @@ impl WebSurfaceHost {
                 let base = wry::WebViewBuilder::new_with_web_context(&mut web_context)
                     .with_url(&initial_url)
                     .with_navigation_handler(move |next_url| {
-                        nav_for_url.lock().current_url = next_url;
+                        nav_for_url.on_source_changed(next_url);
                         true
                     })
                     .with_document_title_changed_handler(move |title| {
-                        let trimmed = title.trim();
-                        if !trimmed.is_empty() {
-                            nav_for_title.lock().document_title = Some(trimmed.to_string());
-                        }
+                        nav_for_title.on_title_changed(title);
                     });
                 crate::platform::native::configure_builder(base)
             };
 
             let built = WebView::build(builder, window, cx);
+            let _ = coordinator_weak.update(cx, |c, _| c.resolve_init(host_id, built.is_ok()));
             let _ = host_entity.update(cx, |host, cx| match built {
                 Ok(mut view) => {
+                    if matches!(host.backend, NativeBackend::Disposed) {
+                        view.hide();
+                        return;
+                    }
                     let _ = view.set_theme(wry::Theme::Light);
                     if !host.visible {
                         view.hide();
                     }
                     let webview_entity = cx.new(|_| view);
-                    {
-                        let mut nav = host.nav.lock();
-                        nav.initialized = true;
-                        nav.init_error = None;
-                    }
+                    host.nav.on_init_ready();
                     host.backend = NativeBackend::Ready {
                         webview: webview_entity,
                         _web_context: web_context,
@@ -430,11 +755,7 @@ impl WebSurfaceHost {
                 Err(err) => {
                     let message = format!("{err}");
                     log::error!("WebView initialization failed: {message}");
-                    {
-                        let mut nav = host.nav.lock();
-                        nav.initialized = false;
-                        nav.init_error = Some(message.clone());
-                    }
+                    host.nav.on_init_failed(message.clone());
                     host.backend = NativeBackend::Failed(message);
                     cx.notify();
                 }
@@ -451,7 +772,7 @@ impl Render for WebSurfaceHost {
             feature = "linux-x11-webview"
         ))]
         {
-            self.ensure_deferred_init(window, cx);
+            let _ = (window, cx);
             match &self.backend {
                 NativeBackend::Ready { webview, .. } => div()
                     .size_full()
@@ -500,6 +821,7 @@ impl Render for WebSurfaceHost {
                             .child(err.clone()),
                     )
                     .into_any_element(),
+                NativeBackend::Disposed => div().size_full().bg(rgb(0xFFFEFB)).into_any_element(),
             }
         }
 
@@ -548,5 +870,57 @@ impl Render for WebSurfaceHost {
                 )
                 .into_any_element()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SharedNavState;
+
+    #[::core::prelude::v1::test]
+    fn nav_state_tracks_spa_source_history_loading_and_dirty_flag() {
+        let state = SharedNavState::new("http://localhost:3000/".to_string());
+        assert!(!state.take_dirty());
+
+        state.on_navigation_starting();
+        assert!(state.take_dirty());
+        assert!(state.snapshot().is_loading);
+
+        // Full load completes, then SPA pushState fires SourceChanged + HistoryChanged + Title without reload.
+        state.on_navigation_completed();
+        assert!(!state.snapshot().is_loading);
+
+        state.on_source_changed("http://localhost:3000/spa/step-2".to_string());
+        state.on_history_changed(true, false);
+        state.on_title_changed("Step 2".to_string());
+
+        assert!(state.take_dirty());
+        assert!(!state.take_dirty());
+        let snap = state.snapshot();
+        assert_eq!(snap.current_url, "http://localhost:3000/spa/step-2");
+        assert_eq!(snap.document_title.as_deref(), Some("Step 2"));
+        assert!(snap.can_go_back);
+        assert!(!snap.can_go_forward);
+        assert!(!snap.is_loading);
+    }
+
+    #[::core::prelude::v1::test]
+    fn nav_state_marks_ready_and_failure_cleanly() {
+        let state = SharedNavState::new("http://localhost:3000/".to_string());
+        state.on_init_failed("WebView2 runtime unavailable".to_string());
+        assert!(state.take_dirty());
+        let failed = state.snapshot();
+        assert!(!failed.initialized);
+        assert!(!failed.is_loading);
+        assert_eq!(
+            failed.init_error.as_deref(),
+            Some("WebView2 runtime unavailable")
+        );
+
+        state.on_init_ready();
+        assert!(state.take_dirty());
+        let ready = state.snapshot();
+        assert!(ready.initialized);
+        assert!(ready.init_error.is_none());
     }
 }

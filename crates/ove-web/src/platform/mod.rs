@@ -10,6 +10,9 @@ pub fn webview_data_dir() -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
+pub mod windows_events;
+
+#[cfg(target_os = "windows")]
 pub mod windows {
     use super::webview_data_dir;
     use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows};
