@@ -1,0 +1,37 @@
+# ove UI Design & Architecture
+
+## 1. Visual Language (Warm-Paper Editorial)
+
+`ove` uses a warm daylight editorial color palette designed for long sessions across code, diffs, web previews, and terminals:
+
+| Token | Hex / Value | Usage |
+|---|---|---|
+| `--bg` | `#FAF9F5` | Main canvas: code editor, active tab, diff view, terminal panes, search input, commit box |
+| `--panel` | `#F3F1EA` | Titlebar (`34px`), left rail (`18%`), tab bar (`32px`), terminal bar (`32px`), browser address pill, status bar (`26px`) |
+| `--hover` | `#EAE6DC` | Row / icon-button hover states, inactive pill badges |
+| `--sel` | `#E6E1D5` | Secondary active surface |
+| `--border` | `#E4DFD4` | 1px structural dividers |
+| `--border2` | `#D9D3C6` | Control borders, active segmented button border, pane separators |
+| `--guide` | `#E5E0D5` | 1px vertical indentation guides in the `Files` tree |
+| `--text` / wordmark | `#2D2A24` / `#1F1D1A` | Primary ink & EB Garamond serif `ove` wordmark (`19px`) |
+| `--muted` / `--dim` | `#857F72` / `#ACA698` | Secondary labels, inactive tabs, line numbers, path suffixes |
+| `--accent` / `--accent2` | `#D97757` / `#C2603F` | Terracotta focus cues, focused terminal dot, active editor caret, primary actions |
+| `--accentSoft` | `rgba(217,119,87,.13)` | Selected tree/git row fill & active `Diff` badge background |
+| Diff Added / Removed | `#EAF1E1` / `#F8E6E1` | Dual-gutter line-by-line diff rows (`#DFEAD3` / `#F2D8D1` gutters) |
+| Terminal Cursor | `#2D2A24` / `#B8B2A6` | Solid block when focused, 1px hollow outline when unfocused |
+
+## 2. Three-Column Workbench Proportions & Embedded Assets
+
+- **Embedded Assets**: Unmodified upstream `EBGaramond-Regular.otf` (`octaviopardo/EBGaramond12`, `Version 1.002`, SIL OFL 1.1; see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)) registered via `cx.text_system().add_fonts(...)`; 15 custom inline SVGs (`rs`, `toml`, `md`, `lock`, `git`, `img`, `ghf`, `folder`, `folder-open`, `globe`, `diffi`, `file`, `wc-min`, `wc-max`, `wc-close`) embedded in `OveAssets`; warm-paper syntax `HighlightTheme` (`#A54E33` keyword, `#8A6418` type, `#3F6A8A` function, `#5C7D3A` string, `#A0612B` number, `#A9A294` italic comment, `#8A5D99` macro, `#F2EFE6` active line).
+- **Titlebar (`34px`)**: Embedded `EB Garamond` `ove` wordmark, menu toggle, workspace path pill, branch pill, draggable chrome spacer, Windows `46×34` minimize / maximize / close controls using `10×10` 1px-stroke SVGs.
+- **Left Column (`18%` / `259px`, resizable `190–420px`)**: `32px` segmented switcher (`Files` | `Diff [N]` | `Search`), multi-color file/folder SVGs, `.gitignore`-aware file tree with `14px` vertical guides, Git diff summary & per-file `+/-` list + Commit box, and unified `Search` input (`Search files or enter a URL`) with soft terracotta focus halo + `Recent` shortcuts.
+- **Center Column (`52%`, flexible)**: Single unified `32px` tab bar shared by Code, Web, and Diff tabs. Active tab (`33px`, `-1px` bottom margin) merges seamlessly into `#FAF9F5`. Code tabs use GPUI Kit's `Editor` with warm-paper syntax colors; Web tabs render a `34px` browser navigation bar (`←`, `→`, `↻`, `#F3F1EA` URL pill, `</>`, `↗`) above the lazy-initialized Wry/WebView2 child surface.
+- **Right Column (`30%` / `432px`, resizable `260–820px`)**: `32px` terminal header (`>_ Terminal [count]`, `+`, split, `⋯` stress toggle) over recursive GPUI Kit `v_resizable`/`h_resizable` terminal panes (`24px` pane headers with focus dot & single `×` close button, GPU-rendered `alacritty_terminal` grids, ConPTY on Windows).
+- **Status Bar (`26px`)**: Sidebar toggle, Git branch, warning/changed count, error count (`0`), spacer, contextual right-side readout (`host · 200 OK` / `Ln X, Col Y` / `+A −R`), language, `UTF-8`, `LF`, and terminal dock toggle.
+
+## 3. Modular Workspace Layout
+
+- `crates/ove-core`: Platform-agnostic file index, unified search/URL classifier, Git status & line diff, split tree persistence, unified tab manager, and performance telemetry.
+- `crates/ove-terminal`: `alacritty_terminal 0.26` session manager with Windows ConPTY + Win32 Job Object process-tree cleanup (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), atomic wakeup coalescing (~60Hz UI budget), and VT100/xterm key encoding.
+- `crates/ove-web`: Lazy-initialized Wry/WebView2 host (`gpui-webview 0.11` + `lb-wry 0.53`), deferred creation via `window.defer` to prevent Win32 message-pump borrow panics, and automatic native hide + `focus_parent()` on tab switch.
+- `crates/ove-app`: GPUI Kit workbench binary (`ove`) combining all modules with the Warm-Paper Editorial interface.

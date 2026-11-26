@@ -1,0 +1,27 @@
+[package]
+name = "ove-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+linux-x11-webview = ["dep:gpui-webview", "dep:wry"]
+
+[dependencies]
+anyhow.workspace = true
+dirs.workspace = true
+gpui-kit.workspace = true
+log.workspace = true
+ove-core = { path = "../ove-core" }
+parking_lot.workspace = true
+url.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+gpui-webview.workspace = true
+wry.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui-webview = { workspace = true, optional = true }
+wry = { workspace = true, optional = true }

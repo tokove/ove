@@ -1,0 +1,1007 @@
+use std::collections::{HashMap, HashSet};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use ove_core::{FileChangeKind, FileEntry, GitDiffSummary, SearchIntent, SearchMatch};
+
+use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_icon};
+use crate::workbench::{LeftTab, OveWorkbench, RecentItem};
+
+pub fn render_left_sidebar(
+    wb: &OveWorkbench,
+    window: &mut Window,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    let p = wb.palette;
+    let left_tab = wb.left_tab;
+    let diff = wb.git_summary.clone();
+
+    div()
+        .id("ove-left-rail")
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(p.panel)
+        // 32px segmented switcher (Files | Diff [N] | Search)
+        .child(render_segmented_bar(left_tab, diff.files.len(), p, cx))
+        .child(match left_tab {
+            LeftTab::Files => render_files_panel(wb, p, cx).into_any_element(),
+            LeftTab::Diff => render_diff_panel(wb, &diff, p, cx).into_any_element(),
+            LeftTab::Search => render_search_panel(wb, window, p, cx).into_any_element(),
+        })
+}
+
+fn render_segmented_bar(
+    active: LeftTab,
+    diff_count: usize,
+    p: OvePalette,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    div()
+        .h(px(32.))
+        .px(px(6.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .bg(p.panel)
+        .border_b_1()
+        .border_color(p.border)
+        .child(seg_button(
+            "seg-files",
+            IconName::Folder,
+            "Files",
+            None,
+            active == LeftTab::Files,
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.left_tab = LeftTab::Files;
+                cx.notify();
+            }),
+        ))
+        .child(seg_button(
+            "seg-diff",
+            IconName::GitPullRequest,
+            "Diff",
+            (diff_count > 0).then_some(diff_count),
+            active == LeftTab::Diff,
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.left_tab = LeftTab::Diff;
+                this.trigger_git_refresh(cx);
+                cx.notify();
+            }),
+        ))
+        .child(seg_button(
+            "seg-search",
+            IconName::Search,
+            "Search",
+            None,
+            active == LeftTab::Search,
+            p,
+            cx.listener(|this, _, window, cx| {
+                this.focus_search(window, cx);
+            }),
+        ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seg_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    badge: Option<usize>,
+    is_on: bool,
+    p: OvePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .h(px(24.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .text_size(px(12.))
+        .border_1()
+        .border_color(if is_on {
+            p.border2
+        } else {
+            rgba(0x00000000).into()
+        })
+        .bg(if is_on {
+            p.bg
+        } else {
+            rgba(0x00000000).into()
+        })
+        .when(is_on, |btn| {
+            btn.shadow(vec![BoxShadow {
+                color: rgba(0x00000008).into(),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+        })
+        .text_color(if is_on { p.text } else { p.muted })
+        .hover(move |s| {
+            if is_on {
+                s
+            } else {
+                s.bg(p.hover).text_color(p.text)
+            }
+        })
+        .on_click(on_click)
+        .child(ove_icon(icon, 13., if is_on { p.text } else { p.muted }))
+        .child(label)
+        .when_some(badge, |btn, count| {
+            btn.child(
+                div()
+                    .px(px(5.))
+                    .rounded(px(8.))
+                    .text_size(px(10.5))
+                    .line_height(px(15.))
+                    .bg(if is_on { p.accent_soft } else { p.hover })
+                    .text_color(if is_on { p.accent2 } else { p.muted })
+                    .child(format!("{count}")),
+            )
+        })
+}
+
+fn render_files_panel(
+    wb: &OveWorkbench,
+    p: OvePalette,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    let active_path = wb.active_code_rel_path();
+    let root_name = wb.workspace_name();
+    let status_map: HashMap<&str, FileChangeKind> = wb
+        .git_summary
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.kind))
+        .collect();
+    let dir_dots = compute_dir_status_dots(&wb.git_summary);
+
+    let visible_entries: Vec<&FileEntry> = wb
+        .project_index
+        .tree
+        .iter()
+        .filter(|entry| !has_collapsed_ancestor(&entry.relative_path, &wb.collapsed_dirs))
+        .collect();
+
+    div()
+        .id("files-tree-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .pt(px(2.))
+        .pb(px(8.))
+        .flex()
+        .flex_col()
+        // Root workspace row (`depth = 0`, bold 600, open-folder SVG)
+        .child(
+            div()
+                .id("tree-root-row")
+                .h(px(22.))
+                .pl(px(6.))
+                .pr(px(8.))
+                .flex()
+                .items_center()
+                .text_size(px(12.5))
+                .text_color(p.text)
+                .child(
+                    div()
+                        .w(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(ove_icon(IconName::ChevronDown, 12., p.dim)),
+                )
+                .child(
+                    div()
+                        .mr(px(6.))
+                        .child(ove_color_icon("ove-icons/folder-open.svg")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .child(root_name),
+                ),
+        )
+        .when(!wb.index_ready && visible_entries.is_empty(), |col| {
+            col.child(
+                div()
+                    .px(px(14.))
+                    .py(px(8.))
+                    .text_size(px(12.))
+                    .text_color(p.dim)
+                    .child("Indexing workspace…"),
+            )
+        })
+        .children(visible_entries.into_iter().enumerate().map(|(idx, entry)| {
+            let rel = entry.relative_path.clone();
+            let is_dir = entry.is_dir;
+            let is_collapsed = is_dir && wb.collapsed_dirs.contains(&rel);
+            let is_selected = !is_dir && active_path.as_deref() == Some(rel.as_str());
+            let depth = entry.depth + 1;
+            let file_status = (!is_dir).then(|| status_map.get(rel.as_str()).copied()).flatten();
+            let folder_dot = is_dir.then(|| dir_dots.get(&rel).copied()).flatten();
+            let icon_asset = file_icon_asset(
+                &entry.name,
+                entry.extension.as_deref(),
+                is_dir,
+                is_collapsed,
+            );
+
+            let name_color = match file_status {
+                Some(FileChangeKind::Modified | FileChangeKind::Renamed) => p.amber,
+                Some(FileChangeKind::Added) => p.green,
+                Some(FileChangeKind::Deleted) => p.red,
+                None => p.text,
+            };
+
+            div()
+                .id(("tree-row", idx))
+                .h(px(22.))
+                .pl(px(6.))
+                .pr(px(8.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .text_size(px(12.5))
+                .bg(if is_selected {
+                    p.accent_soft
+                } else {
+                    rgba(0x00000000).into()
+                })
+                .when(is_selected, |row| {
+                    row.border_1().border_color(p.accent_border)
+                })
+                .hover(move |s| {
+                    if is_selected {
+                        s
+                    } else {
+                        s.bg(p.hover)
+                    }
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if is_dir {
+                        this.toggle_dir(&rel, cx);
+                    } else {
+                        this.open_file_by_rel_path(&rel, window, cx);
+                    }
+                }))
+                // Vertical 14px indent guides
+                .children((0..depth).map(|_| {
+                    div()
+                        .w(px(14.))
+                        .h(px(22.))
+                        .flex_none()
+                        .flex()
+                        .items_stretch()
+                        .pl(px(8.))
+                        .child(div().w(px(1.)).h_full().bg(p.guide))
+                }))
+                // Chevron column (16px)
+                .child(
+                    div()
+                        .w(px(16.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(is_dir, |slot| {
+                            slot.child(ove_icon(
+                                if is_collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                },
+                                12.,
+                                p.dim,
+                            ))
+                        }),
+                )
+                // Embedded multi-color 14×14 SVG file/folder icon
+                .child(div().mr(px(6.)).flex_none().child(ove_color_icon(icon_asset)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(name_color)
+                        .truncate()
+                        .child(entry.name.clone()),
+                )
+                .when_some(file_status, |row, st| {
+                    let st_color = match st {
+                        FileChangeKind::Added => p.green,
+                        FileChangeKind::Deleted => p.red,
+                        FileChangeKind::Modified | FileChangeKind::Renamed => p.amber,
+                    };
+                    row.child(
+                        div()
+                            .w(px(12.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(st_color)
+                            .child(st.short_label()),
+                    )
+                })
+                .when_some(folder_dot, |row, dot_kind| {
+                    let dot_color = match dot_kind {
+                        FileChangeKind::Added => p.green,
+                        FileChangeKind::Deleted => p.red,
+                        FileChangeKind::Modified | FileChangeKind::Renamed => p.amber,
+                    };
+                    row.child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .mr(px(3.))
+                            .rounded_full()
+                            .flex_none()
+                            .bg(dot_color),
+                    )
+                })
+        }))
+}
+
+fn render_diff_panel(
+    wb: &OveWorkbench,
+    diff: &GitDiffSummary,
+    p: OvePalette,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    let branch_label = diff.branch.as_deref().unwrap_or("main");
+    let header_title = if diff.is_git_repo {
+        format!("CHANGES · {branch_label}")
+    } else {
+        "CHANGES".to_string()
+    };
+    let active_diff_path = wb.active_diff_rel_path();
+    let all_staged = !diff.files.is_empty() && wb.staged_diff_paths.len() == diff.files.len();
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        // Changes header: `CHANGES · <branch>` + `Stage all`
+        .child(
+            div()
+                .h(px(26.))
+                .px(px(10.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.muted)
+                                .truncate()
+                                .child(header_title),
+                        )
+                        .when(diff.is_git_repo && !diff.files.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .font_family("monospace")
+                                    .text_size(px(11.))
+                                    .child(
+                                        div()
+                                            .text_color(p.green)
+                                            .child(format!("+{}", diff.total_added)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(p.red)
+                                            .child(format!("−{}", diff.total_removed)),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("diff-stage-all")
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(p.accent2)
+                        .hover(|s| s.text_color(p.accent))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_stage_all(cx);
+                        }))
+                        .child(if all_staged { "Unstage all" } else { "Stage all" }),
+                ),
+        )
+        // Changed files list (`.gitrow`, 24px each)
+        .child(
+            div()
+                .id("git-diff-list-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .flex()
+                .flex_col()
+                .when(!diff.is_git_repo, |col| {
+                    col.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .text_size(px(12.))
+                            .text_color(p.dim)
+                            .child("Open a Git repository to track live file diffs."),
+                    )
+                })
+                .when(diff.is_git_repo && diff.files.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .text_size(px(12.))
+                            .text_color(p.dim)
+                            .child("Working tree clean."),
+                    )
+                })
+                .children(diff.files.iter().enumerate().map(|(idx, stat)| {
+                    let path = stat.path.clone();
+                    let added = stat.added;
+                    let removed = stat.removed;
+                    let is_selected = active_diff_path.as_deref() == Some(path.as_str());
+                    let is_staged = wb.staged_diff_paths.contains(&path);
+                    let (dir, name) = match path.rsplit_once('/') {
+                        Some((d, f)) => (d.to_string(), f.to_string()),
+                        None => (String::new(), path.clone()),
+                    };
+                    let ext = std::path::Path::new(&name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase());
+                    let icon_asset = file_icon_asset(&name, ext.as_deref(), false, false);
+                    let col_status = match stat.kind {
+                        FileChangeKind::Added => p.green,
+                        FileChangeKind::Deleted => p.red,
+                        FileChangeKind::Modified | FileChangeKind::Renamed => p.amber,
+                    };
+                    let path_for_toggle = path.clone();
+
+                    div()
+                        .id(("git-row", idx))
+                        .h(px(24.))
+                        .px(px(10.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .bg(if is_selected {
+                            p.accent_soft
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .hover(move |s| {
+                            if is_selected {
+                                s
+                            } else {
+                                s.bg(p.hover)
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_diff_tab(path.clone(), added, removed, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .id(("git-cb", idx))
+                                .w(px(12.))
+                                .h(px(12.))
+                                .rounded(px(3.))
+                                .flex_none()
+                                .border_1()
+                                .border_color(if is_staged { p.accent } else { p.border2 })
+                                .bg(if is_staged { p.accent } else { p.bg })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_stage_marker(&path_for_toggle, cx);
+                                }))
+                                .when(is_staged, |cb| {
+                                    cb.child(ove_icon(IconName::Check, 9., rgb(0xFFFFFF).into()))
+                                }),
+                        )
+                        .child(ove_color_icon(icon_asset))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(col_status)
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .text_color(p.dim)
+                                .truncate()
+                                .child(dir),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .flex_none()
+                                .font_family("monospace")
+                                .text_size(px(11.))
+                                .child(div().text_color(p.green).child(format!("+{added}")))
+                                .when(removed > 0, |row| {
+                                    row.child(div().text_color(p.red).child(format!("−{removed}")))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w(px(12.))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(col_status)
+                                .child(stat.kind.short_label()),
+                        )
+                })),
+        )
+        // Commit box
+        .child(
+            div()
+                .mx(px(8.))
+                .mb(px(8.))
+                .mt(px(6.))
+                .flex_none()
+                .rounded(px(6.))
+                .bg(p.bg)
+                .border_1()
+                .border_color(p.border2)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(64.))
+                        .px(px(9.))
+                        .py(px(7.))
+                        .text_size(px(12.))
+                        .text_color(p.dim)
+                        .child("Describe your changes…"),
+                )
+                .child(
+                    div()
+                        .pl(px(9.))
+                        .pr(px(6.))
+                        .py(px(5.))
+                        .border_t_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(p.dim)
+                                .child(format!(
+                                    "{} of {} staged",
+                                    wb.staged_diff_paths.len(),
+                                    diff.files.len()
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("diff-commit-btn")
+                                .h(px(22.))
+                                .px(px(10.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .bg(p.accent)
+                                .hover(|s| s.bg(p.accent2))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xFFFFFF))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_git_refresh(cx);
+                                }))
+                                .child(ove_icon(IconName::Check, 12., rgb(0xFFFFFF).into()))
+                                .child("Commit"),
+                        ),
+                ),
+        )
+}
+
+fn render_search_panel(
+    wb: &OveWorkbench,
+    window: &mut Window,
+    p: OvePalette,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    let focused = wb.search_input.read(cx).focus_handle(cx).is_focused(window);
+    let intent = wb.search_intent.clone();
+    let matches = wb.search_matches.clone();
+    let search_ms = wb.telemetry.snapshot().last_search_ms;
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        // Search box: height 26px, margin 8 8 4, bg `#FAF9F5`, terracotta focus ring + 2px soft halo
+        .child(
+            div()
+                .mx(px(8.))
+                .mt(px(8.))
+                .mb(px(4.))
+                .h(px(26.))
+                .px(px(8.))
+                .flex_none()
+                .rounded(px(6.))
+                .bg(p.bg)
+                .border_1()
+                .border_color(if focused { p.accent_ring } else { p.border2 })
+                .when(focused, |box_el| {
+                    box_el.shadow(vec![BoxShadow {
+                        color: p.accent_soft,
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(2.),
+                        inset: false,
+                    }])
+                })
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(ove_icon(
+                    match intent {
+                        SearchIntent::OpenUrl { .. } => IconName::Globe,
+                        _ => IconName::Search,
+                    },
+                    13.,
+                    if matches!(intent, SearchIntent::OpenUrl { .. }) {
+                        p.accent2
+                    } else {
+                        p.dim
+                    },
+                ))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&wb.search_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .cleanable(true),
+                    ),
+                )
+                .child(
+                    div()
+                        .px(px(4.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(p.border2)
+                        .text_size(px(10.5))
+                        .line_height(px(15.))
+                        .text_color(p.dim)
+                        .child("Ctrl P"),
+                ),
+        )
+        .child(match intent {
+            SearchIntent::OpenUrl {
+                normalized,
+                display_host,
+                ..
+            } => {
+                let url_click = normalized.clone();
+                let host_click = display_host.clone();
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(26.))
+                            .mt(px(6.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .text_color(p.muted)
+                            .child("BROWSER"),
+                    )
+                    .child(
+                        div()
+                            .id("search-open-url-row")
+                            .h(px(24.))
+                            .px(px(12.))
+                            .cursor_pointer()
+                            .bg(p.accent_soft)
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_web_tab(
+                                    url_click.clone(),
+                                    host_click.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(ove_color_icon("ove-icons/globe.svg"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(display_host),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.accent2)
+                                    .child("Enter ↵"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            SearchIntent::FindFiles { query } => render_fuzzy_matches(
+                &query,
+                &matches,
+                search_ms,
+                wb.project_index.file_paths.len(),
+                p,
+                cx,
+            )
+            .into_any_element(),
+            SearchIntent::Empty => render_recent_list(&wb.recent_items, p, cx).into_any_element(),
+        })
+}
+
+fn render_fuzzy_matches(
+    query: &str,
+    matches: &[SearchMatch],
+    search_ms: Option<f64>,
+    total_files: usize,
+    p: OvePalette,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    let latency = search_ms
+        .map(|ms| format!("{ms:.2} ms"))
+        .unwrap_or_else(|| "—".to_string());
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(px(26.))
+                .mt(px(6.))
+                .px(px(10.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(11.))
+                .child(
+                    div()
+                        .text_color(p.muted)
+                        .child(format!("MATCHES · {}/{total_files}", matches.len())),
+                )
+                .child(
+                    div()
+                        .font_family("monospace")
+                        .text_color(p.dim)
+                        .child(latency),
+                ),
+        )
+        .child(
+            div()
+                .id("search-matches-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .flex()
+                .flex_col()
+                .when(matches.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .text_size(px(12.))
+                            .text_color(p.dim)
+                            .child(format!("No files matching \"{query}\"")),
+                    )
+                })
+                .children(matches.iter().enumerate().map(|(idx, m)| {
+                    let path = m.path.clone();
+                    let (dir, name) = match path.rsplit_once('/') {
+                        Some((d, f)) => (d.to_string(), f.to_string()),
+                        None => (String::new(), path.clone()),
+                    };
+                    let ext = std::path::Path::new(&name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase());
+                    let icon_asset = file_icon_asset(&name, ext.as_deref(), false, false);
+
+                    div()
+                        .id(("search-hit", idx))
+                        .h(px(24.))
+                        .px(px(12.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .bg(if idx == 0 {
+                            p.accent_soft
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .hover(|s| s.bg(p.hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_file_by_rel_path(&path, window, cx);
+                        }))
+                        .child(ove_color_icon(icon_asset))
+                        .child(div().text_size(px(12.5)).text_color(p.text).child(name))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .text_color(p.dim)
+                                .truncate()
+                                .child(dir),
+                        )
+                })),
+        )
+}
+
+fn render_recent_list(
+    recent: &[RecentItem],
+    p: OvePalette,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(px(26.))
+                .mt(px(6.))
+                .px(px(10.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .text_size(px(11.))
+                .text_color(p.muted)
+                .child("RECENT"),
+        )
+        .child(
+            div()
+                .id("search-recent-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .flex()
+                .flex_col()
+                .children(recent.iter().enumerate().map(|(idx, item)| match item {
+                    RecentItem::Web { url, display_host } => {
+                        let u = url.clone();
+                        let h = display_host.clone();
+                        div()
+                            .id(("recent-row", idx))
+                            .h(px(24.))
+                            .px(px(12.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .hover(|s| s.bg(p.hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_web_tab(u.clone(), h.clone(), window, cx);
+                            }))
+                            .child(ove_color_icon("ove-icons/globe.svg"))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(p.text)
+                                    .child(display_host.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.dim)
+                                    .child("browser"),
+                            )
+                            .into_any_element()
+                    }
+                    RecentItem::File { rel_path } => {
+                        let pth = rel_path.clone();
+                        let (dir, name) = match rel_path.rsplit_once('/') {
+                            Some((d, f)) => (d.to_string(), f.to_string()),
+                            None => (String::new(), rel_path.clone()),
+                        };
+                        let ext = std::path::Path::new(&name)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase());
+                        let icon_asset = file_icon_asset(&name, ext.as_deref(), false, false);
+
+                        div()
+                            .id(("recent-row", idx))
+                            .h(px(24.))
+                            .px(px(12.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .hover(|s| s.bg(p.hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_file_by_rel_path(&pth, window, cx);
+                            }))
+                            .child(ove_color_icon(icon_asset))
+                            .child(div().text_size(px(12.5)).text_color(p.text).child(name))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .text_color(p.dim)
+                                    .truncate()
+                                    .child(dir),
+                            )
+                            .into_any_element()
+                    }
+                })),
+        )
+}
+
+fn has_collapsed_ancestor(rel_path: &str, collapsed: &HashSet<String>) -> bool {
+    let mut current = rel_path;
+    while let Some((parent, _)) = current.rsplit_once('/') {
+        if collapsed.contains(parent) {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+fn compute_dir_status_dots(diff: &GitDiffSummary) -> HashMap<String, FileChangeKind> {
+    let mut map = HashMap::new();
+    for stat in &diff.files {
+        let mut cur = stat.path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            map.entry(parent.to_string()).or_insert(stat.kind);
+            cur = parent;
+        }
+    }
+    map
+}

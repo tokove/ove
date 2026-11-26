@@ -1,0 +1,1583 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{EditorState, InputEvent, InputState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::*;
+use ove_core::git::{collect_git_summary, compute_line_diff, read_git_head_file};
+use ove_core::{
+    CodeTab, DiffLine, DiffTab, GitDiffSummary, ProjectIndex, SearchIntent, SearchMatch, SplitAxis,
+    TabId, TabKind, TabManager, TelemetryTracker, WorkspaceLayoutState, classify_search_input,
+    fuzzy_search_files, language_from_path,
+};
+use ove_web::{WebSurfaceHost, normalize_address_bar_url};
+use parking_lot::Mutex;
+
+use crate::center_stage::render_center_stage;
+use crate::sidebar::render_left_sidebar;
+use crate::terminal_dock::{TerminalPaneEvent, TerminalPaneView, render_terminal_split_tree};
+use crate::theme::{OvePalette, ove_custom_svg, ove_icon};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftTab {
+    Files,
+    Diff,
+    Search,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusZone {
+    Search,
+    Editor,
+    WebView,
+    Terminal(u64),
+}
+
+#[allow(dead_code)]
+impl FocusZone {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Search => "Search".to_string(),
+            Self::Editor => "Editor".to_string(),
+            Self::WebView => "WebView".to_string(),
+            Self::Terminal(id) => format!("Terminal #{id}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum RecentItem {
+    Web { url: String, display_host: String },
+    File { rel_path: String },
+}
+
+pub struct LaunchConfig {
+    pub workspace_root: PathBuf,
+    pub open_url: Option<String>,
+    pub dump_telemetry_path: Option<PathBuf>,
+}
+
+pub struct OveWorkbench {
+    pub palette: OvePalette,
+    pub workspace_root: PathBuf,
+    pub layout_state_path: PathBuf,
+    pub dump_telemetry_path: Option<PathBuf>,
+
+    pub left_tab: LeftTab,
+    pub show_sidebar: bool,
+    pub show_terminals: bool,
+    pub focus_zone: FocusZone,
+    pub active_terminal_id: u64,
+
+    // Search & project index
+    pub search_input: Entity<InputState>,
+    pub search_intent: SearchIntent,
+    pub search_matches: Vec<SearchMatch>,
+    pub project_index: ProjectIndex,
+    pub index_ready: bool,
+    pub collapsed_dirs: HashSet<String>,
+    pub recent_items: Vec<RecentItem>,
+
+    // Git diff
+    pub git_summary: GitDiffSummary,
+    pub staged_diff_paths: HashSet<String>,
+
+    // Unified center stage
+    pub tabs: TabManager,
+    pub code_editors: HashMap<TabId, Entity<EditorState>>,
+    pub web_hosts: HashMap<TabId, Entity<WebSurfaceHost>>,
+    pub web_url_inputs: HashMap<TabId, Entity<InputState>>,
+    pub diff_contents: HashMap<TabId, Vec<DiffLine>>,
+
+    // Right integrated terminals
+    pub layout_state: WorkspaceLayoutState,
+    pub next_terminal_id: u64,
+    pub terminal_panes: HashMap<u64, Entity<TerminalPaneView>>,
+
+    // Telemetry & background workers
+    pub telemetry: TelemetryTracker,
+    pub last_status_notice: Option<String>,
+    bg_index_slot: Arc<Mutex<Option<ProjectIndex>>>,
+    bg_git_slot: Arc<Mutex<Option<GitDiffSummary>>>,
+    bg_git_inflight: Arc<std::sync::atomic::AtomicBool>,
+    root_focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl OveWorkbench {
+    pub fn new(
+        config: LaunchConfig,
+        mut telemetry: TelemetryTracker,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        telemetry.mark_window_ready();
+
+        let layout_state_path = dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("ove")
+            .join(format!("layout-{:x}.json", stable_hash(&config.workspace_root)));
+        let layout_state = WorkspaceLayoutState::load_or_default(&layout_state_path);
+        let next_terminal_id = layout_state.terminal_tree.max_pane_id() + 1;
+
+        // Unified search input (starts empty with exact placeholder required by AGENTS.md)
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search files or enter a URL")
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &search_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let query = state.read(cx).value().to_string();
+                    this.on_search_changed(&query, cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.on_search_submit(window, cx);
+                }
+                InputEvent::Focus => {
+                    this.release_all_webview_focus(cx);
+                    this.focus_zone = FocusZone::Search;
+                    cx.notify();
+                }
+                InputEvent::Blur => {}
+            },
+        ));
+
+        // Spawn real terminal sessions for every leaf in the restored/default dual split layout
+        let mut terminal_panes = HashMap::new();
+        let pane_ids = layout_state.terminal_tree.pane_ids();
+        let active_terminal_id = pane_ids.first().copied().unwrap_or(1);
+        for pane_id in pane_ids {
+            let root = config.workspace_root.clone();
+            let pane = cx.new(|cx| TerminalPaneView::new(pane_id, root, cx));
+            subscriptions.push(cx.subscribe_in(
+                &pane,
+                window,
+                |this, _, event: &TerminalPaneEvent, window, cx| {
+                    this.handle_terminal_event(event.clone(), window, cx);
+                },
+            ));
+            terminal_panes.insert(pane_id, pane);
+        }
+
+        let mut recent_items = vec![RecentItem::Web {
+            url: "http://localhost:3000/".to_string(),
+            display_host: "localhost:3000".to_string(),
+        }];
+        for candidate in ["Cargo.toml", "AGENTS.md", "README.md", "src/main.rs"] {
+            if config.workspace_root.join(candidate).is_file() {
+                recent_items.push(RecentItem::File {
+                    rel_path: candidate.to_string(),
+                });
+            }
+        }
+
+        let mut this = Self {
+            palette: OvePalette::warm_paper(),
+            workspace_root: config.workspace_root.clone(),
+            layout_state_path,
+            dump_telemetry_path: config.dump_telemetry_path,
+            left_tab: LeftTab::Files,
+            show_sidebar: true,
+            show_terminals: true,
+            focus_zone: FocusZone::Editor,
+            active_terminal_id,
+            search_input,
+            search_intent: SearchIntent::Empty,
+            search_matches: Vec::new(),
+            project_index: ProjectIndex::default(),
+            index_ready: false,
+            collapsed_dirs: HashSet::new(),
+            recent_items,
+            git_summary: GitDiffSummary::default(),
+            staged_diff_paths: HashSet::new(),
+            tabs: TabManager::new(),
+            code_editors: HashMap::new(),
+            web_hosts: HashMap::new(),
+            web_url_inputs: HashMap::new(),
+            diff_contents: HashMap::new(),
+            layout_state,
+            next_terminal_id,
+            terminal_panes,
+            telemetry,
+            last_status_notice: None,
+            bg_index_slot: Arc::new(Mutex::new(None)),
+            bg_git_slot: Arc::new(Mutex::new(None)),
+            bg_git_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            root_focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        };
+
+        // 1. Prioritize immediate editability: open an existing workspace file right away.
+        this.open_initial_code_tab(window, cx);
+        this.telemetry.mark_editable_ready();
+
+        // Optional `--open-url` CLI flag for scripted technical validation.
+        if let Some(raw_url) = config.open_url
+            && let Some(normalized) = normalize_address_bar_url(&raw_url)
+        {
+            let host = raw_url
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .split('/')
+                .next()
+                .unwrap_or(&raw_url)
+                .to_string();
+            this.open_web_tab(normalized, host, window, cx);
+        }
+
+        // 2. Kick off background project indexing & Git status (never blocks startup!).
+        this.spawn_background_index();
+        this.trigger_git_refresh(cx);
+
+        // 3. Start coalesced 16ms (~60Hz) terminal + background sync timer.
+        this.start_coalesced_sync_loop(cx);
+
+        // 4. Register clean shutdown hook: persist split layout & terminate all terminals on exit.
+        let entity_for_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let _ = entity_for_close.update(cx, |wb, cx| {
+                wb.shutdown_all_and_persist(cx);
+            });
+            true
+        });
+
+        this
+    }
+
+    pub fn workspace_name(&self) -> String {
+        self.workspace_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.workspace_root.to_string_lossy().into_owned())
+    }
+
+    pub fn workspace_display_path(&self) -> String {
+        if let Some(home) = dirs::home_dir()
+            && let Ok(rel) = self.workspace_root.strip_prefix(&home)
+        {
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            if rel_s.is_empty() {
+                return "~".to_string();
+            }
+            return format!("~/{rel_s}");
+        }
+        self.workspace_root
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    pub fn active_code_rel_path(&self) -> Option<String> {
+        match self.tabs.active_tab()?.kind {
+            TabKind::Code(ref c) => Some(c.relative_path.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn active_diff_rel_path(&self) -> Option<String> {
+        match self.tabs.active_tab()?.kind {
+            TabKind::Diff(ref d) => Some(d.relative_path.clone()),
+            _ => None,
+        }
+    }
+
+    fn open_initial_code_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let candidates = [
+            "crates/ove-app/src/main.rs",
+            "src/main.rs",
+            "AGENTS.md",
+            "Cargo.toml",
+            "README.md",
+        ];
+        for rel in candidates {
+            if self.workspace_root.join(rel).is_file() {
+                self.open_file_by_rel_path(rel, window, cx);
+                return;
+            }
+        }
+
+        // Empty directory fallback: create an immediately editable scratch buffer.
+        let scratch_rel = "untitled.rs".to_string();
+        let initial = "// ove — start typing immediately\nfn main() {\n    println!(\"hello ove\");\n}\n".to_string();
+        let (tab_id, _) = self.tabs.open_code_tab(CodeTab {
+            path: self.workspace_root.join(&scratch_rel),
+            relative_path: scratch_rel,
+            language: "rust".to_string(),
+            dirty: false,
+            disk_conflict: false,
+            disk_snapshot: initial.clone(),
+        });
+        self.create_editor_for_tab(tab_id, "rust", initial, window, cx);
+    }
+
+    pub fn open_file_by_rel_path(
+        &mut self,
+        rel_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let full_path = self.workspace_root.join(rel_path);
+        let content = std::fs::read_to_string(&full_path).unwrap_or_else(|err| {
+            format!("// Unable to read {rel_path}: {err}\n")
+        });
+        let lang = language_from_path(rel_path).to_string();
+
+        let (tab_id, newly_created) = self.tabs.open_code_tab(CodeTab {
+            path: full_path,
+            relative_path: rel_path.to_string(),
+            language: lang.clone(),
+            dirty: false,
+            disk_conflict: false,
+            disk_snapshot: content.clone(),
+        });
+
+        if newly_created {
+            self.create_editor_for_tab(tab_id, &lang, content, window, cx);
+        }
+
+        self.record_recent_file(rel_path);
+        self.sync_webview_visibility(cx);
+        self.focus_zone = FocusZone::Editor;
+        if let Some(editor) = self.code_editors.get(&tab_id) {
+            editor.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn create_editor_for_tab(
+        &mut self,
+        tab_id: TabId,
+        language: &str,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = language.to_string();
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(lang)
+                .line_number(true)
+                .soft_wrap(false)
+                .searchable(true)
+                .default_value(content)
+        });
+
+        let sub = cx.subscribe_in(
+            &editor,
+            window,
+            move |this, state, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    let current = state.read(cx).value().to_string();
+                    if let Some(tab) = this.tabs.tab_mut(tab_id)
+                        && let TabKind::Code(code) = &mut tab.kind
+                    {
+                        code.dirty = current != code.disk_snapshot;
+                    }
+                    cx.notify();
+                }
+                InputEvent::Focus => {
+                    this.on_editor_focused(cx);
+                }
+                _ => {}
+            },
+        );
+        self._subscriptions.push(sub);
+        self.code_editors.insert(tab_id, editor);
+    }
+
+    pub fn save_code_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let Some(editor) = self.code_editors.get(&tab_id) else {
+            return;
+        };
+        let text = editor.read(cx).value().to_string();
+        let path_to_write = match self.tabs.tab_mut(tab_id) {
+            Some(tab) => match &mut tab.kind {
+                TabKind::Code(code) => Some(code.path.clone()),
+                _ => None,
+            },
+            None => None,
+        };
+
+        if let Some(path) = path_to_write {
+            match std::fs::write(&path, &text) {
+                Ok(()) => {
+                    if let Some(tab) = self.tabs.tab_mut(tab_id)
+                        && let TabKind::Code(code) = &mut tab.kind
+                    {
+                        code.dirty = false;
+                        code.disk_conflict = false;
+                        code.disk_snapshot = text;
+                    }
+                    self.last_status_notice = Some("Saved".to_string());
+                    self.trigger_git_refresh(cx);
+                }
+                Err(err) => {
+                    self.last_status_notice = Some(format!("Save failed: {err}"));
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn save_active_code_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.tabs.active_id()
+            && self.code_editors.contains_key(&id)
+        {
+            self.save_code_tab(id, cx);
+        }
+    }
+
+    pub fn open_web_tab(
+        &mut self,
+        url: String,
+        display_host: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (tab_id, newly_created) = self.tabs.open_web_tab(url.clone(), display_host.clone());
+        if newly_created {
+            // Lazy browser initialization: WebSurfaceHost is ONLY instantiated here on first Web tab!
+            let host = cx.new(|_| WebSurfaceHost::new(url.clone()));
+            let url_input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Enter URL or localhost:3000")
+                    .default_value(url.clone())
+            });
+
+            let sub = cx.subscribe_in(
+                &url_input,
+                window,
+                move |this, state, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        let raw = state.read(cx).value().to_string();
+                        if let Some(normalized) = normalize_address_bar_url(&raw) {
+                            this.navigate_web_tab(tab_id, normalized, window, cx);
+                        }
+                    }
+                },
+            );
+            self._subscriptions.push(sub);
+            self.web_hosts.insert(tab_id, host);
+            self.web_url_inputs.insert(tab_id, url_input);
+        }
+
+        self.record_recent_web(url, display_host);
+        self.sync_webview_visibility(cx);
+        self.focus_zone = FocusZone::WebView;
+        cx.notify();
+    }
+
+    pub fn navigate_web_tab(
+        &mut self,
+        tab_id: TabId,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(host) = self.web_hosts.get(&tab_id) {
+            host.update(cx, |h, cx| h.navigate(url.clone(), cx));
+        }
+        if let Some(input) = self.web_url_inputs.get(&tab_id) {
+            input.update(cx, |s, cx| s.set_value(url.clone(), window, cx));
+        }
+        if let Some(tab) = self.tabs.tab_mut(tab_id)
+            && let TabKind::Web(web) = &mut tab.kind
+        {
+            web.url = url.clone();
+            let host = url
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .split('/')
+                .next()
+                .unwrap_or(&url)
+                .to_string();
+            web.title = host.clone();
+            tab.title = host;
+        }
+        cx.notify();
+    }
+
+    pub fn web_go_back(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(host) = self.web_hosts.get(&tab_id) {
+            host.update(cx, |h, cx| h.go_back(cx));
+            let next = host.read(cx).snapshot().current_url;
+            if let Some(input) = self.web_url_inputs.get(&tab_id) {
+                input.update(cx, |s, cx| s.set_value(next, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn web_go_forward(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(host) = self.web_hosts.get(&tab_id) {
+            host.update(cx, |h, cx| h.go_forward(cx));
+            let next = host.read(cx).snapshot().current_url;
+            if let Some(input) = self.web_url_inputs.get(&tab_id) {
+                input.update(cx, |s, cx| s.set_value(next, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn web_reload(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if let Some(host) = self.web_hosts.get(&tab_id) {
+            host.update(cx, |h, cx| h.reload(cx));
+        }
+    }
+
+    pub fn open_diff_tab(
+        &mut self,
+        relative_path: String,
+        added: usize,
+        removed: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Load line-by-line diff lazily on demand when the user clicks the file.
+        let old_text = read_git_head_file(&self.workspace_root, &relative_path);
+        let new_text = std::fs::read_to_string(self.workspace_root.join(&relative_path))
+            .unwrap_or_default();
+        let lines = compute_line_diff(&old_text, &new_text);
+
+        let (tab_id, _) = self.tabs.open_diff_tab(DiffTab {
+            relative_path,
+            added,
+            removed,
+        });
+        self.diff_contents.insert(tab_id, lines);
+        self.sync_webview_visibility(cx);
+        self.focus_zone = FocusZone::Editor;
+        cx.notify();
+    }
+
+    pub fn open_disk_conflict_diff(
+        &mut self,
+        code_tab_id: TabId,
+        relative_path: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let buffer_text = self
+            .code_editors
+            .get(&code_tab_id)
+            .map(|ed| ed.read(cx).value().to_string())
+            .unwrap_or_default();
+        let disk_text = std::fs::read_to_string(self.workspace_root.join(&relative_path))
+            .unwrap_or_default();
+        let lines = compute_line_diff(&buffer_text, &disk_text);
+        let added = lines
+            .iter()
+            .filter(|l| l.kind == ove_core::DiffLineKind::Added)
+            .count();
+        let removed = lines
+            .iter()
+            .filter(|l| l.kind == ove_core::DiffLineKind::Removed)
+            .count();
+
+        let (diff_id, _) = self.tabs.open_diff_tab(DiffTab {
+            relative_path,
+            added,
+            removed,
+        });
+        self.diff_contents.insert(diff_id, lines);
+        self.sync_webview_visibility(cx);
+        cx.notify();
+    }
+
+    pub fn reload_code_tab_from_disk(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = match self.tabs.tab_mut(tab_id) {
+            Some(tab) => match &tab.kind {
+                TabKind::Code(c) => Some(c.path.clone()),
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some(path) = path
+            && let Ok(disk_text) = std::fs::read_to_string(&path)
+        {
+            if let Some(editor) = self.code_editors.get(&tab_id) {
+                editor.update(cx, |s, cx| s.set_value(disk_text.clone(), window, cx));
+            }
+            if let Some(tab) = self.tabs.tab_mut(tab_id)
+                && let TabKind::Code(code) = &mut tab.kind
+            {
+                code.dirty = false;
+                code.disk_conflict = false;
+                code.disk_snapshot = disk_text;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn dismiss_disk_conflict(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.tab_mut(tab_id)
+            && let TabKind::Code(code) = &mut tab.kind
+        {
+            code.disk_conflict = false;
+        }
+        cx.notify();
+    }
+
+    pub fn activate_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.activate(id) {
+            return;
+        }
+        self.sync_webview_visibility(cx);
+        match self.tabs.active_tab().map(|t| &t.kind) {
+            Some(TabKind::Code(_)) => {
+                self.focus_zone = FocusZone::Editor;
+                if let Some(editor) = self.code_editors.get(&id) {
+                    editor.update(cx, |s, cx| s.focus(window, cx));
+                }
+            }
+            Some(TabKind::Web(_)) => {
+                self.focus_zone = FocusZone::WebView;
+            }
+            Some(TabKind::Diff(_)) | None => {
+                self.focus_zone = FocusZone::Editor;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(host) = self.web_hosts.remove(&id) {
+            host.update(cx, |h, cx| h.set_visible(false, cx));
+        }
+        self.web_url_inputs.remove(&id);
+        self.code_editors.remove(&id);
+        self.diff_contents.remove(&id);
+        self.tabs.close_tab(id);
+        self.sync_webview_visibility(cx);
+        if let Some(next_id) = self.tabs.active_id() {
+            self.activate_tab(next_id, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn focus_first_code_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let code_id = self
+            .tabs
+            .tabs()
+            .iter()
+            .find(|t| matches!(t.kind, TabKind::Code(_)))
+            .map(|t| t.id);
+        if let Some(id) = code_id {
+            self.activate_tab(id, window, cx);
+        }
+    }
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_sidebar = true;
+        self.left_tab = LeftTab::Search;
+        self.release_all_webview_focus(cx);
+        self.search_input.update(cx, |s, cx| s.focus(window, cx));
+        self.focus_zone = FocusZone::Search;
+        cx.notify();
+    }
+
+    pub fn on_editor_focused(&mut self, cx: &mut Context<Self>) {
+        self.release_all_webview_focus(cx);
+        self.focus_zone = FocusZone::Editor;
+        cx.notify();
+    }
+
+    pub fn toggle_dir(&mut self, rel: &str, cx: &mut Context<Self>) {
+        if !self.collapsed_dirs.remove(rel) {
+            self.collapsed_dirs.insert(rel.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_stage_marker(&mut self, rel: &str, cx: &mut Context<Self>) {
+        if !self.staged_diff_paths.remove(rel) {
+            self.staged_diff_paths.insert(rel.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_stage_all(&mut self, cx: &mut Context<Self>) {
+        if self.staged_diff_paths.len() == self.git_summary.files.len() {
+            self.staged_diff_paths.clear();
+        } else {
+            self.staged_diff_paths = self
+                .git_summary
+                .files
+                .iter()
+                .map(|f| f.path.clone())
+                .collect();
+        }
+        cx.notify();
+    }
+
+    fn sync_webview_visibility(&mut self, cx: &mut Context<Self>) {
+        let active_web_id = match self.tabs.active_tab() {
+            Some(tab) if tab.is_web() => Some(tab.id),
+            _ => None,
+        };
+        for (&id, host) in &self.web_hosts {
+            let should_show = active_web_id == Some(id);
+            host.update(cx, |h, cx| h.set_visible(should_show, cx));
+        }
+    }
+
+    fn release_all_webview_focus(&self, cx: &App) {
+        for host in self.web_hosts.values() {
+            host.read(cx).release_native_focus(cx);
+        }
+    }
+
+    fn on_search_changed(&mut self, query: &str, cx: &mut Context<Self>) {
+        let started = Instant::now();
+        let intent = classify_search_input(query);
+        match &intent {
+            SearchIntent::FindFiles { query } => {
+                self.search_matches =
+                    fuzzy_search_files(&self.project_index.file_paths, query, 50);
+                self.telemetry
+                    .record_search_duration(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            _ => {
+                self.search_matches.clear();
+            }
+        }
+        self.search_intent = intent;
+        cx.notify();
+    }
+
+    fn on_search_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.search_intent.clone() {
+            SearchIntent::OpenUrl {
+                normalized,
+                display_host,
+                ..
+            } => {
+                self.open_web_tab(normalized, display_host, window, cx);
+                self.search_input
+                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                self.search_intent = SearchIntent::Empty;
+                self.search_matches.clear();
+            }
+            SearchIntent::FindFiles { .. } => {
+                if let Some(top) = self.search_matches.first().cloned() {
+                    self.open_file_by_rel_path(&top.path, window, cx);
+                }
+            }
+            SearchIntent::Empty => {}
+        }
+    }
+
+    fn handle_terminal_event(
+        &mut self,
+        event: TerminalPaneEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TerminalPaneEvent::Focused(pane_id) => {
+                self.release_all_webview_focus(cx);
+                self.active_terminal_id = pane_id;
+                self.focus_zone = FocusZone::Terminal(pane_id);
+                cx.notify();
+            }
+            TerminalPaneEvent::SplitRequested { pane_id, axis } => {
+                self.split_terminal_pane(pane_id, axis, window, cx);
+            }
+            TerminalPaneEvent::CloseRequested(pane_id) => {
+                self.close_terminal_pane(pane_id, cx);
+            }
+        }
+    }
+
+    pub fn split_active_terminal(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {
+        let target_id = self.active_terminal_id;
+        let new_id = self.next_terminal_id;
+        self.next_terminal_id += 1;
+
+        if self
+            .layout_state
+            .terminal_tree
+            .split_pane(target_id, axis, new_id)
+        {
+            let root = self.workspace_root.clone();
+            let pane = cx.new(|cx| TerminalPaneView::new(new_id, root, cx));
+            let sub = cx.subscribe(&pane, |this, _, event: &TerminalPaneEvent, cx| {
+                if let TerminalPaneEvent::Focused(id) = event {
+                    this.release_all_webview_focus(cx);
+                    this.active_terminal_id = *id;
+                    this.focus_zone = FocusZone::Terminal(*id);
+                    cx.notify();
+                } else if let TerminalPaneEvent::CloseRequested(id) = event {
+                    this.close_terminal_pane(*id, cx);
+                } else if let TerminalPaneEvent::SplitRequested { pane_id, axis } = event {
+                    this.active_terminal_id = *pane_id;
+                    this.split_active_terminal(*axis, cx);
+                }
+            });
+            self._subscriptions.push(sub);
+            self.terminal_panes.insert(new_id, pane);
+            self.active_terminal_id = new_id;
+            self.show_terminals = true;
+            let _ = self.layout_state.save(&self.layout_state_path);
+            cx.notify();
+        }
+    }
+
+    fn split_terminal_pane(
+        &mut self,
+        target_id: u64,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_id = self.next_terminal_id;
+        self.next_terminal_id += 1;
+
+        if self
+            .layout_state
+            .terminal_tree
+            .split_pane(target_id, axis, new_id)
+        {
+            let root = self.workspace_root.clone();
+            let pane = cx.new(|cx| TerminalPaneView::new(new_id, root, cx));
+            let sub = cx.subscribe_in(
+                &pane,
+                window,
+                |this, _, event: &TerminalPaneEvent, window, cx| {
+                    this.handle_terminal_event(event.clone(), window, cx);
+                },
+            );
+            self._subscriptions.push(sub);
+            self.terminal_panes.insert(new_id, pane);
+            self.active_terminal_id = new_id;
+            let _ = self.layout_state.save(&self.layout_state_path);
+            cx.notify();
+        }
+    }
+
+    fn close_terminal_pane(&mut self, pane_id: u64, cx: &mut Context<Self>) {
+        if let Some(pane) = self.terminal_panes.remove(&pane_id) {
+            pane.update(cx, |view, _| view.shutdown());
+        }
+
+        let current_tree = self.layout_state.terminal_tree.clone();
+        match current_tree.remove_pane(pane_id) {
+            Some(next_tree) => {
+                self.layout_state.terminal_tree = next_tree;
+                if self.active_terminal_id == pane_id {
+                    self.active_terminal_id = self
+                        .layout_state
+                        .terminal_tree
+                        .pane_ids()
+                        .first()
+                        .copied()
+                        .unwrap_or(1);
+                }
+            }
+            None => {
+                // Closing the last pane respawns a fresh clean shell so the dock remains usable.
+                let fresh_id = self.next_terminal_id;
+                self.next_terminal_id += 1;
+                self.layout_state.terminal_tree =
+                    ove_core::TerminalLayoutNode::Leaf { pane_id: fresh_id };
+                let root = self.workspace_root.clone();
+                let pane = cx.new(|cx| TerminalPaneView::new(fresh_id, root, cx));
+                self.terminal_panes.insert(fresh_id, pane);
+                self.active_terminal_id = fresh_id;
+            }
+        }
+        let _ = self.layout_state.save(&self.layout_state_path);
+        cx.notify();
+    }
+
+    pub fn toggle_dual_stress(&mut self, cx: &mut Context<Self>) {
+        for pane in self.terminal_panes.values() {
+            pane.update(cx, |view, cx| view.toggle_stress_output(cx));
+        }
+        cx.notify();
+    }
+
+    fn any_stress_running(&self, cx: &App) -> bool {
+        self.terminal_panes
+            .values()
+            .any(|pane| pane.read(cx).is_stress_running())
+    }
+
+    fn spawn_background_index(&self) {
+        let root = self.workspace_root.clone();
+        let slot = self.bg_index_slot.clone();
+        std::thread::Builder::new()
+            .name("ove-indexer".to_string())
+            .spawn(move || {
+                let index = ProjectIndex::build(&root, 40_000);
+                *slot.lock() = Some(index);
+            })
+            .ok();
+    }
+
+    pub fn trigger_git_refresh(&self, _cx: &mut Context<Self>) {
+        if self
+            .bg_git_inflight
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let root = self.workspace_root.clone();
+        let slot = self.bg_git_slot.clone();
+        let inflight = self.bg_git_inflight.clone();
+        std::thread::Builder::new()
+            .name("ove-git-diff".to_string())
+            .spawn(move || {
+                let summary = collect_git_summary(&root);
+                *slot.lock() = Some(summary);
+                inflight.store(false, std::sync::atomic::Ordering::Release);
+            })
+            .ok();
+    }
+
+    fn start_coalesced_sync_loop(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            let mut tick_count: u64 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                tick_count = tick_count.wrapping_add(1);
+
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        this.on_sync_tick(tick_count, cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn on_sync_tick(&mut self, tick_count: u64, cx: &mut Context<Self>) {
+        // 1. Poll coalesced terminal updates (~60Hz cap prevents UI starvation under heavy output).
+        let mut any_dirty = false;
+        let mut agg_rate: u64 = 0;
+        let mut agg_coalesced: u64 = 0;
+
+        for pane in self.terminal_panes.values() {
+            let dirty = pane.update(cx, |view, cx| view.poll_updates(cx));
+            let tp = pane.read(cx).throughput();
+            agg_rate = agg_rate.saturating_add(tp.approx_lines_per_sec);
+            agg_coalesced = agg_coalesced.saturating_add(tp.wakeups_coalesced);
+            if dirty {
+                any_dirty = true;
+            }
+        }
+        self.telemetry
+            .update_terminal_throughput(agg_rate, 0, agg_coalesced);
+
+        // 2. Consume completed background project index.
+        if let Some(index) = self.bg_index_slot.lock().take() {
+            self.telemetry
+                .record_project_index(index.build_duration_ms, index.file_paths.len());
+            self.project_index = index;
+            self.index_ready = true;
+            if let SearchIntent::FindFiles { ref query } = self.search_intent {
+                self.search_matches =
+                    fuzzy_search_files(&self.project_index.file_paths, query, 50);
+            }
+            any_dirty = true;
+        }
+
+        // 3. Consume completed background Git diff snapshot.
+        if let Some(summary) = self.bg_git_slot.lock().take() {
+            if summary != self.git_summary {
+                self.git_summary = summary;
+                any_dirty = true;
+            }
+        }
+
+        // 4. Every ~2.5s (150 ticks @ 16ms): refresh Git diff & check external disk modifications.
+        if tick_count % 150 == 0 {
+            self.trigger_git_refresh(cx);
+            self.check_external_disk_changes();
+        }
+
+        if any_dirty {
+            cx.notify();
+        }
+    }
+
+    fn check_external_disk_changes(&mut self) {
+        let code_paths: Vec<(String, PathBuf)> = self
+            .tabs
+            .tabs()
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TabKind::Code(c) => Some((c.relative_path.clone(), c.path.clone())),
+                _ => None,
+            })
+            .collect();
+
+        for (rel, path) in code_paths {
+            if let Ok(disk_content) = std::fs::read_to_string(&path) {
+                self.tabs.notify_disk_content(&rel, &disk_content);
+            }
+        }
+    }
+
+    pub fn dump_telemetry_to_default_file(&mut self, cx: &mut Context<Self>) {
+        let target = self.dump_telemetry_path.clone().unwrap_or_else(|| {
+            self.workspace_root
+                .join("bench-results")
+                .join("ove-telemetry.json")
+        });
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let snap = self.telemetry.snapshot();
+        if let Ok(json) = serde_json::to_string_pretty(&snap)
+            && std::fs::write(&target, json).is_ok()
+        {
+            self.last_status_notice = Some(format!("Telemetry saved: {}", target.display()));
+            cx.notify();
+        }
+    }
+
+    fn shutdown_all_and_persist(&mut self, cx: &mut Context<Self>) {
+        let _ = self.layout_state.save(&self.layout_state_path);
+        if self.dump_telemetry_path.is_some() {
+            self.dump_telemetry_to_default_file(cx);
+        }
+        for pane in self.terminal_panes.values() {
+            pane.update(cx, |view, _| view.shutdown());
+        }
+        for host in self.web_hosts.values() {
+            host.update(cx, |h, cx| h.set_visible(false, cx));
+        }
+    }
+
+    fn record_recent_file(&mut self, rel_path: &str) {
+        self.recent_items
+            .retain(|item| !matches!(item, RecentItem::File { rel_path: p } if p == rel_path));
+        self.recent_items.insert(
+            0,
+            RecentItem::File {
+                rel_path: rel_path.to_string(),
+            },
+        );
+        self.recent_items.truncate(12);
+    }
+
+    fn record_recent_web(&mut self, url: String, display_host: String) {
+        self.recent_items
+            .retain(|item| !matches!(item, RecentItem::Web { url: u, .. } if u == &url));
+        self.recent_items
+            .insert(0, RecentItem::Web { url, display_host });
+        self.recent_items.truncate(12);
+    }
+
+    fn handle_global_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        if !ks.modifiers.control || ks.modifiers.alt {
+            return;
+        }
+        match ks.key.as_str() {
+            "p" | "k" => {
+                self.focus_search(window, cx);
+                cx.stop_propagation();
+            }
+            "s" => {
+                self.save_active_code_tab(cx);
+                cx.stop_propagation();
+            }
+            "1" => {
+                self.focus_search(window, cx);
+                cx.stop_propagation();
+            }
+            "2" => {
+                if let Some(id) = self.tabs.active_id() {
+                    self.activate_tab(id, window, cx);
+                }
+                cx.stop_propagation();
+            }
+            "3" => {
+                self.show_terminals = true;
+                self.release_all_webview_focus(cx);
+                if let Some(pane) = self.terminal_panes.get(&self.active_terminal_id) {
+                    let fh = pane.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                    self.focus_zone = FocusZone::Terminal(self.active_terminal_id);
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "\\" => {
+                let axis = if ks.modifiers.shift {
+                    SplitAxis::Vertical
+                } else {
+                    SplitAxis::Horizontal
+                };
+                self.split_active_terminal(axis, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let ws_path = self.workspace_display_path();
+        let branch = self
+            .git_summary
+            .branch
+            .clone()
+            .unwrap_or_else(|| "main".to_string());
+
+        // Titlebar: height 34px, bg `--panel`, border-bottom `--border`
+        div()
+            .h(px(34.))
+            .pl(px(8.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .bg(p.panel)
+            .border_b_1()
+            .border_color(p.border)
+            // `ove` serif wordmark (EB Garamond / Georgia 19px #1F1D1A)
+            .child(
+                div()
+                    .ml(px(8.))
+                    .mr(px(10.))
+                    .mt(px(-2.))
+                    .font_family("EB Garamond")
+                    .text_size(px(19.))
+                    .text_color(p.wordmark)
+                    .child("ove"),
+            )
+            // Menu icon button
+            .child(
+                div()
+                    .id("title-menu-btn")
+                    .h(px(24.))
+                    .px(px(7.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .hover(|s| s.bg(p.hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_sidebar = !this.show_sidebar;
+                        cx.notify();
+                    }))
+                    .child(ove_icon(IconName::Menu, 14., p.muted)),
+            )
+            // Workspace path pill
+            .child(
+                div()
+                    .id("title-workspace-btn")
+                    .h(px(24.))
+                    .px(px(7.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(12.5))
+                    .text_color(p.text)
+                    .hover(|s| s.bg(p.hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.focus_search(window, cx);
+                    }))
+                    .child(ws_path)
+                    .child(ove_icon(IconName::ChevronDown, 11., p.dim)),
+            )
+            // Vertical separator `.tsep`
+            .child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(p.border2))
+            // Git branch chip
+            .child(
+                div()
+                    .id("title-branch-btn")
+                    .h(px(24.))
+                    .px(px(7.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(12.5))
+                    .text_color(p.muted)
+                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_sidebar = true;
+                        this.left_tab = LeftTab::Diff;
+                        this.trigger_git_refresh(cx);
+                        cx.notify();
+                    }))
+                    .child(ove_icon(IconName::GitBranch, 13., p.muted))
+                    .child(branch)
+                    .child(ove_icon(IconName::ChevronDown, 11., p.dim)),
+            )
+            // Draggable spacer
+            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            // Windows 46×34 window controls with 10×10 1px-stroke SVGs
+            .child(
+                div()
+                    .id("wc-min")
+                    .w(px(46.))
+                    .h(px(34.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(p.hover))
+                    .on_click(|_, window, _| window.minimize_window())
+                    .child(ove_custom_svg("ove-icons/wc-min.svg", 10., rgb(0x3B372F).into())),
+            )
+            .child(
+                div()
+                    .id("wc-max")
+                    .w(px(46.))
+                    .h(px(34.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(p.hover))
+                    .on_click(|_, window, _| window.zoom_window())
+                    .child(ove_custom_svg("ove-icons/wc-max.svg", 10., rgb(0x3B372F).into())),
+            )
+            .child(
+                div()
+                    .id("wc-close")
+                    .w(px(46.))
+                    .h(px(34.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(0x3B372F))
+                    .hover(move |s| s.bg(p.close_red).text_color(rgb(0xFFFFFF)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.shutdown_all_and_persist(cx);
+                        window.remove_window();
+                    }))
+                    .child(
+                        svg()
+                            .path("ove-icons/wc-close.svg")
+                            .flex_none()
+                            .w(px(10.))
+                            .h(px(10.)),
+                    ),
+            )
+    }
+
+    fn render_right_terminal_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let pane_count = self.terminal_panes.len();
+        let stress_on = self.any_stress_running(cx);
+
+        div()
+            .id("ove-right-terminal-col")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(p.bg)
+            // Terminal dock header: `>_ Terminal [count]` + 3 icon tools (`+`, split, `⋯`)
+            .child(
+                div()
+                    .h(px(32.))
+                    .pl(px(10.))
+                    .pr(px(6.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(p.panel)
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .text_color(p.text)
+                            .child(ove_icon(IconName::Terminal, 13., p.muted))
+                            .child("Terminal")
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .rounded(px(8.))
+                                    .bg(p.hover)
+                                    .text_size(px(10.5))
+                                    .line_height(px(15.))
+                                    .text_color(p.muted)
+                                    .child(format!("{pane_count}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(
+                                term_bar_btn("term-bar-new", IconName::Plus, p).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.split_active_terminal(SplitAxis::Vertical, cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                term_bar_btn("term-bar-split-v", IconName::Rows2, p).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.split_active_terminal(SplitAxis::Vertical, cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("term-bar-more")
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if stress_on {
+                                        p.accent_soft
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .hover(|s| s.bg(p.hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_dual_stress(cx);
+                                    }))
+                                    .child(ove_icon(
+                                        IconName::Ellipsis,
+                                        14.,
+                                        if stress_on { p.accent2 } else { p.muted },
+                                    )),
+                            ),
+                    ),
+            )
+            // Resizable terminal split panes
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(render_terminal_split_tree(
+                        &self.layout_state.terminal_tree,
+                        &self.terminal_panes,
+                        "root".to_string(),
+                    )),
+            )
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let branch = self
+            .git_summary
+            .branch
+            .clone()
+            .unwrap_or_else(|| "main".to_string());
+        let changed = self.git_summary.files.len();
+
+        let (ctx_primary, ctx_lang) = match self.tabs.active_tab() {
+            Some(tab) => match &tab.kind {
+                TabKind::Web(w) => (format!("{} · 200 OK", w.title), "HTML".to_string()),
+                TabKind::Code(c) => {
+                    let pos = self
+                        .code_editors
+                        .get(&tab.id)
+                        .map(|ed| {
+                            let pos = ed.read(cx).cursor_position();
+                            format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)
+                        })
+                        .unwrap_or_else(|| "Ln 1, Col 1".to_string());
+                    (pos, capitalize(&c.language))
+                }
+                TabKind::Diff(d) => (
+                    format!("+{} −{}", d.added, d.removed),
+                    "Rust".to_string(),
+                ),
+            },
+            None => ("Ready".to_string(), "Plain".to_string()),
+        };
+
+        // Status bar: 26px height, left git/diagnostic summary & right contextual readout
+        div()
+            .h(px(26.))
+            .px(px(6.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .bg(p.panel)
+            .border_t_1()
+            .border_color(p.border)
+            .text_size(px(11.5))
+            .text_color(p.muted)
+            .child(
+                status_btn("sb-sidebar", self.show_sidebar, p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_sidebar = !this.show_sidebar;
+                        cx.notify();
+                    }))
+                    .child(ove_icon(
+                        IconName::PanelLeft,
+                        13.,
+                        if self.show_sidebar { p.accent2 } else { p.muted },
+                    )),
+            )
+            .child(
+                status_btn("sb-branch", false, p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_sidebar = true;
+                        this.left_tab = LeftTab::Diff;
+                        this.trigger_git_refresh(cx);
+                        cx.notify();
+                    }))
+                    .child(ove_icon(IconName::GitBranch, 13., p.muted))
+                    .child(branch),
+            )
+            .child(
+                status_btn("sb-warn", false, p)
+                    .child(ove_icon(IconName::TriangleAlert, 13., p.amber))
+                    .child(format!("{changed}")),
+            )
+            .child(
+                status_btn("sb-err", false, p)
+                    .child(ove_icon(IconName::CircleX, 13., p.muted))
+                    .child("0"),
+            )
+            .child(div().flex_1())
+            .child(status_btn("sb-ctx", false, p).child(ctx_primary))
+            .child(status_btn("sb-lang", false, p).child(ctx_lang))
+            .child(status_btn("sb-enc", false, p).child("UTF-8"))
+            .child(status_btn("sb-eol", false, p).child("LF"))
+            .child(
+                status_btn("sb-term-toggle", false, p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_terminals = !this.show_terminals;
+                        cx.notify();
+                    }))
+                    .child(ove_icon(IconName::Terminal, 13., p.muted)),
+            )
+    }
+}
+
+impl Render for OveWorkbench {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.telemetry.record_ui_frame();
+        let p = self.palette;
+
+        let mut main_columns = h_resizable("ove-main-columns");
+
+        if self.show_sidebar {
+            main_columns = main_columns.child(
+                resizable_panel()
+                    .size(px(self.layout_state.sidebar_width))
+                    .size_range(px(190.)..px(420.))
+                    .child(render_left_sidebar(self, window, cx)),
+            );
+        }
+
+        main_columns = main_columns.child(
+            resizable_panel()
+                .size_range(px(340.)..px(2400.))
+                .child(render_center_stage(self, window, cx)),
+        );
+
+        if self.show_terminals {
+            main_columns = main_columns.child(
+                resizable_panel()
+                    .size(px(self.layout_state.terminal_dock_width))
+                    .size_range(px(260.)..px(820.))
+                    .child(self.render_right_terminal_column(cx)),
+            );
+        }
+
+        div()
+            .id("ove-root")
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(Self::handle_global_key_down))
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(p.bg)
+            .text_color(p.text)
+            .text_size(px(12.5))
+            // 1. Custom 34px Titlebar
+            .child(self.render_title_bar(cx))
+            // 2. Resizable 3-Column Workbench (18% | 52% | 30%)
+            .child(div().flex_1().min_h_0().w_full().child(main_columns))
+            // 3. Quiet 26px Status Bar
+            .child(self.render_status_bar(cx))
+    }
+}
+
+fn term_bar_btn(id: &'static str, icon: IconName, p: OvePalette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(24.))
+        .h(px(24.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(p.hover))
+        .child(ove_icon(icon, 14., p.muted))
+}
+
+fn status_btn(id: &'static str, active: bool, p: OvePalette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(20.))
+        .px(px(6.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .text_color(if active { p.accent2 } else { p.muted })
+        .hover(move |s| s.bg(p.hover).text_color(p.text))
+}
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn stable_hash(path: &std::path::Path) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in path.to_string_lossy().as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}

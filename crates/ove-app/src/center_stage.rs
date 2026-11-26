@@ -1,0 +1,702 @@
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Editor, Input};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use ove_core::{DiffLineKind, SplitAxis, Tab, TabKind};
+
+use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_icon};
+use crate::workbench::OveWorkbench;
+
+pub fn render_center_stage(
+    wb: &OveWorkbench,
+    window: &mut Window,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    let p = wb.palette;
+    let tabs: Vec<Tab> = wb.tabs.tabs().to_vec();
+    let active_id = wb.tabs.active_id();
+
+    div()
+        .id("ove-center-stage")
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(p.bg)
+        // Unified tab bar (32px, `--panel` `#F3F1EA`, seamless active tab overlap)
+        .child(render_unified_tab_bar(&tabs, active_id, p, cx))
+        .child(match wb.tabs.active_tab() {
+            Some(tab) => match &tab.kind {
+                TabKind::Code(code) => render_code_view(wb, tab.id, code, cx).into_any_element(),
+                TabKind::Web(web) => {
+                    render_web_view(wb, tab.id, web, window, cx).into_any_element()
+                }
+                TabKind::Diff(diff) => render_diff_view(wb, tab.id, diff, cx).into_any_element(),
+            },
+            None => render_empty_stage(p, cx).into_any_element(),
+        })
+}
+
+fn render_unified_tab_bar(
+    tabs: &[Tab],
+    active_id: Option<u64>,
+    p: OvePalette,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    div()
+        .h(px(32.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .bg(p.panel)
+        .border_b_1()
+        .border_color(p.border)
+        .child(
+            div()
+                .id("center-tabs-strip")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_end()
+                .children(tabs.iter().map(|tab| {
+                    let id = tab.id;
+                    let is_active = active_id == Some(id);
+                    let is_dirty = tab.is_dirty();
+
+                    let (icon_asset, label, suffix) = match &tab.kind {
+                        TabKind::Code(_) => {
+                            let ext = std::path::Path::new(&tab.title)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|s| s.to_ascii_lowercase());
+                            (
+                                file_icon_asset(&tab.title, ext.as_deref(), false, false),
+                                tab.title.clone(),
+                                None,
+                            )
+                        }
+                        TabKind::Web(w) => ("ove-icons/globe.svg", w.title.clone(), None),
+                        TabKind::Diff(d) => {
+                            let name = d
+                                .relative_path
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(&d.relative_path)
+                                .to_string();
+                            ("ove-icons/diffi.svg", name, Some("· Diff".to_string()))
+                        }
+                    };
+
+                    // Active tab height 33px + margin-bottom -1px seamlessly bridges the bottom hairline
+                    div()
+                        .id(("center-tab", id))
+                        .h(if is_active { px(33.) } else { px(32.) })
+                        .when(is_active, |t| t.mb(px(-1.)))
+                        .pl(px(12.))
+                        .pr(px(10.))
+                        .flex_none()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .bg(if is_active { p.bg } else { p.panel })
+                        .border_r_1()
+                        .border_color(p.border)
+                        .text_size(px(12.5))
+                        .text_color(if is_active { p.text } else { p.muted })
+                        .hover(move |s| {
+                            if is_active {
+                                s
+                            } else {
+                                s.text_color(p.text)
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate_tab(id, window, cx);
+                        }))
+                        .child(ove_color_icon(icon_asset))
+                        .child(div().max_w(px(170.)).truncate().child(label))
+                        .when_some(suffix, |row, suf| {
+                            row.child(div().text_color(p.dim).child(suf))
+                        })
+                        .when(is_dirty, |row| {
+                            row.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(p.accent))
+                        })
+                        .child(
+                            div()
+                                .id(("center-tab-close", id))
+                                .w(px(16.))
+                                .h(px(16.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(move |s| s.bg(p.hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_tab(id, window, cx);
+                                }))
+                                .child(ove_icon(IconName::X, 11., p.dim)),
+                        )
+                })),
+        )
+        // Tab-bar tools (+ new web tab, split, more)
+        .child(
+            div()
+                .pr(px(6.))
+                .pl(px(4.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(
+                    bar_icon_btn("tool-open-web", IconName::Plus, p).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.open_web_tab(
+                                "http://localhost:3000/".to_string(),
+                                "localhost:3000".to_string(),
+                                window,
+                                cx,
+                            );
+                        },
+                    )),
+                )
+                .child(
+                    bar_icon_btn("tool-split-right", IconName::Columns2, p).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.split_active_terminal(SplitAxis::Horizontal, cx);
+                        },
+                    )),
+                )
+                .child(
+                    bar_icon_btn("tool-dump-bench", IconName::Ellipsis, p).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.dump_telemetry_to_default_file(cx);
+                        },
+                    )),
+                ),
+        )
+}
+
+fn render_code_view(
+    wb: &OveWorkbench,
+    tab_id: u64,
+    code: &ove_core::CodeTab,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    let p = wb.palette;
+    let editor_entity = wb.code_editors.get(&tab_id).cloned();
+    let segments: Vec<String> = code
+        .relative_path
+        .split('/')
+        .map(ToString::to_string)
+        .collect();
+    let filename = segments.last().cloned().unwrap_or_default();
+    let ext = std::path::Path::new(&filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let icon_asset = file_icon_asset(&filename, ext.as_deref(), false, false);
+    let is_dirty = code.dirty;
+    let has_conflict = code.disk_conflict;
+    let rel_for_compare = code.relative_path.clone();
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .bg(p.bg)
+        // Path breadcrumb: height 28px, padding 0 12px
+        .child(
+            div()
+                .h(px(28.))
+                .px(px(12.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .bg(p.bg)
+                .border_b_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .child(ove_color_icon(icon_asset))
+                        .children(segments.iter().enumerate().flat_map(|(i, seg)| {
+                            let is_last = i + 1 == segments.len();
+                            let mut els: Vec<AnyElement> = Vec::with_capacity(2);
+                            if i > 0 {
+                                els.push(div().text_color(p.dim).child("›").into_any_element());
+                            }
+                            els.push(
+                                div()
+                                    .text_color(if is_last { p.text } else { p.muted })
+                                    .child(seg.clone())
+                                    .into_any_element(),
+                            );
+                            els
+                        })),
+                )
+                // Keep breadcrumb clean; only surface Save when unsaved
+                .when(is_dirty, |bar| {
+                    bar.child(
+                        div()
+                            .id(("crumb-save-btn", tab_id))
+                            .px(px(7.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .bg(p.accent_soft)
+                            .text_color(p.accent2)
+                            .hover(|s| s.bg(p.hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.save_code_tab(tab_id, cx);
+                            }))
+                            .child("Save · Ctrl+S"),
+                    )
+                }),
+        )
+        // External disk-change conflict bar (only shown when dirty file changes on disk)
+        .when(has_conflict, |col| {
+            col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(5.))
+                    .flex_none()
+                    .bg(rgb(0xF8EFE0))
+                    .border_b_1()
+                    .border_color(p.amber)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.text)
+                            .child("File changed on disk while unsaved. Your buffer is preserved."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                conflict_btn(("conflict-cmp", tab_id), "Compare Disk", p.accent2, p)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_disk_conflict_diff(
+                                            tab_id,
+                                            rel_for_compare.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                conflict_btn(("conflict-rel", tab_id), "Reload Disk", p.text, p)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.reload_code_tab_from_disk(tab_id, window, cx);
+                                    })),
+                            )
+                            .child(
+                                conflict_btn(("conflict-keep", tab_id), "Keep Buffer", p.muted, p)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dismiss_disk_conflict(tab_id, cx);
+                                    })),
+                            ),
+                    ),
+            )
+        })
+        // GPUI Kit Source Code Editor styled with warm-paper HighlightTheme
+        .child(if let Some(editor_state) = editor_entity {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(p.bg)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.on_editor_focused(cx);
+                    }),
+                )
+                .child(
+                    Editor::new(&editor_state)
+                        .appearance(false)
+                        .bordered(false)
+                        .h(relative(1.0)),
+                )
+                .into_any_element()
+        } else {
+            div().flex_1().into_any_element()
+        })
+}
+
+/// Browser navigation and address bar above WebView2.
+fn render_web_view(
+    wb: &OveWorkbench,
+    tab_id: u64,
+    web: &ove_core::WebTab,
+    window: &mut Window,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    let p = wb.palette;
+    let host_entity = wb.web_hosts.get(&tab_id).cloned();
+    let url_input = wb.web_url_inputs.get(&tab_id).cloned();
+    let nav_snap = host_entity.as_ref().map(|h| h.read(cx).snapshot());
+    let addr_focused = url_input
+        .as_ref()
+        .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window));
+
+    let can_back = nav_snap.as_ref().is_some_and(|s| s.can_go_back);
+    let can_fwd = nav_snap.as_ref().is_some_and(|s| s.can_go_forward);
+    let (status_dot, status_text) = match &nav_snap {
+        Some(s) if s.init_error.is_some() => (p.red, "Error"),
+        Some(s) if s.initialized => (p.ok_dot, "200 · WebView2"),
+        _ => (p.ok_dot, "200"),
+    };
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .bg(p.bg)
+        .child(
+            div()
+                .h(px(34.))
+                .px(px(6.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .bg(p.bg)
+                .border_b_1()
+                .border_color(p.border)
+                .child(
+                    nav_btn(("web-back", tab_id), IconName::ArrowLeft, can_back, p).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.web_go_back(tab_id, window, cx);
+                        }),
+                    ),
+                )
+                .child(
+                    nav_btn(("web-fwd", tab_id), IconName::ArrowRight, can_fwd, p).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.web_go_forward(tab_id, window, cx);
+                        }),
+                    ),
+                )
+                .child(
+                    nav_btn(("web-reload", tab_id), IconName::RotateCw, true, p).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.web_reload(tab_id, cx);
+                        }),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(24.))
+                        .mx(px(6.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(if addr_focused { p.accent_ring } else { p.border })
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(ove_icon(IconName::Info, 12., p.dim))
+                        .child(if let Some(input) = url_input {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&input).appearance(false).bordered(false))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .text_size(px(12.))
+                                .text_color(p.text)
+                                .truncate()
+                                .child(web.url.clone())
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(11.))
+                                .text_color(p.dim)
+                                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(status_dot))
+                                .child(status_text),
+                        ),
+                )
+                .child(
+                    bar_icon_btn(("web-focus-editor", tab_id), IconName::Code, p).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.focus_first_code_tab(window, cx);
+                        }),
+                    ),
+                )
+                .child(
+                    bar_icon_btn(("web-open-ext", tab_id), IconName::ExternalLink, p).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.web_reload(tab_id, cx);
+                        }),
+                    ),
+                ),
+        )
+        .child(if let Some(host) = host_entity {
+            div().flex_1().min_h_0().w_full().child(host).into_any_element()
+        } else {
+            div().flex_1().into_any_element()
+        })
+}
+
+fn render_diff_view(
+    wb: &OveWorkbench,
+    tab_id: u64,
+    diff: &ove_core::DiffTab,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    let p = wb.palette;
+    let lines = wb.diff_contents.get(&tab_id).cloned().unwrap_or_default();
+    let rel_path = diff.relative_path.clone();
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .bg(p.bg)
+        .child(
+            div()
+                .h(px(28.))
+                .px(px(12.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .bg(p.bg)
+                .border_b_1()
+                .border_color(p.border)
+                .text_size(px(12.))
+                .child(ove_color_icon("ove-icons/diffi.svg"))
+                .child(div().text_color(p.text).child(rel_path.clone()))
+                .child(div().text_color(p.dim).child("·"))
+                .child(
+                    div()
+                        .font_family("monospace")
+                        .text_color(p.green)
+                        .child(format!("+{}", diff.added)),
+                )
+                .child(
+                    div()
+                        .font_family("monospace")
+                        .text_color(p.red)
+                        .child(format!("−{}", diff.removed)),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.dim)
+                        .child("HEAD ↔ Working tree"),
+                )
+                .child(
+                    div()
+                        .id(("diff-open-src", tab_id))
+                        .ml(px(6.))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(p.muted)
+                        .hover(|s| s.bg(p.hover).text_color(p.text))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_file_by_rel_path(&rel_path, window, cx);
+                        }))
+                        .child("Open"),
+                ),
+        )
+        .child(
+            div()
+                .id(("diff-lines-scroll", tab_id))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .pt(px(6.))
+                .flex()
+                .flex_col()
+                .font_family("monospace")
+                .text_size(px(12.5))
+                .children(lines.into_iter().map(|line| {
+                    let (row_bg, gutter_bg, sign, sign_color) = match line.kind {
+                        DiffLineKind::Added => (p.diff_add_bg, p.diff_add_gutter, "+", p.green),
+                        DiffLineKind::Removed => (p.diff_del_bg, p.diff_del_gutter, "−", p.red),
+                        DiffLineKind::Context => (p.bg, p.bg, " ", p.dim),
+                    };
+                    let old_ln = line
+                        .old_line
+                        .map(|n| format!("{n:>4}"))
+                        .unwrap_or_else(|| "    ".to_string());
+                    let new_ln = line
+                        .new_line
+                        .map(|n| format!("{n:>4}"))
+                        .unwrap_or_else(|| "    ".to_string());
+
+                    div()
+                        .h(px(20.))
+                        .bg(row_bg)
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(38.))
+                                .h_full()
+                                .pr(px(8.))
+                                .bg(gutter_bg)
+                                .text_color(p.dim)
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .child(old_ln),
+                        )
+                        .child(
+                            div()
+                                .w(px(38.))
+                                .h_full()
+                                .pr(px(8.))
+                                .bg(gutter_bg)
+                                .text_color(p.dim)
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .child(new_ln),
+                        )
+                        .child(
+                            div()
+                                .w(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(sign_color)
+                                .child(sign),
+                        )
+                        .child(div().flex_1().text_color(p.text).child(line.text))
+                })),
+        )
+}
+
+fn bar_icon_btn(id: impl Into<ElementId>, icon: IconName, p: OvePalette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(24.))
+        .h(px(24.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(p.hover))
+        .child(ove_icon(icon, 14., p.muted))
+}
+
+fn nav_btn(id: impl Into<ElementId>, icon: IconName, enabled: bool, p: OvePalette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(24.))
+        .h(px(24.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(p.hover))
+        .child(ove_icon(icon, 14., if enabled { p.muted } else { p.dim }))
+}
+
+fn conflict_btn(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    color: Hsla,
+    p: OvePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(7.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .bg(p.bg)
+        .border_1()
+        .border_color(p.border2)
+        .text_size(px(11.5))
+        .text_color(color)
+        .hover(move |s| s.bg(p.hover))
+        .child(label)
+}
+
+fn render_empty_stage(p: OvePalette, cx: &mut Context<OveWorkbench>) -> impl IntoElement {
+    div()
+        .flex_1()
+        .bg(p.bg)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(12.))
+        .child(
+            div()
+                .font_family("EB Garamond")
+                .text_size(px(30.))
+                .text_color(p.wordmark)
+                .child("ove"),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(p.muted)
+                .child("Open a file from Files, or press Ctrl+P to search files or enter localhost:3000"),
+        )
+        .child(
+            div()
+                .id("empty-open-localhost")
+                .h(px(30.))
+                .px(px(14.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .bg(p.accent)
+                .hover(|s| s.bg(p.accent2))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0xFFFFFF))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_web_tab(
+                        "http://localhost:3000/".to_string(),
+                        "localhost:3000".to_string(),
+                        window,
+                        cx,
+                    );
+                }))
+                .child(ove_icon(IconName::Globe, 13., rgb(0xFFFFFF).into()))
+                .child("Open localhost:3000"),
+        )
+}
