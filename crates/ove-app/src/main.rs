@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod center_stage;
 mod sidebar;
 mod terminal_dock;
@@ -11,6 +13,20 @@ use ove_core::TelemetryTracker;
 
 use crate::theme::{OveAssets, apply_ove_theme, register_ove_fonts};
 use crate::workbench::{LaunchConfig, OveWorkbench};
+
+fn install_panic_log_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = dirs::data_local_dir().map(|d| d.join("ove")) {
+            let _ = std::fs::create_dir_all(&dir);
+            let log_path = dir.join("last-panic.log");
+            let bt = std::backtrace::Backtrace::force_capture();
+            let report = format!("{info}\n\nBacktrace:\n{bt}\n");
+            let _ = std::fs::write(log_path, report);
+        }
+        default_hook(info);
+    }));
+}
 
 fn parse_launch_config() -> LaunchConfig {
     let mut args = std::env::args().skip(1);
@@ -45,6 +61,7 @@ fn parse_launch_config() -> LaunchConfig {
 }
 
 fn main() {
+    install_panic_log_hook();
     let telemetry = TelemetryTracker::start_now();
     let config = parse_launch_config();
 
