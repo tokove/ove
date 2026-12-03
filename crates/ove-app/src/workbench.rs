@@ -78,6 +78,7 @@ pub struct OveWorkbench {
     pub search_matches: Vec<SearchMatch>,
     pub project_index: ProjectIndex,
     pub index_ready: bool,
+    pub root_collapsed: bool,
     pub collapsed_dirs: HashSet<String>,
     pub recent_items: Vec<RecentItem>,
 
@@ -193,6 +194,7 @@ impl OveWorkbench {
             search_matches: Vec::new(),
             project_index: ProjectIndex::default(),
             index_ready: false,
+            root_collapsed: false,
             collapsed_dirs: HashSet::new(),
             recent_items,
             git_summary: GitDiffSummary::default(),
@@ -691,6 +693,11 @@ impl OveWorkbench {
     pub fn on_editor_focused(&mut self, cx: &mut Context<Self>) {
         self.release_all_webview_focus(cx);
         self.focus_zone = FocusZone::Editor;
+        cx.notify();
+    }
+
+    pub fn toggle_root_dir(&mut self, cx: &mut Context<Self>) {
+        self.root_collapsed = !self.root_collapsed;
         cx.notify();
     }
 

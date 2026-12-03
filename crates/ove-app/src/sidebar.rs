@@ -186,30 +186,43 @@ fn render_files_panel(
         .pb(px(8.))
         .flex()
         .flex_col()
-        // Root workspace row (`depth = 0`, bold 600, open-folder SVG)
+        // Root workspace row (`depth = 0`, bold 600, collapsible like subfolders)
         .child(
             div()
                 .id("tree-root-row")
                 .h(px(22.))
                 .pl(px(6.))
                 .pr(px(8.))
+                .cursor_pointer()
                 .flex()
                 .items_center()
                 .text_size(px(12.5))
                 .text_color(p.text)
+                .hover(move |s| s.bg(p.hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_root_dir(cx);
+                }))
                 .child(
                     div()
                         .w(px(16.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(ove_icon(IconName::ChevronDown, 12., p.dim)),
+                        .child(ove_icon(
+                            if wb.root_collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            },
+                            12.,
+                            p.dim,
+                        )),
                 )
-                .child(
-                    div()
-                        .mr(px(6.))
-                        .child(ove_color_icon("ove-icons/folder-open.svg")),
-                )
+                .child(div().mr(px(6.)).child(ove_color_icon(if wb.root_collapsed {
+                    "ove-icons/folder.svg"
+                } else {
+                    "ove-icons/folder-open.svg"
+                })))
                 .child(
                     div()
                         .flex_1()
@@ -218,7 +231,7 @@ fn render_files_panel(
                         .child(root_name),
                 ),
         )
-        .when(!wb.index_ready && visible_entries.is_empty(), |col| {
+        .when(!wb.root_collapsed && !wb.index_ready && visible_entries.is_empty(), |col| {
             col.child(
                 div()
                     .px(px(14.))
@@ -228,7 +241,8 @@ fn render_files_panel(
                     .child("Indexing workspace…"),
             )
         })
-        .children(visible_entries.into_iter().enumerate().map(|(idx, entry)| {
+        .when(!wb.root_collapsed, |col| {
+            col.children(visible_entries.into_iter().enumerate().map(|(idx, entry)| {
             let rel = entry.relative_path.clone();
             let is_dir = entry.is_dir;
             let is_collapsed = is_dir && wb.collapsed_dirs.contains(&rel);
@@ -353,7 +367,8 @@ fn render_files_panel(
                             .bg(dot_color),
                     )
                 })
-        }))
+            }))
+        })
 }
 
 fn render_diff_panel(
