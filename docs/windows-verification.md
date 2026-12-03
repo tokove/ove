@@ -77,11 +77,12 @@ Or launch directly:
    - Click inside the WebView2 page, type in its input field, click links to test `←` Back, `→` Forward, `↻` Reload, and edit the URL bar.
    - Switch back to the Code tab (`Ctrl+2` or tab click): confirm WebView2 hides cleanly (no z-order bleed) and typing immediately inserts characters into the GPUI Kit editor.
    - Switch back to the Web tab: confirm page state is preserved without full reload.
-4. **Dual Split Terminals (ConPTY), Focus, Resize & `Ctrl+C`**
-   - Verify two real PowerShell/ConPTY terminals are running side-by-side/stacked on the right.
-   - Drag the divider between Terminal 1 & 2 and between Center & Right; confirm PTY rows/cols resize cleanly (`$Host.UI.RawUI.WindowSize`).
+4. **Split Terminals (ConPTY, tmux-style Horizontal & Vertical), Focus, CJK, Resize & `Ctrl+C`**
+   - Confirm startup opens with a single PowerShell/ConPTY terminal on the right, and no extra black Windows Console window appears when double-clicking `ove.exe`.
+   - Test mixed Chinese + English terminal output (`echo "中文abc测试123"`): verify crisp non-overlapping alignment and accurate cursor positioning.
+   - Use the terminal header or per-pane split buttons (or `Ctrl+Shift+D` / `Ctrl+\` for left-right split, `Ctrl+Shift+E` / `Ctrl+Shift+\` for top-bottom split) to open a second terminal side-by-side or stacked; drag dividers to confirm PTY rows/cols resize cleanly (`$Host.UI.RawUI.WindowSize`).
    - Verify ANSI colors (`ls` / `cargo test`), fullscreen TUI (e.g. `vim` / `htop` / `codex`), and `Ctrl+C` interrupting a running command.
-   - Click `Stress` in the Terminal header (or run a loop in both terminals simultaneously):
+   - Run a continuous output loop in two split terminals simultaneously:
      ```powershell
      for ($i=1; $i -le 100000; $i++) { Write-Host "line $i payload=0123456789abcdef" }
      ```
@@ -108,9 +109,9 @@ Or launch directly:
 
 - **Verified on WSL2 Linux (`rustc 1.97.1`, locked offline)**:
   - Workspace compilation & binary build (`cargo check --locked --workspace --offline`, `cargo build --locked --bin ove --offline`)
-  - Full workspace unit & integration tests (`cargo test --locked --workspace --offline`, 13/13 passed):
-    - `ove-core` (10/10): search/URL classification, fuzzy ranking, file tree index, line diff, real Git repo non-ASCII (`中文.txt` modify + `HEAD` read / delete / untracked subdir+space / rename with `core.quotepath=true`), split layout JSON persistence, unified tabs + external disk-conflict detection, telemetry tracker
-    - `ove-terminal` (2/2): key encoding + real PTY integration test (`alacritty_terminal 0.26` spawning real shell & capturing grid output)
+  - Full workspace unit & integration tests (`cargo test --locked --workspace --offline`, 14/14 passed):
+    - `ove-core` (10/10): search/URL classification, fuzzy ranking, file tree index, line diff, real Git repo non-ASCII (`中文.txt` modify + `HEAD` read / delete / untracked subdir+space / rename with `core.quotepath=true`), single-default & nested tmux split layout JSON persistence, unified tabs + external disk-conflict detection, telemetry tracker
+    - `ove-terminal` (3/3): key encoding, wide CJK + ASCII cell-run isolation (no overlap), and real PTY integration test (`alacritty_terminal 0.26` spawning real shell & capturing grid output)
     - `ove-app` (1/1): `HighlightTheme` JSON deserialization, embedded unmodified upstream `EBGaramond-Regular.otf` (`OTTO`, `316,832` bytes), and 15 custom SVGs
 - **Not Yet Executed on Windows 11**:
   - Native Windows `x86_64-pc-windows-msvc` Release binary build (`ove.exe`) via GitHub Actions `.github/workflows/ci.yml` (`windows-release`) or local MSVC toolchain
