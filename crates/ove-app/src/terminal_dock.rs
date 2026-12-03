@@ -123,6 +123,34 @@ impl TerminalPaneView {
             shift: ks.modifiers.shift,
         };
 
+        // tmux-style pane split & close shortcuts:
+        // - Ctrl+Shift+D -> Split Right (Horizontal)
+        // - Ctrl+Shift+E -> Split Down (Vertical)
+        // - Ctrl+Shift+W -> Close current pane
+        if mods.control && mods.shift && !mods.alt {
+            if ks.key.eq_ignore_ascii_case("d") {
+                cx.emit(TerminalPaneEvent::SplitRequested {
+                    pane_id: self.pane_id,
+                    axis: SplitAxis::Horizontal,
+                });
+                cx.stop_propagation();
+                return;
+            }
+            if ks.key.eq_ignore_ascii_case("e") {
+                cx.emit(TerminalPaneEvent::SplitRequested {
+                    pane_id: self.pane_id,
+                    axis: SplitAxis::Vertical,
+                });
+                cx.stop_propagation();
+                return;
+            }
+            if ks.key.eq_ignore_ascii_case("w") {
+                cx.emit(TerminalPaneEvent::CloseRequested(self.pane_id));
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         // Ctrl+Shift+V -> Bracketed paste into PTY.
         if mods.control && mods.shift && ks.key.eq_ignore_ascii_case("v") {
             if let Some(item) = cx.read_from_clipboard()
@@ -135,9 +163,12 @@ impl TerminalPaneView {
             return;
         }
 
-        // Allow global workbench focus/search/save shortcuts (`Ctrl+P/K`, `Ctrl+S`, `Ctrl+1/2/3`) to bubble.
-        if mods.control && !mods.shift && !mods.alt {
-            if matches!(ks.key.as_str(), "1" | "2" | "3" | "k" | "p" | "s") {
+        // Allow global workbench focus/search/save/split shortcuts to bubble.
+        if mods.control && !mods.alt {
+            if ks.key.as_str() == "\\" {
+                return;
+            }
+            if !mods.shift && matches!(ks.key.as_str(), "1" | "2" | "3" | "k" | "p" | "s") {
                 return;
             }
         }
@@ -260,12 +291,36 @@ impl Render for TerminalPaneView {
                             .truncate()
                             .child(meta_text),
                     )
-                    // Single 20x20 close icon button on the right
+                    // Per-pane tmux-style split right / split down / close controls
                     .child(
-                        pane_icon_btn(("term-close", pane_id), IconName::X, p)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.emit(TerminalPaneEvent::CloseRequested(this.pane_id));
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(
+                                pane_icon_btn(("term-split-h", pane_id), IconName::Columns2, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.emit(TerminalPaneEvent::SplitRequested {
+                                            pane_id: this.pane_id,
+                                            axis: SplitAxis::Horizontal,
+                                        });
+                                    })),
+                            )
+                            .child(
+                                pane_icon_btn(("term-split-v", pane_id), IconName::Rows2, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.emit(TerminalPaneEvent::SplitRequested {
+                                            pane_id: this.pane_id,
+                                            axis: SplitAxis::Vertical,
+                                        });
+                                    })),
+                            )
+                            .child(
+                                pane_icon_btn(("term-close", pane_id), IconName::X, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.emit(TerminalPaneEvent::CloseRequested(this.pane_id));
+                                    })),
+                            ),
                     ),
             )
             // Terminal viewport: padding 2px 10px 8px, bg `#FAF9F5`
@@ -540,8 +595,8 @@ pub fn render_terminal_split_tree(
             };
 
             group
-                .child(resizable_panel().size_range(px(100.)..px(2000.)).child(left_el))
-                .child(resizable_panel().size_range(px(100.)..px(2000.)).child(right_el))
+                .child(resizable_panel().size_range(px(80.)..px(2000.)).child(left_el))
+                .child(resizable_panel().size_range(px(80.)..px(2000.)).child(right_el))
                 .into_any_element()
         }
     }

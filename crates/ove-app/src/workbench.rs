@@ -803,43 +803,18 @@ impl OveWorkbench {
                 self.split_terminal_pane(pane_id, axis, window, cx);
             }
             TerminalPaneEvent::CloseRequested(pane_id) => {
-                self.close_terminal_pane(pane_id, cx);
+                self.close_terminal_pane(pane_id, window, cx);
             }
         }
     }
 
-    pub fn split_active_terminal(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {
-        let target_id = self.active_terminal_id;
-        let new_id = self.next_terminal_id;
-        self.next_terminal_id += 1;
-
-        if self
-            .layout_state
-            .terminal_tree
-            .split_pane(target_id, axis, new_id)
-        {
-            let root = self.workspace_root.clone();
-            let pane = cx.new(|cx| TerminalPaneView::new(new_id, root, cx));
-            let sub = cx.subscribe(&pane, |this, _, event: &TerminalPaneEvent, cx| {
-                if let TerminalPaneEvent::Focused(id) = event {
-                    this.release_all_webview_focus(cx);
-                    this.active_terminal_id = *id;
-                    this.focus_zone = FocusZone::Terminal(*id);
-                    cx.notify();
-                } else if let TerminalPaneEvent::CloseRequested(id) = event {
-                    this.close_terminal_pane(*id, cx);
-                } else if let TerminalPaneEvent::SplitRequested { pane_id, axis } = event {
-                    this.active_terminal_id = *pane_id;
-                    this.split_active_terminal(*axis, cx);
-                }
-            });
-            self._subscriptions.push(sub);
-            self.terminal_panes.insert(new_id, pane);
-            self.active_terminal_id = new_id;
-            self.show_terminals = true;
-            let _ = self.layout_state.save(&self.layout_state_path);
-            cx.notify();
-        }
+    pub fn split_active_terminal(
+        &mut self,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_terminal_pane(self.active_terminal_id, axis, window, cx);
     }
 
     fn split_terminal_pane(
@@ -859,6 +834,7 @@ impl OveWorkbench {
         {
             let root = self.workspace_root.clone();
             let pane = cx.new(|cx| TerminalPaneView::new(new_id, root, cx));
+            let focus = pane.read(cx).focus_handle(cx);
             let sub = cx.subscribe_in(
                 &pane,
                 window,
@@ -869,12 +845,21 @@ impl OveWorkbench {
             self._subscriptions.push(sub);
             self.terminal_panes.insert(new_id, pane);
             self.active_terminal_id = new_id;
+            self.show_terminals = true;
+            self.release_all_webview_focus(cx);
+            window.focus(&focus, cx);
+            self.focus_zone = FocusZone::Terminal(new_id);
             let _ = self.layout_state.save(&self.layout_state_path);
             cx.notify();
         }
     }
 
-    fn close_terminal_pane(&mut self, pane_id: u64, cx: &mut Context<Self>) {
+    fn close_terminal_pane(
+        &mut self,
+        pane_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(pane) = self.terminal_panes.remove(&pane_id) {
             pane.update(cx, |view, _| view.shutdown());
         }
@@ -901,9 +886,22 @@ impl OveWorkbench {
                     ove_core::TerminalLayoutNode::Leaf { pane_id: fresh_id };
                 let root = self.workspace_root.clone();
                 let pane = cx.new(|cx| TerminalPaneView::new(fresh_id, root, cx));
+                let sub = cx.subscribe_in(
+                    &pane,
+                    window,
+                    |this, _, event: &TerminalPaneEvent, window, cx| {
+                        this.handle_terminal_event(event.clone(), window, cx);
+                    },
+                );
+                self._subscriptions.push(sub);
                 self.terminal_panes.insert(fresh_id, pane);
                 self.active_terminal_id = fresh_id;
             }
+        }
+        if let Some(active) = self.terminal_panes.get(&self.active_terminal_id) {
+            let focus = active.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            self.focus_zone = FocusZone::Terminal(self.active_terminal_id);
         }
         let _ = self.layout_state.save(&self.layout_state_path);
         cx.notify();
@@ -1128,7 +1126,7 @@ impl OveWorkbench {
                 } else {
                     SplitAxis::Horizontal
                 };
-                self.split_active_terminal(axis, cx);
+                self.split_active_terminal(axis, window, cx);
                 cx.stop_propagation();
             }
             _ => {}
@@ -1293,7 +1291,7 @@ impl OveWorkbench {
             .flex_col()
             .overflow_hidden()
             .bg(p.bg)
-            // Terminal dock header: `>_ Terminal [count]` + 3 icon tools (`+`, split, `⋯`)
+            // Terminal dock header: `>_ Terminal [count]` + tmux-style split right / split down controls
             .child(
                 div()
                     .h(px(32.))
@@ -1332,16 +1330,20 @@ impl OveWorkbench {
                             .items_center()
                             .gap(px(2.))
                             .child(
-                                term_bar_btn("term-bar-new", IconName::Plus, p).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.split_active_terminal(SplitAxis::Vertical, cx);
+                                term_bar_btn("term-bar-split-h", IconName::Columns2, p).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.split_active_terminal(
+                                            SplitAxis::Horizontal,
+                                            window,
+                                            cx,
+                                        );
                                     }),
                                 ),
                             )
                             .child(
                                 term_bar_btn("term-bar-split-v", IconName::Rows2, p).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.split_active_terminal(SplitAxis::Vertical, cx);
+                                    cx.listener(|this, _, window, cx| {
+                                        this.split_active_terminal(SplitAxis::Vertical, window, cx);
                                     }),
                                 ),
                             ),
@@ -1480,7 +1482,7 @@ impl Render for OveWorkbench {
             main_columns = main_columns.child(
                 resizable_panel()
                     .size(px(self.layout_state.terminal_dock_width))
-                    .size_range(px(260.)..px(820.))
+                    .size_range(px(260.)..px(1080.))
                     .child(self.render_right_terminal_column(cx)),
             );
         }

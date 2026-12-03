@@ -165,8 +165,8 @@ fn render_unified_tab_bar(
                 )
                 .child(
                     bar_icon_btn("tool-split-right", IconName::Columns2, p).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.split_active_terminal(SplitAxis::Horizontal, cx);
+                        |this, _, window, cx| {
+                            this.split_active_terminal(SplitAxis::Horizontal, window, cx);
                         },
                     )),
                 )
