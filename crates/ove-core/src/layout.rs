@@ -39,7 +39,7 @@ impl Default for WorkspaceLayoutState {
             // 18% | 52% | 30% default three-column proportions on a 1440px window
             sidebar_width: 259.0,
             terminal_dock_width: 432.0,
-            terminal_tree: TerminalLayoutNode::default_dual_split(),
+            terminal_tree: TerminalLayoutNode::single(),
         }
     }
 }
@@ -64,7 +64,12 @@ impl WorkspaceLayoutState {
 }
 
 impl TerminalLayoutNode {
-    /// Default technical-validation layout: two real terminals stacked cleanly.
+    /// Default startup layout: a single interactive terminal pane.
+    pub fn single() -> Self {
+        Self::Leaf { pane_id: 1 }
+    }
+
+    /// Dual vertical split preset (kept for layout tests and scripted setups).
     pub fn default_dual_split() -> Self {
         Self::Split {
             axis: SplitAxis::Vertical,
@@ -176,10 +181,14 @@ mod tests {
 
     #[test]
     fn split_resize_remove_and_roundtrip_json() {
-        let mut tree = TerminalLayoutNode::default_dual_split();
+        let state = WorkspaceLayoutState::default();
+        assert_eq!(state.terminal_tree.pane_ids(), vec![1]);
+
+        let mut tree = state.terminal_tree;
+        assert!(tree.split_pane(1, SplitAxis::Horizontal, 2));
         assert_eq!(tree.pane_ids(), vec![1, 2]);
 
-        assert!(tree.split_pane(2, SplitAxis::Horizontal, 3));
+        assert!(tree.split_pane(2, SplitAxis::Vertical, 3));
         assert_eq!(tree.pane_ids(), vec![1, 2, 3]);
 
         assert!(tree.set_ratio_at_path(&[], 0.62));

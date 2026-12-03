@@ -120,7 +120,7 @@ impl OveWorkbench {
         let layout_state_path = dirs::data_local_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("ove")
-            .join(format!("layout-{:x}.json", stable_hash(&config.workspace_root)));
+            .join(format!("layout-v2-{:x}.json", stable_hash(&config.workspace_root)));
         let layout_state = WorkspaceLayoutState::load_or_default(&layout_state_path);
         let next_terminal_id = layout_state.terminal_tree.max_pane_id() + 1;
 
