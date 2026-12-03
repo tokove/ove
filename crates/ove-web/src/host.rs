@@ -42,9 +42,11 @@ enum NativeBackend {
 ///
 /// Design invariants:
 /// - Never created at application startup: only instantiated when the user opens a Web tab.
-/// - On Windows, WebView2 creation (`build_as_child`) can pump the Win32 message loop
-///   (`wait_with_pump`), so construction is always scheduled via `window.defer(...)` to avoid
-///   GPUI `RefCell already borrowed` re-entrancy panics.
+/// - On Windows, synchronous `WebViewBuilder::build_as_child` calls `webview2_com::wait_with_pump`,
+///   which pumps Win32 messages re-entrantly on the UI thread and triggers a GPUI `RefCell`
+///   `BorrowMutError` panic if invoked while `App` is borrowed (even inside `window.defer`).
+///   Therefore Windows builds always use `window.spawn` + `WebViewBuilder::build_as_child_async`,
+///   yielding back to GPUI's normal event loop while COM initializes WebView2 asynchronously.
 /// - Switching away from a Web tab calls `set_visible(false)`, hiding the native child HWND
 ///   and returning keyboard focus cleanly to the parent GPUI window (`focus_parent()`).
 pub struct WebSurfaceHost {
@@ -58,6 +60,8 @@ pub struct WebSurfaceHost {
         feature = "linux-x11-webview"
     ))]
     backend: NativeBackend,
+    #[cfg(target_os = "windows")]
+    _init_task: Option<Task<()>>,
 }
 
 impl WebSurfaceHost {
@@ -85,6 +89,8 @@ impl WebSurfaceHost {
                 initial_url,
                 scheduled: false,
             },
+            #[cfg(target_os = "windows")]
+            _init_task: None,
         }
     }
 
@@ -243,10 +249,127 @@ impl WebSurfaceHost {
         cx.notify();
     }
 
-    #[cfg(any(
-        target_os = "windows",
-        target_os = "macos",
-        feature = "linux-x11-webview"
+    #[cfg(target_os = "windows")]
+    fn ensure_deferred_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial_url = match &mut self.backend {
+            NativeBackend::Pending {
+                initial_url,
+                scheduled,
+            } if !*scheduled => {
+                *scheduled = true;
+                initial_url.clone()
+            }
+            _ => return,
+        };
+
+        let raw_window_handle = match wry::raw_window_handle::HasWindowHandle::window_handle(window)
+        {
+            Ok(handle) => handle.as_raw(),
+            Err(err) => {
+                let message = format!("failed to obtain native window handle: {err}");
+                log::error!("{message}");
+                {
+                    let mut nav = self.nav.lock();
+                    nav.initialized = false;
+                    nav.init_error = Some(message.clone());
+                }
+                self.backend = NativeBackend::Failed(message);
+                cx.notify();
+                return;
+            }
+        };
+
+        let host_entity = cx.entity().downgrade();
+        let nav_state = self.nav.clone();
+
+        // Build WebView2 asynchronously on the UI foreground task so COM callbacks resolve
+        // through GPUI's normal Win32 message loop without re-entering an active `App` borrow.
+        let task = window.spawn(cx, async move |cx| {
+            struct OwnedWindowHandle(wry::raw_window_handle::RawWindowHandle);
+            impl wry::raw_window_handle::HasWindowHandle for OwnedWindowHandle {
+                fn window_handle(
+                    &self,
+                ) -> std::result::Result<
+                    wry::raw_window_handle::WindowHandle<'_>,
+                    wry::raw_window_handle::HandleError,
+                > {
+                    // SAFETY: Task is scoped to the parent window and cancelled if this host
+                    // drops; the Win32 HWND remains valid while the window is open.
+                    Ok(unsafe { wry::raw_window_handle::WindowHandle::borrow_raw(self.0) })
+                }
+            }
+
+            let parent_handle = OwnedWindowHandle(raw_window_handle);
+            let mut web_context = Box::new(crate::platform::windows::create_web_context());
+            let nav_for_url = nav_state.clone();
+            let nav_for_title = nav_state.clone();
+
+            let built = {
+                let base = wry::WebViewBuilder::new_with_web_context(&mut web_context)
+                    .with_url(&initial_url)
+                    .with_focused(false)
+                    .with_visible(false)
+                    .with_navigation_handler(move |next_url| {
+                        nav_for_url.lock().current_url = next_url;
+                        true
+                    })
+                    .with_document_title_changed_handler(move |title| {
+                        let trimmed = title.trim();
+                        if !trimmed.is_empty() {
+                            nav_for_title.lock().document_title = Some(trimmed.to_string());
+                        }
+                    });
+                let builder = crate::platform::windows::configure_builder(base);
+                builder.build_as_child_async(&parent_handle).await
+            };
+
+            let _ = cx.update(|window, cx| {
+                let _ = host_entity.update(cx, |host, cx| match built {
+                    Ok(raw_webview) => {
+                        let mut view = WebView::new(raw_webview, window, cx);
+                        let _ = view.set_theme(wry::Theme::Light);
+                        let latest_url = host.nav.lock().current_url.clone();
+                        if latest_url != initial_url {
+                            view.load_url(&latest_url);
+                        }
+                        if host.visible {
+                            view.show();
+                        } else {
+                            view.hide();
+                        }
+                        let webview_entity = cx.new(|_| view);
+                        {
+                            let mut nav = host.nav.lock();
+                            nav.initialized = true;
+                            nav.init_error = None;
+                        }
+                        host.backend = NativeBackend::Ready {
+                            webview: webview_entity,
+                            _web_context: web_context,
+                        };
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        let message = format!("{err}");
+                        log::error!("WebView2 initialization failed: {message}");
+                        {
+                            let mut nav = host.nav.lock();
+                            nav.initialized = false;
+                            nav.init_error = Some(message.clone());
+                        }
+                        host.backend = NativeBackend::Failed(message);
+                        cx.notify();
+                    }
+                });
+            });
+        });
+
+        self._init_task = Some(task);
+    }
+
+    #[cfg(all(
+        not(target_os = "windows"),
+        any(target_os = "macos", feature = "linux-x11-webview")
     ))]
     fn ensure_deferred_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let initial_url = match &mut self.backend {
@@ -263,19 +386,8 @@ impl WebSurfaceHost {
         let host_entity = cx.entity().downgrade();
         let nav_state = self.nav.clone();
 
-        // Build WebView2 inside `window.defer` so Win32's modal COM message pump
-        // never re-enters an active GPUI `Entity` borrow.
         window.defer(cx, move |window, cx| {
-            let mut web_context = Box::new({
-                #[cfg(target_os = "windows")]
-                {
-                    crate::platform::windows::create_web_context()
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    crate::platform::native::create_web_context()
-                }
-            });
+            let mut web_context = Box::new(crate::platform::native::create_web_context());
 
             let nav_for_url = nav_state.clone();
             let nav_for_title = nav_state.clone();
@@ -293,15 +405,7 @@ impl WebSurfaceHost {
                             nav_for_title.lock().document_title = Some(trimmed.to_string());
                         }
                     });
-
-                #[cfg(target_os = "windows")]
-                {
-                    crate::platform::windows::configure_builder(base)
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    crate::platform::native::configure_builder(base)
-                }
+                crate::platform::native::configure_builder(base)
             };
 
             let built = WebView::build(builder, window, cx);
@@ -325,7 +429,7 @@ impl WebSurfaceHost {
                 }
                 Err(err) => {
                     let message = format!("{err}");
-                    log::error!("WebView2 initialization failed: {message}");
+                    log::error!("WebView initialization failed: {message}");
                     {
                         let mut nav = host.nav.lock();
                         nav.initialized = false;

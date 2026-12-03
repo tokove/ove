@@ -25,6 +25,7 @@ pub mod windows {
     pub fn configure_builder<'a>(builder: WebViewBuilder<'a>) -> WebViewBuilder<'a> {
         builder
             .with_background_color((0xFA, 0xF9, 0xF5, 0xFF))
+            .with_theme(wry::Theme::Light)
             .with_browser_accelerator_keys(true)
     }
 }
