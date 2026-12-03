@@ -11,7 +11,7 @@ $ErrorActionPreference = "Stop"
 Write-Host "=== ove Windows Release Build ===" -ForegroundColor Cyan
 
 if (-not (Get-Command cargo.exe -ErrorAction SilentlyContinue)) {
-    throw "cargo.exe not found in PATH. Run .\scripts\setup-windows.ps1 or install Rust (x86_64-pc-windows-msvc)."
+    throw "cargo.exe not found in PATH. Install Rust (x86_64-pc-windows-msvc) first."
 }
 
 $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -48,4 +48,3 @@ $sizeMB = [math]::Round((Get-Item $exePath).Length / 1MB, 2)
 Write-Host "`nBuild succeeded in $([math]::Round($sw.Elapsed.TotalSeconds, 1))s" -ForegroundColor Green
 Write-Host "Release binary: $exePath ($sizeMB MB)" -ForegroundColor Green
 Write-Host "Redistribution notices verified: LICENSE, THIRD_PARTY_NOTICES.md, licenses\" -ForegroundColor Green
-Write-Host "Next step: .\scripts\verify-prototype.ps1" -ForegroundColor Cyan
