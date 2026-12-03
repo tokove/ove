@@ -204,10 +204,7 @@ impl OveWorkbench {
             terminal_panes.insert(pane_id, pane);
         }
 
-        let mut recent_items = vec![RecentItem::Web {
-            url: "http://localhost:3000/".to_string(),
-            display_host: "localhost:3000".to_string(),
-        }];
+        let mut recent_items = Vec::new();
         for candidate in ["Cargo.toml", "AGENTS.md", "README.md", "src/main.rs"] {
             if config.workspace_root.join(candidate).is_file() {
                 recent_items.push(RecentItem::File {
@@ -487,7 +484,7 @@ impl OveWorkbench {
             let host = cx.new(|_| WebSurfaceHost::new(host_id, url.clone()));
             let url_input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Enter URL or localhost:3000")
+                    .placeholder("Enter a URL")
                     .default_value(url.clone())
             });
 

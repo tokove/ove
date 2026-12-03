@@ -142,7 +142,7 @@ fn render_unified_tab_bar(
                         )
                 })),
         )
-        // Tab-bar tools (+ new web tab, split, more)
+        // Tab-bar tools (+ search/open, split terminal)
         .child(
             div()
                 .pr(px(6.))
@@ -152,14 +152,9 @@ fn render_unified_tab_bar(
                 .items_center()
                 .gap(px(2.))
                 .child(
-                    bar_icon_btn("tool-open-web", IconName::Plus, p).on_click(cx.listener(
+                    bar_icon_btn("tool-open-search", IconName::Plus, p).on_click(cx.listener(
                         |this, _, window, cx| {
-                            this.open_web_tab(
-                                "http://localhost:3000/".to_string(),
-                                "localhost:3000".to_string(),
-                                window,
-                                cx,
-                            );
+                            this.focus_search(window, cx);
                         },
                     )),
                 )
@@ -167,13 +162,6 @@ fn render_unified_tab_bar(
                     bar_icon_btn("tool-split-right", IconName::Columns2, p).on_click(cx.listener(
                         |this, _, window, cx| {
                             this.split_active_terminal(SplitAxis::Horizontal, window, cx);
-                        },
-                    )),
-                )
-                .child(
-                    bar_icon_btn("tool-dump-bench", IconName::Ellipsis, p).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.dump_telemetry_to_default_file(cx);
                         },
                     )),
                 ),
@@ -677,11 +665,11 @@ fn render_empty_stage(p: OvePalette, cx: &mut Context<OveWorkbench>) -> impl Int
             div()
                 .text_size(px(12.5))
                 .text_color(p.muted)
-                .child("Open a file from Files, or press Ctrl+P to search files or enter localhost:3000"),
+                .child("Open a file from Files, or press Ctrl+P to search files or enter a URL"),
         )
         .child(
             div()
-                .id("empty-open-localhost")
+                .id("empty-open-search")
                 .h(px(30.))
                 .px(px(14.))
                 .rounded(px(6.))
@@ -695,14 +683,9 @@ fn render_empty_stage(p: OvePalette, cx: &mut Context<OveWorkbench>) -> impl Int
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(0xFFFFFF))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_web_tab(
-                        "http://localhost:3000/".to_string(),
-                        "localhost:3000".to_string(),
-                        window,
-                        cx,
-                    );
+                    this.focus_search(window, cx);
                 }))
-                .child(ove_icon(IconName::Globe, 13., rgb(0xFFFFFF).into()))
-                .child("Open localhost:3000"),
+                .child(ove_icon(IconName::Search, 13., rgb(0xFFFFFF).into()))
+                .child("Search files or URL"),
         )
 }
