@@ -370,13 +370,16 @@ fn paint_terminal_grid(
 
     let mono_font = Font {
         #[cfg(target_os = "windows")]
-        family: "Cascadia Code".into(),
+        family: "Cascadia Mono".into(),
         #[cfg(not(target_os = "windows"))]
         family: "monospace".into(),
         features: FontFeatures::default(),
         fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "Cascadia Code".to_string(),
             "JetBrains Mono".to_string(),
             "Consolas".to_string(),
+            "Microsoft YaHei UI".to_string(),
+            "NSimSun".to_string(),
             "DejaVu Sans Mono".to_string(),
         ])),
         weight: FontWeight::NORMAL,
@@ -457,11 +460,15 @@ fn paint_terminal_grid(
                     strikethrough: None,
                 };
 
+                // Wide cells (e.g. CJK / full-width glyphs) are isolated as 1-char runs anchored
+                // at exact `start_col * cell_width`; skip `force_width` for them so GPUI never
+                // compresses a 2-column CJK glyph into a 1-column slot.
+                let forced_width = (!run.is_wide).then_some(cell_width);
                 let shaped = window.text_system().shape_line(
                     SharedString::from(run.text.clone()),
                     font_size,
                     &[text_run],
-                    Some(cell_width),
+                    forced_width,
                 );
                 let _ = shaped.paint(
                     point(x, y),

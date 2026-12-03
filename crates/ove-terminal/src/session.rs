@@ -50,11 +50,14 @@ impl TerminalCellColor {
 }
 
 /// A contiguous styled text span inside a single terminal row.
-/// Grouping cells into runs keeps GPUI text shaping fast even under heavy output.
+/// Narrow 1-column runs are merged horizontally for fast shaping; wide 2-column cells
+/// (e.g. CJK / full-width glyphs) are emitted individually (`is_wide = true`) so each
+/// wide glyph anchors at its exact grid column without overlapping adjacent ASCII text.
 #[derive(Debug, Clone)]
 pub struct TerminalRenderRun {
     pub start_col: usize,
     pub col_span: usize,
+    pub is_wide: bool,
     pub text: String,
     pub fg: TerminalCellColor,
     pub bg: TerminalCellColor,
@@ -349,142 +352,11 @@ impl TerminalSession {
     /// Extracts an immutable render snapshot of the visible viewport under a short lock.
     pub fn snapshot(&self) -> TerminalRenderSnapshot {
         let term = self.term.lock();
-        let content = term.renderable_content();
-        let mode = content.mode;
-        let display_offset = content.display_offset;
-        let cols = term.columns();
-        let screen_lines = term.screen_lines();
-
-        let mut rows = Vec::with_capacity(screen_lines);
-        let grid = term.grid();
-
-        for row_idx in 0..screen_lines {
-            let grid_line = Line(row_idx as i32 - display_offset as i32);
-            let row = &grid[grid_line];
-            let mut runs: Vec<TerminalRenderRun> = Vec::with_capacity(8);
-
-            let mut current_run: Option<TerminalRenderRun> = None;
-
-            for col_idx in 0..cols {
-                let cell = &row[Column(col_idx)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
-                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    continue;
-                }
-
-                let mut fg = resolve_color(cell.fg, content.colors, false);
-                let mut bg = resolve_color(cell.bg, content.colors, true);
-                if cell.flags.contains(Flags::INVERSE) {
-                    std::mem::swap(&mut fg, &mut bg);
-                    bg.is_default_bg = false;
-                }
-
-                let bold = cell.flags.contains(Flags::BOLD);
-                let italic = cell.flags.contains(Flags::ITALIC);
-                let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
-                let dim = cell.flags.contains(Flags::DIM);
-                let ch = if cell.flags.contains(Flags::HIDDEN) {
-                    ' '
-                } else {
-                    cell.c
-                };
-                let span = if cell.flags.contains(Flags::WIDE_CHAR) {
-                    2
-                } else {
-                    1
-                };
-
-                let can_merge = current_run.as_ref().is_some_and(|run| {
-                    run.start_col + run.col_span == col_idx
-                        && run.fg == fg
-                        && run.bg == bg
-                        && run.bold == bold
-                        && run.italic == italic
-                        && run.underline == underline
-                        && run.dim == dim
-                });
-
-                if can_merge {
-                    if let Some(run) = current_run.as_mut() {
-                        run.text.push(ch);
-                        if let Some(extra) = cell.zerowidth() {
-                            for &zw in extra {
-                                run.text.push(zw);
-                            }
-                        }
-                        run.col_span += span;
-                    }
-                } else {
-                    if let Some(run) = current_run.take() {
-                        runs.push(run);
-                    }
-                    let mut text = String::with_capacity(16);
-                    text.push(ch);
-                    if let Some(extra) = cell.zerowidth() {
-                        for &zw in extra {
-                            text.push(zw);
-                        }
-                    }
-                    current_run = Some(TerminalRenderRun {
-                        start_col: col_idx,
-                        col_span: span,
-                        text,
-                        fg,
-                        bg,
-                        bold,
-                        italic,
-                        underline,
-                        dim,
-                    });
-                }
-            }
-
-            if let Some(run) = current_run {
-                runs.push(run);
-            }
-
-            // Trim trailing empty default-background spaces to cut GPU text shaping work.
-            while let Some(last) = runs.last() {
-                if last.bg.is_default_bg
-                    && !last.underline
-                    && last.text.chars().all(|c| c == ' ')
-                {
-                    runs.pop();
-                } else {
-                    break;
-                }
-            }
-
-            rows.push(TerminalRenderRow { runs });
-        }
-
-        let cursor_point = content.cursor.point;
-        let viewport_row = cursor_point.line.0 + display_offset as i32;
-        let cursor = if viewport_row >= 0 && (viewport_row as usize) < screen_lines {
-            Some(TerminalCursor {
-                row: viewport_row as usize,
-                col: cursor_point.column.0.min(cols.saturating_sub(1)),
-                shape: content.cursor.shape,
-                visible: mode.contains(TermMode::SHOW_CURSOR)
-                    && content.cursor.shape != CursorShape::Hidden,
-            })
-        } else {
-            None
-        };
-
-        TerminalRenderSnapshot {
-            rows,
-            cols,
-            screen_lines,
-            display_offset,
-            cursor,
-            alt_screen: mode.contains(TermMode::ALT_SCREEN),
-            app_cursor: mode.contains(TermMode::APP_CURSOR),
-            bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
-            title: self.shared.title.lock().clone(),
-            exited: self.shared.exited.load(Ordering::Acquire),
-        }
+        extract_snapshot_from_term(
+            &term,
+            self.shared.title.lock().clone(),
+            self.shared.exited.load(Ordering::Acquire),
+        )
     }
 
     /// Cleanly requests PTY loop shutdown (called on pane close or application quit).
@@ -493,6 +365,156 @@ impl TerminalSession {
             self.shutdown_sent = true;
             let _ = self.sender.send(Msg::Shutdown);
         }
+    }
+}
+
+fn extract_snapshot_from_term<T: EventListener>(
+    term: &Term<T>,
+    title: String,
+    exited: bool,
+) -> TerminalRenderSnapshot {
+    let content = term.renderable_content();
+    let mode = content.mode;
+    let display_offset = content.display_offset;
+    let cols = term.columns();
+    let screen_lines = term.screen_lines();
+
+    let mut rows = Vec::with_capacity(screen_lines);
+    let grid = term.grid();
+
+    for row_idx in 0..screen_lines {
+        let grid_line = Line(row_idx as i32 - display_offset as i32);
+        let row = &grid[grid_line];
+        let mut runs: Vec<TerminalRenderRun> = Vec::with_capacity(8);
+
+        let mut current_run: Option<TerminalRenderRun> = None;
+
+        for col_idx in 0..cols {
+            let cell = &row[Column(col_idx)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+
+            let mut fg = resolve_color(cell.fg, content.colors, false);
+            let mut bg = resolve_color(cell.bg, content.colors, true);
+            if cell.flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+                bg.is_default_bg = false;
+            }
+
+            let bold = cell.flags.contains(Flags::BOLD);
+            let italic = cell.flags.contains(Flags::ITALIC);
+            let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
+            let dim = cell.flags.contains(Flags::DIM);
+            let ch = if cell.flags.contains(Flags::HIDDEN) {
+                ' '
+            } else {
+                cell.c
+            };
+            let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let span = if is_wide { 2 } else { 1 };
+
+            // Never merge wide (2-cell) characters with narrow (1-cell) characters or with
+            // consecutive wide characters: anchoring each wide glyph at `start_col * cell_width`
+            // prevents GPUI `force_width` from crushing CJK glyphs into single-cell slots.
+            let can_merge = !is_wide
+                && current_run.as_ref().is_some_and(|run| {
+                    !run.is_wide
+                        && run.start_col + run.col_span == col_idx
+                        && run.fg == fg
+                        && run.bg == bg
+                        && run.bold == bold
+                        && run.italic == italic
+                        && run.underline == underline
+                        && run.dim == dim
+                });
+
+            if can_merge {
+                if let Some(run) = current_run.as_mut() {
+                    run.text.push(ch);
+                    if let Some(extra) = cell.zerowidth() {
+                        for &zw in extra {
+                            run.text.push(zw);
+                        }
+                    }
+                    run.col_span += span;
+                }
+            } else {
+                if let Some(run) = current_run.take() {
+                    runs.push(run);
+                }
+                let mut text = String::with_capacity(if is_wide { 4 } else { 16 });
+                text.push(ch);
+                if let Some(extra) = cell.zerowidth() {
+                    for &zw in extra {
+                        text.push(zw);
+                    }
+                }
+                current_run = Some(TerminalRenderRun {
+                    start_col: col_idx,
+                    col_span: span,
+                    is_wide,
+                    text,
+                    fg,
+                    bg,
+                    bold,
+                    italic,
+                    underline,
+                    dim,
+                });
+            }
+        }
+
+        if let Some(run) = current_run {
+            runs.push(run);
+        }
+
+        // Trim trailing empty default-background spaces to cut GPU text shaping work.
+        while let Some(last) = runs.last_mut() {
+            if last.bg.is_default_bg && !last.underline && !last.is_wide {
+                let trimmed_len = last.text.trim_end_matches(' ').len();
+                let removed = last.text.len() - trimmed_len;
+                if trimmed_len == 0 {
+                    runs.pop();
+                    continue;
+                } else if removed > 0 {
+                    last.text.truncate(trimmed_len);
+                    last.col_span -= removed;
+                }
+            }
+            break;
+        }
+
+        rows.push(TerminalRenderRow { runs });
+    }
+
+    let cursor_point = content.cursor.point;
+    let viewport_row = cursor_point.line.0 + display_offset as i32;
+    let cursor = if viewport_row >= 0 && (viewport_row as usize) < screen_lines {
+        Some(TerminalCursor {
+            row: viewport_row as usize,
+            col: cursor_point.column.0.min(cols.saturating_sub(1)),
+            shape: content.cursor.shape,
+            visible: mode.contains(TermMode::SHOW_CURSOR)
+                && content.cursor.shape != CursorShape::Hidden,
+        })
+    } else {
+        None
+    };
+
+    TerminalRenderSnapshot {
+        rows,
+        cols,
+        screen_lines,
+        display_offset,
+        cursor,
+        alt_screen: mode.contains(TermMode::ALT_SCREEN),
+        app_cursor: mode.contains(TermMode::APP_CURSOR),
+        bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+        title,
+        exited,
     }
 }
 
@@ -617,5 +639,48 @@ mod tests {
         }
         session.shutdown();
         assert!(saw_marker, "expected shell output marker in terminal grid");
+    }
+
+    #[test]
+    fn isolates_wide_cjk_cells_from_ascii_runs_with_exact_column_spans() {
+        use alacritty_terminal::vte::ansi::Processor;
+
+        let shared = Arc::new(SessionSharedState {
+            dirty: AtomicBool::new(false),
+            wakeups_total: AtomicU64::new(0),
+            wakeups_coalesced: AtomicU64::new(0),
+            wakeups_window_count: AtomicU64::new(0),
+            last_rate_tick: Mutex::new(Instant::now()),
+            approx_lines_per_sec: AtomicU64::new(0),
+            title: Mutex::new("test".to_string()),
+            exited: AtomicBool::new(false),
+            pty_write_tx: Mutex::new(None),
+        });
+        let mut term = Term::new(
+            term::Config::default(),
+            &TermSize { cols: 40, lines: 4 },
+            OveEventProxy { shared },
+        );
+        let mut processor: Processor = Processor::new();
+        processor.advance(&mut term, "中文abc测试123".as_bytes());
+
+        let snap = extract_snapshot_from_term(&term, "test".to_string(), false);
+        let runs: Vec<(usize, usize, bool, String)> = snap.rows[0]
+            .runs
+            .iter()
+            .map(|r| (r.start_col, r.col_span, r.is_wide, r.text.clone()))
+            .collect();
+
+        assert_eq!(
+            runs,
+            vec![
+                (0, 2, true, "中".to_string()),
+                (2, 2, true, "文".to_string()),
+                (4, 3, false, "abc".to_string()),
+                (7, 2, true, "测".to_string()),
+                (9, 2, true, "试".to_string()),
+                (11, 3, false, "123".to_string()),
+            ]
+        );
     }
 }
