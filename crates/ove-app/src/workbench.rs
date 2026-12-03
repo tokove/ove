@@ -909,19 +909,6 @@ impl OveWorkbench {
         cx.notify();
     }
 
-    pub fn toggle_dual_stress(&mut self, cx: &mut Context<Self>) {
-        for pane in self.terminal_panes.values() {
-            pane.update(cx, |view, cx| view.toggle_stress_output(cx));
-        }
-        cx.notify();
-    }
-
-    fn any_stress_running(&self, cx: &App) -> bool {
-        self.terminal_panes
-            .values()
-            .any(|pane| pane.read(cx).is_stress_running())
-    }
-
     fn spawn_background_index(&self) {
         let root = self.workspace_root.clone();
         let slot = self.bg_index_slot.clone();
@@ -1298,7 +1285,6 @@ impl OveWorkbench {
     fn render_right_terminal_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let pane_count = self.terminal_panes.len();
-        let stress_on = self.any_stress_running(cx);
 
         div()
             .id("ove-right-terminal-col")
@@ -1358,31 +1344,6 @@ impl OveWorkbench {
                                         this.split_active_terminal(SplitAxis::Vertical, cx);
                                     }),
                                 ),
-                            )
-                            .child(
-                                div()
-                                    .id("term-bar-more")
-                                    .w(px(24.))
-                                    .h(px(24.))
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(if stress_on {
-                                        p.accent_soft
-                                    } else {
-                                        rgba(0x00000000).into()
-                                    })
-                                    .hover(|s| s.bg(p.hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_dual_stress(cx);
-                                    }))
-                                    .child(ove_icon(
-                                        IconName::Ellipsis,
-                                        14.,
-                                        if stress_on { p.accent2 } else { p.muted },
-                                    )),
                             ),
                     ),
             )

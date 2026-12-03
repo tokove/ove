@@ -38,7 +38,6 @@ pub struct TerminalPaneView {
     focus_handle: FocusHandle,
     palette: OvePalette,
     font_size: f32,
-    stress_running: bool,
     last_grid_dims: Rc<Cell<(u16, u16, u16, u16)>>,
 }
 
@@ -74,7 +73,6 @@ impl TerminalPaneView {
             focus_handle: cx.focus_handle(),
             palette: OvePalette::warm_paper(),
             font_size: 11.0,
-            stress_running: false,
             last_grid_dims: Rc::new(Cell::new((80, 24, 7, 17))),
         }
     }
@@ -101,36 +99,11 @@ impl TerminalPaneView {
         self.throughput
     }
 
-    pub fn is_stress_running(&self) -> bool {
-        self.stress_running
-    }
-
     pub fn shutdown(&mut self) {
         if let Some(session) = self.session.as_mut() {
             session.shutdown();
         }
         self.session = None;
-    }
-
-    /// Toggles continuous high-rate shell output inside this real ConPTY/PTY session
-    /// for verifying center typing, scrolling, and tab switching under dual-terminal load.
-    pub fn toggle_stress_output(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        if self.stress_running {
-            session.write_bytes(vec![0x03]); // Real Ctrl+C
-            self.stress_running = false;
-        } else {
-            #[cfg(target_os = "windows")]
-            let cmd = r#"for ($i=1; $i -le 100000; $i++) { Write-Host ("[{0}] ove-stress line={1:D6} ok" -f (Get-Date -Format "HH:mm:ss.fff"), $i) }"#;
-            #[cfg(not(target_os = "windows"))]
-            let cmd = r#"i=0; while [ $i -lt 100000 ]; do i=$((i+1)); printf '[ove-stress] line=%06d ok\n' "$i"; done"#;
-
-            session.send_command_line(cmd);
-            self.stress_running = true;
-        }
-        cx.notify();
     }
 
     fn handle_key_down(
@@ -171,9 +144,6 @@ impl TerminalPaneView {
 
         let app_cursor = self.snapshot.as_ref().is_some_and(|s| s.app_cursor);
         if let Some(bytes) = encode_key(&ks.key, ks.key_char.as_deref(), mods, app_cursor) {
-            if bytes == [0x03] {
-                self.stress_running = false;
-            }
             session.write_bytes(bytes);
             cx.stop_propagation();
         }
