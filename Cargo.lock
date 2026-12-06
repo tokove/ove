@@ -5549,6 +5549,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ignore",
+ "notify",
  "serde",
  "serde_json",
  "similar 3.2.1",

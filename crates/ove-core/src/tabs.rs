@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use crate::files::LineEnding;
+
 pub type TabId = u64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7,6 +9,7 @@ pub struct CodeTab {
     pub path: PathBuf,
     pub relative_path: String,
     pub language: String,
+    pub eol: LineEnding,
     pub dirty: bool,
     pub disk_conflict: bool,
     pub disk_snapshot: String,
@@ -223,6 +226,7 @@ mod tests {
             path: PathBuf::from("src/main.rs"),
             relative_path: "src/main.rs".into(),
             language: "rust".into(),
+            eol: LineEnding::Lf,
             dirty: false,
             disk_conflict: false,
             disk_snapshot: "fn main() {}".into(),
@@ -233,6 +237,7 @@ mod tests {
             path: PathBuf::from("src/main.rs"),
             relative_path: "src/main.rs".into(),
             language: "rust".into(),
+            eol: LineEnding::Lf,
             dirty: false,
             disk_conflict: false,
             disk_snapshot: "fn main() {}".into(),
@@ -257,6 +262,7 @@ mod tests {
             path: PathBuf::from("a.rs"),
             relative_path: "a.rs".into(),
             language: "rust".into(),
+            eol: LineEnding::Lf,
             dirty: true,
             disk_conflict: false,
             disk_snapshot: "v1".into(),

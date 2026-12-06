@@ -1,8 +1,46 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
+use anyhow::{Context, bail};
 use ignore::WalkBuilder;
+
+/// Default maximum editable text file size (5 MiB).
+pub const MAX_EDITABLE_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Detected line ending style of a text buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+impl LineEnding {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lf => "LF",
+            Self::Crlf => "CRLF",
+        }
+    }
+
+    pub fn detect(text: &str) -> Self {
+        if text.contains("\r\n") {
+            Self::Crlf
+        } else {
+            Self::Lf
+        }
+    }
+}
+
+/// Safe text-file load outcome protecting the editor from binary or oversized files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileOpenResult {
+    Text { content: String, eol: LineEnding },
+    Binary { size_bytes: u64 },
+    TooLarge { size_bytes: u64, limit_bytes: u64 },
+}
 
 /// One node in the flattened project tree displayed in the `Files` rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +70,7 @@ struct DirNode {
 
 impl ProjectIndex {
     /// Scans `root` honoring `.gitignore` while skipping `.git`, `target`, and `node_modules`.
+    /// Empty directories are preserved so users can view and manage newly created folders.
     pub fn build(root: &Path, max_files: usize) -> Self {
         let started = Instant::now();
         let mut tree_builder = DirNode::default();
@@ -46,7 +85,10 @@ impl ProjectIndex {
                 let name = entry.file_name().to_string_lossy();
                 if entry.depth() > 0
                     && entry.file_type().is_some_and(|ft| ft.is_dir())
-                    && matches!(name.as_ref(), ".git" | "target" | "node_modules" | ".hg")
+                    && matches!(
+                        name.as_ref(),
+                        ".git" | "target" | "node_modules" | ".hg" | ".worktrees" | ".superpowers"
+                    )
                 {
                     return false;
                 }
@@ -55,18 +97,15 @@ impl ProjectIndex {
             .build();
 
         for result in walker {
-            if file_paths.len() >= max_files {
-                break;
-            }
             let Ok(entry) = result else {
                 continue;
             };
             if entry.depth() == 0 {
                 continue;
             }
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            let Some(ft) = entry.file_type() else {
                 continue;
-            }
+            };
             let Ok(rel) = entry.path().strip_prefix(root) else {
                 continue;
             };
@@ -74,8 +113,15 @@ impl ProjectIndex {
             if normalized.is_empty() {
                 continue;
             }
-            insert_path(&mut tree_builder, &normalized);
-            file_paths.push(normalized);
+            if ft.is_dir() {
+                insert_dir(&mut tree_builder, &normalized);
+            } else if ft.is_file() {
+                if file_paths.len() >= max_files {
+                    continue;
+                }
+                insert_path(&mut tree_builder, &normalized);
+                file_paths.push(normalized);
+            }
         }
 
         file_paths.sort();
@@ -88,6 +134,137 @@ impl ProjectIndex {
             file_paths,
             build_duration_ms: started.elapsed().as_secs_f64() * 1000.0,
         }
+    }
+}
+
+/// Safely reads a text file for the code editor, rejecting oversized or binary files.
+pub fn read_code_file(path: &Path) -> anyhow::Result<FileOpenResult> {
+    read_code_file_with_limit(path, MAX_EDITABLE_FILE_BYTES)
+}
+
+pub fn read_code_file_with_limit(path: &Path, limit_bytes: u64) -> anyhow::Result<FileOpenResult> {
+    let meta = fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
+    let size_bytes = meta.len();
+    if size_bytes > limit_bytes {
+        return Ok(FileOpenResult::TooLarge {
+            size_bytes,
+            limit_bytes,
+        });
+    }
+
+    let mut file = fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut bytes = Vec::with_capacity(size_bytes.min(64 * 1024) as usize);
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+
+    let probe_len = bytes.len().min(8192);
+    if bytes[..probe_len].contains(&0) {
+        return Ok(FileOpenResult::Binary { size_bytes });
+    }
+
+    match String::from_utf8(bytes) {
+        Ok(content) => {
+            let eol = LineEnding::detect(&content);
+            Ok(FileOpenResult::Text { content, eol })
+        }
+        Err(_) => Ok(FileOpenResult::Binary { size_bytes }),
+    }
+}
+
+/// Validates and resolves a workspace-relative path, rejecting absolute paths and `..` traversal.
+pub fn resolve_workspace_rel_path(root: &Path, rel: &str) -> anyhow::Result<(String, PathBuf)> {
+    let cleaned = rel.trim().replace('\\', "/");
+    let cleaned = cleaned.trim_start_matches("./").trim_matches('/');
+    if cleaned.is_empty() {
+        bail!("path cannot be empty");
+    }
+
+    let rel_path = Path::new(cleaned);
+    let mut parts = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(s) => {
+                let text = s.to_string_lossy();
+                if text == ".git" {
+                    bail!("modifying .git internals is not allowed");
+                }
+                parts.push(text.into_owned());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("path must stay inside workspace: {rel}");
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        bail!("path cannot be empty");
+    }
+
+    let normalized = parts.join("/");
+    Ok((normalized.clone(), root.join(&normalized)))
+}
+
+pub fn create_file_in_workspace(root: &Path, rel: &str) -> anyhow::Result<String> {
+    let (norm, full) = resolve_workspace_rel_path(root, rel)?;
+    if full.exists() {
+        bail!("already exists: {norm}");
+    }
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create parent directory for {norm}"))?;
+    }
+    fs::write(&full, "").with_context(|| format!("failed to create file {norm}"))?;
+    Ok(norm)
+}
+
+pub fn create_dir_in_workspace(root: &Path, rel: &str) -> anyhow::Result<String> {
+    let (norm, full) = resolve_workspace_rel_path(root, rel)?;
+    if full.exists() {
+        bail!("already exists: {norm}");
+    }
+    fs::create_dir_all(&full).with_context(|| format!("failed to create folder {norm}"))?;
+    Ok(norm)
+}
+
+pub fn rename_in_workspace(root: &Path, old_rel: &str, new_rel: &str) -> anyhow::Result<String> {
+    let (old_norm, old_full) = resolve_workspace_rel_path(root, old_rel)?;
+    let (new_norm, new_full) = resolve_workspace_rel_path(root, new_rel)?;
+    if !old_full.exists() {
+        bail!("not found: {old_norm}");
+    }
+    if old_norm == new_norm {
+        return Ok(new_norm);
+    }
+    if new_full.exists() {
+        bail!("destination already exists: {new_norm}");
+    }
+    if let Some(parent) = new_full.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create parent directory for {new_norm}"))?;
+    }
+    fs::rename(&old_full, &new_full)
+        .with_context(|| format!("failed to rename {old_norm} to {new_norm}"))?;
+    Ok(new_norm)
+}
+
+pub fn delete_in_workspace(root: &Path, rel: &str) -> anyhow::Result<String> {
+    let (norm, full) = resolve_workspace_rel_path(root, rel)?;
+    if !full.exists() {
+        bail!("not found: {norm}");
+    }
+    if full.is_dir() {
+        fs::remove_dir_all(&full).with_context(|| format!("failed to delete folder {norm}"))?;
+    } else {
+        fs::remove_file(&full).with_context(|| format!("failed to delete file {norm}"))?;
+    }
+    Ok(norm)
+}
+
+fn insert_dir(root: &mut DirNode, rel: &str) {
+    let mut current = root;
+    for dir in rel.split('/').filter(|s| !s.is_empty()) {
+        current = current.dirs.entry(dir.to_string()).or_default();
     }
 }
 
@@ -161,15 +338,28 @@ pub fn language_from_path(path: &str) -> &'static str {
         Some("rs") => "rust",
         Some("ts") => "typescript",
         Some("tsx") => "tsx",
-        Some("js" | "mjs" | "cjs") => "javascript",
-        Some("jsx") => "javascript",
-        Some("json") => "json",
+        Some("js" | "mjs" | "cjs" | "jsx") => "javascript",
+        Some("json" | "jsonc") => "json",
         Some("toml") => "toml",
-        Some("md" | "markdown") => "markdown",
-        Some("py") => "python",
-        Some("html" | "htm") => "html",
-        Some("css" | "scss") => "css",
+        Some("md" | "markdown" | "mdx") => "markdown",
+        Some("py" | "pyi") => "python",
+        Some("go") => "go",
+        Some("c" | "h") => "c",
+        Some("cc" | "cpp" | "cxx" | "hpp" | "hh") => "cpp",
+        Some("java") => "java",
+        Some("cs") => "csharp",
+        Some("rb") => "ruby",
+        Some("php") => "php",
+        Some("swift") => "swift",
+        Some("kt" | "kts") => "kotlin",
+        Some("zig") => "zig",
+        Some("lua") => "lua",
+        Some("sql") => "sql",
+        Some("html" | "htm" | "vue" | "svelte") => "html",
+        Some("xml" | "svg") => "xml",
+        Some("css" | "scss" | "less") => "css",
         Some("sh" | "bash" | "zsh") => "bash",
+        Some("ps1" | "psm1" | "psd1") => "powershell",
         Some("yaml" | "yml") => "yaml",
         Some("diff" | "patch") => "diff",
         _ => "text",
@@ -179,13 +369,24 @@ pub fn language_from_path(path: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ove_files_{tag}_{}_{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
-    fn builds_sorted_tree_and_file_index() {
-        let dir = std::env::temp_dir().join(format!("ove_files_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+    fn builds_sorted_tree_including_empty_dirs() {
+        let dir = make_temp_dir("tree");
         fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("empty_folder/nested_empty")).unwrap();
         fs::create_dir_all(dir.join(".git")).unwrap();
         fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
         fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -193,9 +394,82 @@ mod tests {
 
         let index = ProjectIndex::build(&dir, 1000);
         assert_eq!(index.file_paths, vec!["Cargo.toml", "src/main.rs"]);
-        assert_eq!(index.tree.len(), 3); // dir `src`, `src/main.rs`, `Cargo.toml`
-        assert!(index.tree[0].is_dir && index.tree[0].name == "src");
+        assert!(index.tree.iter().any(|e| e.is_dir && e.relative_path == "empty_folder"));
+        assert!(index.tree.iter().any(|e| e.is_dir && e.relative_path == "empty_folder/nested_empty"));
+        assert!(!index.tree.iter().any(|e| e.relative_path.starts_with(".git")));
         assert_eq!(language_from_path("src/main.rs"), "rust");
+        assert_eq!(language_from_path("cmd/app.go"), "go");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guards_binary_and_oversized_files_and_detects_eol() {
+        let dir = make_temp_dir("guard");
+        let lf_path = dir.join("lf.rs");
+        let crlf_path = dir.join("crlf.rs");
+        let bin_path = dir.join("img.bin");
+        let big_path = dir.join("big.txt");
+
+        fs::write(&lf_path, "fn a() {}\nfn b() {}\n").unwrap();
+        fs::write(&crlf_path, "fn a() {}\r\nfn b() {}\r\n").unwrap();
+        fs::write(&bin_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00IHDR").unwrap();
+        fs::write(&big_path, vec![b'a'; 2048]).unwrap();
+
+        assert_eq!(
+            read_code_file(&lf_path).unwrap(),
+            FileOpenResult::Text {
+                content: "fn a() {}\nfn b() {}\n".into(),
+                eol: LineEnding::Lf,
+            }
+        );
+        assert_eq!(
+            read_code_file(&crlf_path).unwrap(),
+            FileOpenResult::Text {
+                content: "fn a() {}\r\nfn b() {}\r\n".into(),
+                eol: LineEnding::Crlf,
+            }
+        );
+        assert!(matches!(
+            read_code_file(&bin_path).unwrap(),
+            FileOpenResult::Binary { .. }
+        ));
+        assert!(matches!(
+            read_code_file_with_limit(&big_path, 1024).unwrap(),
+            FileOpenResult::TooLarge {
+                size_bytes: 2048,
+                limit_bytes: 1024
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_crud_helpers_work_and_block_traversal() {
+        let dir = make_temp_dir("crud");
+
+        assert!(create_file_in_workspace(&dir, "../escape.rs").is_err());
+        assert!(create_file_in_workspace(&dir, ".git/config").is_err());
+
+        assert_eq!(create_dir_in_workspace(&dir, "notes").unwrap(), "notes");
+        assert!(dir.join("notes").is_dir());
+
+        assert_eq!(
+            create_file_in_workspace(&dir, "notes/todo.md").unwrap(),
+            "notes/todo.md"
+        );
+        assert!(dir.join("notes/todo.md").is_file());
+
+        assert_eq!(
+            rename_in_workspace(&dir, "notes/todo.md", "notes/done.md").unwrap(),
+            "notes/done.md"
+        );
+        assert!(!dir.join("notes/todo.md").exists());
+        assert!(dir.join("notes/done.md").is_file());
+
+        delete_in_workspace(&dir, "notes").unwrap();
+        assert!(!dir.join("notes").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
