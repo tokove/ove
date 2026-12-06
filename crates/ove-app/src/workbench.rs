@@ -1686,6 +1686,33 @@ impl OveWorkbench {
             TerminalPaneEvent::CloseRequested(pane_id) => {
                 self.close_terminal_pane(pane_id, window, cx);
             }
+            TerminalPaneEvent::FocusAdjacent { pane_id, next } => {
+                self.focus_adjacent_terminal_pane(pane_id, next, window, cx);
+            }
+        }
+    }
+
+    fn focus_adjacent_terminal_pane(
+        &mut self,
+        current_id: u64,
+        next: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self.layout_state.terminal_tree.pane_ids();
+        if ids.len() <= 1 {
+            return;
+        }
+        let pos = ids.iter().position(|&id| id == current_id).unwrap_or(0);
+        let target_idx = next_tab_index(pos, ids.len(), next);
+        let target_id = ids[target_idx];
+        if let Some(pane) = self.terminal_panes.get(&target_id) {
+            let focus = pane.read(cx).focus_handle(cx);
+            self.release_all_webview_focus(cx);
+            self.active_terminal_id = target_id;
+            window.focus(&focus, cx);
+            self.set_focus_zone(FocusZone::Terminal(target_id));
+            cx.notify();
         }
     }
 
