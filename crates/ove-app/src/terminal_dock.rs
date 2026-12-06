@@ -1204,13 +1204,23 @@ fn compact_cwd(path: &PathBuf) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
+pub(crate) fn compute_split_first_px(avail: f32, ratio: f32, min_pane: f32) -> f32 {
+    let r = ratio.clamp(0.15, 0.85);
+    let max_first = (avail - min_pane).max(min_pane);
+    (avail * r).clamp(min_pane, max_first)
+}
+
 /// Recursively renders the terminal split tree using GPUI Kit's `h_resizable` / `v_resizable`
 /// with crisp 1px dividers, applying and persisting each split node's ratio.
+#[allow(clippy::too_many_arguments)]
 pub fn render_terminal_split_tree(
     node: &TerminalLayoutNode,
     panes: &HashMap<u64, Entity<TerminalPaneView>>,
     path_tag: String,
     path: Vec<bool>,
+    avail_w: f32,
+    avail_h: f32,
+    workspace_gen: u64,
     on_ratio_change: Arc<dyn Fn(&[bool], f32, &mut App)>,
 ) -> AnyElement {
     match node {
@@ -1232,11 +1242,27 @@ pub fn render_terminal_split_tree(
             let mut right_path = path.clone();
             right_path.push(true);
 
+            let (first_px, first_dims, second_dims) = match axis {
+                SplitAxis::Horizontal => {
+                    let w0 = compute_split_first_px(avail_w, *ratio, 80.0);
+                    let w1 = (avail_w - w0).max(80.0);
+                    (w0, (w0, avail_h), (w1, avail_h))
+                }
+                SplitAxis::Vertical => {
+                    let h0 = compute_split_first_px(avail_h, *ratio, 80.0);
+                    let h1 = (avail_h - h0).max(80.0);
+                    (h0, (avail_w, h0), (avail_w, h1))
+                }
+            };
+
             let left_el = render_terminal_split_tree(
                 first,
                 panes,
                 format!("{path_tag}-0"),
                 left_path,
+                first_dims.0,
+                first_dims.1,
+                workspace_gen,
                 on_ratio_change.clone(),
             );
             let right_el = render_terminal_split_tree(
@@ -1244,17 +1270,19 @@ pub fn render_terminal_split_tree(
                 panes,
                 format!("{path_tag}-1"),
                 right_path,
+                second_dims.0,
+                second_dims.1,
+                workspace_gen,
                 on_ratio_change.clone(),
             );
 
-            let r = ratio.clamp(0.15, 0.85);
             let group = match axis {
-                SplitAxis::Horizontal => {
-                    h_resizable(SharedString::from(format!("term-h-{path_tag}")))
-                }
-                SplitAxis::Vertical => {
-                    v_resizable(SharedString::from(format!("term-v-{path_tag}")))
-                }
+                SplitAxis::Horizontal => h_resizable(SharedString::from(format!(
+                    "term-h-{workspace_gen}-{path_tag}"
+                ))),
+                SplitAxis::Vertical => v_resizable(SharedString::from(format!(
+                    "term-v-{workspace_gen}-{path_tag}"
+                ))),
             };
 
             let path_for_cb = path;
@@ -1273,17 +1301,29 @@ pub fn render_terminal_split_tree(
                 })
                 .child(
                     resizable_panel()
-                        .size(px(r * 1000.))
+                        .size(px(first_px))
                         .size_range(px(80.)..px(2000.))
                         .child(left_el),
                 )
                 .child(
                     resizable_panel()
-                        .size(px((1.0 - r) * 1000.))
                         .size_range(px(80.)..px(2000.))
                         .child(right_el),
                 )
                 .into_any_element()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_split_first_px;
+
+    #[::core::prelude::v1::test]
+    fn split_first_px_honors_saved_ratio_within_container_bounds() {
+        assert!((compute_split_first_px(600.0, 0.3, 80.0) - 180.0).abs() < 0.01);
+        assert!((compute_split_first_px(600.0, 0.7, 80.0) - 420.0).abs() < 0.01);
+        assert!((compute_split_first_px(200.0, 0.1, 80.0) - 80.0).abs() < 0.01);
+        assert!((compute_split_first_px(200.0, 0.95, 80.0) - 120.0).abs() < 0.01);
     }
 }

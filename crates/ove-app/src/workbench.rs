@@ -164,6 +164,7 @@ pub struct OveWorkbench {
 
     // Right integrated terminals
     pub layout_state: WorkspaceLayoutState,
+    workspace_generation: u64,
     pub next_terminal_id: u64,
     pub terminal_panes: HashMap<u64, Entity<TerminalPaneView>>,
     terminal_subscriptions: HashMap<u64, Subscription>,
@@ -335,6 +336,7 @@ impl OveWorkbench {
             pending_close_window_dirty: false,
             tab_subscriptions: HashMap::new(),
             layout_state,
+            workspace_generation: 0,
             next_terminal_id,
             terminal_panes,
             terminal_subscriptions,
@@ -1189,6 +1191,7 @@ impl OveWorkbench {
             .join("ove")
             .join(format!("layout-v2-{:x}.json", stable_hash(&new_root)));
         self.layout_state = WorkspaceLayoutState::load_or_default(&self.layout_state_path);
+        self.workspace_generation = self.workspace_generation.wrapping_add(1);
         self.next_terminal_id = self.layout_state.terminal_tree.max_pane_id() + 1;
 
         self.project_index = ProjectIndex::default();
@@ -2416,9 +2419,16 @@ impl OveWorkbench {
         }
     }
 
-    fn render_right_terminal_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_right_terminal_column(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = self.palette;
         let pane_count = self.terminal_panes.len();
+        let avail_w = self.layout_state.terminal_dock_width.max(260.0);
+        let avail_h = (f32::from(window.viewport_size().height) - 34.0 - 26.0 - 32.0).max(200.0);
+        let ws_gen = self.workspace_generation;
         let weak_wb = cx.entity().downgrade();
         let on_ratio_change: Arc<dyn Fn(&[bool], f32, &mut App)> = Arc::new(move |path, ratio, cx| {
             let _ = weak_wb.update(cx, |this, _| {
@@ -2502,6 +2512,9 @@ impl OveWorkbench {
                         &self.terminal_panes,
                         "root".to_string(),
                         Vec::new(),
+                        avail_w,
+                        avail_h,
+                        ws_gen,
                         on_ratio_change,
                     )),
             )
@@ -2681,7 +2694,9 @@ impl Render for OveWorkbench {
         let show_sidebar = self.show_sidebar;
         let show_terminals = self.show_terminals;
         let weak_cols = cx.entity().downgrade();
-        let mut main_columns = h_resizable("ove-main-columns").on_resize(move |state, _window, cx| {
+        let main_cols_id =
+            SharedString::from(format!("ove-main-columns-{}", self.workspace_generation));
+        let mut main_columns = h_resizable(main_cols_id).on_resize(move |state, _window, cx| {
             let sizes = state.read(cx).sizes();
             let mut next_sidebar = None;
             let mut next_term = None;
@@ -2735,7 +2750,7 @@ impl Render for OveWorkbench {
                 resizable_panel()
                     .size(px(self.layout_state.terminal_dock_width))
                     .size_range(px(260.)..px(1080.))
-                    .child(self.render_right_terminal_column(cx)),
+                    .child(self.render_right_terminal_column(window, cx)),
             );
         }
 
