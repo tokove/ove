@@ -23,8 +23,52 @@ pub struct WebNavSnapshot {
     pub initialized: bool,
     pub is_loading: bool,
     pub init_error: Option<String>,
+    pub last_nav_error: Option<String>,
+    pub zoom_percent: u16,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+}
+
+const ZOOM_STEPS: &[u16] = &[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250];
+
+/// Computes the next Chromium-style zoom stop (`delta > 0` zooms in, `delta < 0` zooms out).
+pub fn next_zoom_percent(current: u16, delta: i8) -> u16 {
+    if delta > 0 {
+        ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|&step| step > current)
+            .unwrap_or(*ZOOM_STEPS.last().unwrap_or(&250))
+    } else if delta < 0 {
+        ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&step| step < current)
+            .unwrap_or(*ZOOM_STEPS.first().unwrap_or(&50))
+    } else {
+        current.clamp(50, 250)
+    }
+}
+
+/// Maps Windows `COREWEBVIEW2_WEB_ERROR_STATUS` raw integer codes to a concise user-facing label.
+/// Returns `None` for `OPERATION_CANCELED` (14) so user-initiated stops or redirects never flash an error.
+pub fn web_error_status_label(code: i32) -> Option<&'static str> {
+    match code {
+        14 => None,
+        1..=5 => Some("Certificate error"),
+        6 => Some("Server unreachable"),
+        7 => Some("Timed out"),
+        8 => Some("Invalid response"),
+        9 => Some("Connection aborted"),
+        10 => Some("Connection reset"),
+        11 => Some("Offline"),
+        12 => Some("Cannot connect"),
+        13 => Some("Host not found"),
+        15 => Some("Redirect failed"),
+        17 | 18 => Some("Auth required"),
+        _ => Some("Load failed"),
+    }
 }
 
 /// Thread-safe, dirty-flagged navigation state updated directly by native browser
@@ -32,6 +76,7 @@ pub struct WebNavSnapshot {
 #[derive(Clone)]
 pub(crate) struct SharedNavState {
     inner: Arc<Mutex<WebNavSnapshot>>,
+    pending_new_windows: Arc<Mutex<Vec<String>>>,
     dirty: Arc<AtomicBool>,
 }
 
@@ -52,9 +97,12 @@ impl SharedNavState {
                 initialized: false,
                 is_loading: false,
                 init_error: None,
+                last_nav_error: None,
+                zoom_percent: 100,
                 can_go_back: false,
                 can_go_forward: false,
             })),
+            pending_new_windows: Arc::new(Mutex::new(Vec::new())),
             dirty: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -84,17 +132,55 @@ impl SharedNavState {
         let mut guard = self.inner.lock();
         guard.is_loading = true;
         guard.init_error = None;
+        guard.last_nav_error = None;
         drop(guard);
         self.mark_dirty();
     }
 
     pub fn on_navigation_completed(&self) {
+        self.on_navigation_completed_with_result(true, None);
+    }
+
+    pub fn on_navigation_completed_with_result(&self, success: bool, error_label: Option<&str>) {
         let mut guard = self.inner.lock();
-        if guard.is_loading {
-            guard.is_loading = false;
+        let next_error = if success {
+            None
+        } else {
+            error_label.map(ToString::to_string)
+        };
+        let changed = guard.is_loading || guard.last_nav_error != next_error;
+        guard.is_loading = false;
+        if success || error_label.is_some() {
+            guard.last_nav_error = next_error;
+        }
+        drop(guard);
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_zoom_percent(&self, percent: u16) {
+        let clamped = percent.clamp(50, 250);
+        let mut guard = self.inner.lock();
+        if guard.zoom_percent != clamped {
+            guard.zoom_percent = clamped;
             drop(guard);
             self.mark_dirty();
         }
+    }
+
+    pub fn push_new_window(&self, url: String) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() || trimmed == "about:blank" {
+            return;
+        }
+        self.pending_new_windows.lock().push(trimmed.to_string());
+        self.mark_dirty();
+    }
+
+    pub fn take_new_windows(&self) -> Vec<String> {
+        let mut guard = self.pending_new_windows.lock();
+        std::mem::take(&mut *guard)
     }
 
     pub fn on_source_changed(&self, url: String) {
@@ -226,6 +312,12 @@ impl WebSurfaceHost {
     /// Consumes and clears the dirty flag set by native navigation/loading/title callbacks.
     pub fn take_nav_dirty(&self) -> bool {
         self.nav.take_dirty()
+    }
+
+    /// Drains any `target="_blank"` / `window.open` URLs intercepted by native callbacks
+    /// so the workbench can open them as new shared tabs.
+    pub fn take_new_window_requests(&self) -> Vec<String> {
+        self.nav.take_new_windows()
     }
 
     pub fn snapshot(&self) -> WebNavSnapshot {
@@ -507,6 +599,71 @@ impl WebSurfaceHost {
         cx.notify();
     }
 
+    pub fn stop_loading(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        if let NativeBackend::Ready { webview, .. } = &self.backend {
+            webview.update(cx, |view, _| {
+                crate::platform::windows_events::stop(view.raw());
+            });
+        }
+        self.nav.on_navigation_completed_with_result(true, None);
+        cx.notify();
+    }
+
+    pub fn set_zoom_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
+        let clamped = percent.clamp(50, 250);
+        self.nav.set_zoom_percent(clamped);
+        #[cfg(any(
+            target_os = "windows",
+            target_os = "macos",
+            feature = "linux-x11-webview"
+        ))]
+        if let NativeBackend::Ready { webview, .. } = &self.backend {
+            let factor = f64::from(clamped) / 100.0;
+            webview.update(cx, |view, _| {
+                let _ = view.set_zoom(factor);
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        let next = next_zoom_percent(self.nav.snapshot().zoom_percent, 1);
+        self.set_zoom_percent(next, cx);
+    }
+
+    pub fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        let next = next_zoom_percent(self.nav.snapshot().zoom_percent, -1);
+        self.set_zoom_percent(next, cx);
+    }
+
+    pub fn zoom_reset(&mut self, cx: &mut Context<Self>) {
+        self.set_zoom_percent(100, cx);
+    }
+
+    pub fn open_devtools(&self, cx: &App) {
+        #[cfg(target_os = "windows")]
+        if let NativeBackend::Ready { webview, .. } = &self.backend {
+            crate::platform::windows_events::open_devtools(webview.read(cx).raw());
+        }
+        #[cfg(all(
+            not(target_os = "windows"),
+            any(target_os = "macos", feature = "linux-x11-webview"),
+            debug_assertions
+        ))]
+        if let NativeBackend::Ready { webview, .. } = &self.backend {
+            webview.read(cx).raw().open_devtools();
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            all(
+                any(target_os = "macos", feature = "linux-x11-webview"),
+                debug_assertions
+            )
+        )))]
+        let _ = cx;
+    }
+
     #[cfg(target_os = "windows")]
     fn start_windows_init(
         &mut self,
@@ -638,9 +795,12 @@ impl WebSurfaceHost {
                             } else {
                                 view.hide();
                             }
-                            let target_url = host.nav.snapshot().current_url;
-                            if !target_url.is_empty() {
-                                view.load_url(&target_url);
+                            let snap = host.nav.snapshot();
+                            if snap.zoom_percent != 100 {
+                                let _ = view.set_zoom(f64::from(snap.zoom_percent) / 100.0);
+                            }
+                            if !snap.current_url.is_empty() {
+                                view.load_url(&snap.current_url);
                             }
                             let webview_entity = cx.new(|_| view);
                             host.nav.on_init_ready();
@@ -875,7 +1035,7 @@ impl Render for WebSurfaceHost {
 
 #[cfg(test)]
 mod tests {
-    use super::SharedNavState;
+    use super::{SharedNavState, next_zoom_percent, web_error_status_label};
 
     #[::core::prelude::v1::test]
     fn nav_state_tracks_spa_source_history_loading_and_dirty_flag() {
@@ -922,5 +1082,58 @@ mod tests {
         let ready = state.snapshot();
         assert!(ready.initialized);
         assert!(ready.init_error.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn nav_state_records_navigation_error_ignores_canceled_and_clears_on_next_load() {
+        let state = SharedNavState::new("http://localhost:3000/".to_string());
+        state.on_navigation_starting();
+        assert!(state.take_dirty());
+
+        // Canceled load (e.g. user pressed Stop or redirected) does not surface a false error.
+        state.on_navigation_completed_with_result(false, web_error_status_label(14));
+        assert!(state.take_dirty());
+        assert!(!state.snapshot().is_loading);
+        assert!(state.snapshot().last_nav_error.is_none());
+
+        // Real connection error surfaces concise status label.
+        state.on_navigation_starting();
+        let _ = state.take_dirty();
+        state.on_navigation_completed_with_result(false, web_error_status_label(12));
+        assert!(state.take_dirty());
+        assert_eq!(
+            state.snapshot().last_nav_error.as_deref(),
+            Some("Cannot connect")
+        );
+
+        // Next navigation starting clears previous error.
+        state.on_navigation_starting();
+        assert!(state.snapshot().last_nav_error.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn nav_state_queues_and_drains_new_window_requests() {
+        let state = SharedNavState::new("https://example.com".to_string());
+        state.push_new_window("about:blank".to_string());
+        state.push_new_window("   ".to_string());
+        assert!(!state.take_dirty());
+        assert!(state.take_new_windows().is_empty());
+
+        state.push_new_window("https://docs.rs/gpui".to_string());
+        assert!(state.take_dirty());
+        assert_eq!(
+            state.take_new_windows(),
+            vec!["https://docs.rs/gpui".to_string()]
+        );
+        assert!(state.take_new_windows().is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn zoom_stops_step_and_clamp_cleanly() {
+        assert_eq!(next_zoom_percent(100, 1), 110);
+        assert_eq!(next_zoom_percent(110, 1), 125);
+        assert_eq!(next_zoom_percent(250, 1), 250);
+        assert_eq!(next_zoom_percent(100, -1), 90);
+        assert_eq!(next_zoom_percent(50, -1), 50);
     }
 }

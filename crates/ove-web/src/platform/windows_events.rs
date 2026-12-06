@@ -1,12 +1,13 @@
+use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS;
 use webview2_com::{
     DocumentTitleChangedEventHandler, HistoryChangedEventHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler, SourceChangedEventHandler,
-    take_pwstr,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, SourceChangedEventHandler, take_pwstr,
 };
 use windows_core::{BOOL, PWSTR};
 use wry::WebViewExtWindows as _;
 
-use crate::host::SharedNavState;
+use crate::host::{SharedNavState, web_error_status_label};
 
 /// Tracks native `ICoreWebView2` event registration tokens so every COM callback
 /// is cleanly unregistered before disposing a web tab or closing the window.
@@ -17,11 +18,13 @@ pub struct NativeEventSubscriptions {
     source_changed: Option<i64>,
     history_changed: Option<i64>,
     document_title_changed: Option<i64>,
+    new_window_requested: Option<i64>,
 }
 
 impl NativeEventSubscriptions {
     /// Attaches `NavigationStarting`, `NavigationCompleted`, `SourceChanged`,
-    /// `HistoryChanged`, and `DocumentTitleChanged` directly to `ICoreWebView2`.
+    /// `HistoryChanged`, `DocumentTitleChanged`, and `NewWindowRequested` directly
+    /// to `ICoreWebView2`.
     ///
     /// None of these COM callbacks touch GPUI `App` or `Window`: they only mutate
     /// `SharedNavState` (`parking_lot::Mutex` + `AtomicBool`), which the workbench
@@ -29,6 +32,11 @@ impl NativeEventSubscriptions {
     pub fn attach(raw_webview: &wry::WebView, nav: SharedNavState) -> Self {
         let wv = raw_webview.webview();
         let mut subs = Self::default();
+
+        // Keep DevTools enabled even in Release builds so developers can inspect embedded pages.
+        if let Ok(settings) = unsafe { wv.Settings() } {
+            let _ = unsafe { settings.SetAreDevToolsEnabled(true) };
+        }
 
         // Sync initial URL / history / title right away.
         sync_initial_state(&wv, &nav);
@@ -45,8 +53,22 @@ impl NativeEventSubscriptions {
 
         let nav_done = nav.clone();
         let mut token: i64 = 0;
-        let done_handler = NavigationCompletedEventHandler::create(Box::new(move |webview, _| {
-            nav_done.on_navigation_completed();
+        let done_handler = NavigationCompletedEventHandler::create(Box::new(move |webview, args| {
+            let mut succeeded = true;
+            let mut err_label = None;
+            if let Some(a) = args {
+                let mut is_ok = BOOL(1);
+                if unsafe { a.IsSuccess(&mut is_ok) }.is_ok() && !is_ok.as_bool() {
+                    succeeded = false;
+                    let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                    if unsafe { a.WebErrorStatus(&mut status) }.is_ok() {
+                        err_label = web_error_status_label(status.0);
+                    } else {
+                        err_label = Some("Load failed");
+                    }
+                }
+            }
+            nav_done.on_navigation_completed_with_result(succeeded, err_label);
             if let Some(wv) = webview {
                 sync_source(&wv, &nav_done);
                 sync_history(&wv, &nav_done);
@@ -81,7 +103,7 @@ impl NativeEventSubscriptions {
             subs.history_changed = Some(token);
         }
 
-        let nav_title = nav;
+        let nav_title = nav.clone();
         let mut token: i64 = 0;
         let title_handler = DocumentTitleChangedEventHandler::create(Box::new(move |webview, _| {
             if let Some(wv) = webview {
@@ -91,6 +113,25 @@ impl NativeEventSubscriptions {
         }));
         if unsafe { wv.add_DocumentTitleChanged(&title_handler, &mut token) }.is_ok() {
             subs.document_title_changed = Some(token);
+        }
+
+        let nav_new_win = nav;
+        let mut token: i64 = 0;
+        let new_win_handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+            if let Some(a) = args {
+                let mut pwstr = PWSTR::null();
+                if unsafe { a.Uri(&mut pwstr) }.is_ok() {
+                    let uri = take_pwstr(pwstr);
+                    if !uri.is_empty() && uri != "about:blank" {
+                        let _ = unsafe { a.SetHandled(true) };
+                        nav_new_win.push_new_window(uri);
+                    }
+                }
+            }
+            Ok(())
+        }));
+        if unsafe { wv.add_NewWindowRequested(&new_win_handler, &mut token) }.is_ok() {
+            subs.new_window_requested = Some(token);
         }
 
         subs
@@ -114,12 +155,23 @@ impl NativeEventSubscriptions {
         if let Some(tok) = self.document_title_changed.take() {
             let _ = unsafe { wv.remove_DocumentTitleChanged(tok) };
         }
+        if let Some(tok) = self.new_window_requested.take() {
+            let _ = unsafe { wv.remove_NewWindowRequested(tok) };
+        }
     }
 }
 
 pub fn stop(raw_webview: &wry::WebView) {
     let wv = raw_webview.webview();
     let _ = unsafe { wv.Stop() };
+}
+
+pub fn open_devtools(raw_webview: &wry::WebView) {
+    let wv = raw_webview.webview();
+    if let Ok(settings) = unsafe { wv.Settings() } {
+        let _ = unsafe { settings.SetAreDevToolsEnabled(true) };
+    }
+    let _ = unsafe { wv.OpenDevToolsWindow() };
 }
 
 pub fn go_back(raw_webview: &wry::WebView) -> bool {
