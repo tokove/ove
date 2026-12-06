@@ -17,7 +17,10 @@ pub use git::{
     git_stage_file, git_unstage_all, git_unstage_file,
 };
 pub use layout::{SplitAxis, TerminalLayoutNode, WorkspaceLayoutState};
-pub use search::{SearchIntent, SearchMatch, classify_search_input, fuzzy_search_files};
+pub use search::{
+    SearchIntent, SearchMatch, TextSearchMatch, classify_search_input, fuzzy_search_files,
+    parse_file_line_query, search_project_text,
+};
 pub use tabs::{
     CodeTab, DiffSourceKind, DiffTab, DiskSyncAction, Tab, TabId, TabKind, TabManager, WebTab,
 };

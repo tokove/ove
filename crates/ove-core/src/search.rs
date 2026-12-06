@@ -1,5 +1,8 @@
 use std::cmp::Ordering;
+use std::path::Path;
 use url::Url;
+
+use crate::files::{FileOpenResult, read_code_file_with_limit};
 
 /// Classification of the unified left-rail search input
 /// (`Search files or enter a URL`).
@@ -22,6 +25,34 @@ pub struct SearchMatch {
     pub path: String,
     pub score: i32,
     pub matched_indices: Vec<usize>,
+}
+
+/// One full-text match returned by [`search_project_text`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextSearchMatch {
+    pub path: String,
+    pub line_number: usize,
+    pub line_text: String,
+}
+
+/// Splits an optional trailing `:line` (1-based) from a file search query.
+///
+/// Examples:
+/// - `"workbench.rs:142"` -> `("workbench.rs", Some(142))`
+/// - `"src/main.rs:10"` -> `("src/main.rs", Some(10))`
+/// - `"main.rs"` -> `("main.rs", None)`
+pub fn parse_file_line_query(query: &str) -> (&str, Option<usize>) {
+    let trimmed = query.trim();
+    if let Some((path_part, line_part)) = trimmed.rsplit_once(':')
+        && !path_part.is_empty()
+        && !line_part.is_empty()
+        && line_part.chars().all(|c| c.is_ascii_digit())
+        && let Ok(line_num) = line_part.parse::<usize>()
+        && line_num > 0
+    {
+        return (path_part, Some(line_num));
+    }
+    (trimmed, None)
 }
 
 const WEB_TLDS: &[&str] = &[
@@ -204,12 +235,12 @@ fn looks_like_ipv4_host(lower: &str) -> bool {
 /// Fast, allocation-light fuzzy file path search over a prebuilt path index.
 /// Prefers basename matches, word-boundary hits, consecutive characters, and shorter paths.
 pub fn fuzzy_search_files(paths: &[String], query: &str, limit: usize) -> Vec<SearchMatch> {
-    let query = query.trim();
-    if query.is_empty() || limit == 0 {
+    let (file_query, _) = parse_file_line_query(query);
+    if file_query.is_empty() || limit == 0 {
         return Vec::new();
     }
 
-    let needle: Vec<char> = query.to_lowercase().chars().collect();
+    let needle: Vec<char> = file_query.to_lowercase().chars().collect();
     let mut matches: Vec<SearchMatch> = paths
         .iter()
         .filter_map(|path| score_path(path, &needle))
@@ -325,6 +356,56 @@ fn find_subsequence(lower: &[char], needle: &[char], start: usize) -> Option<Vec
     Some(indices)
 }
 
+/// Searches indexed text files under `root` for case-insensitive substring matches of `query`.
+/// Skips binary files and files larger than 512 KiB to keep interactive queries fast.
+pub fn search_project_text(
+    root: &Path,
+    file_paths: &[String],
+    query: &str,
+    limit: usize,
+) -> Vec<TextSearchMatch> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+
+    const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
+    let mut results = Vec::new();
+
+    for rel in file_paths {
+        if results.len() >= limit {
+            break;
+        }
+        let Ok(FileOpenResult::Text { content, .. }) =
+            read_code_file_with_limit(&root.join(rel), MAX_SEARCH_FILE_BYTES)
+        else {
+            continue;
+        };
+
+        for (idx, line) in content.lines().enumerate() {
+            if line.to_lowercase().contains(&needle) {
+                let preview = line.trim();
+                let preview = if preview.chars().count() > 140 {
+                    let clipped: String = preview.chars().take(140).collect();
+                    format!("{clipped}…")
+                } else {
+                    preview.to_string()
+                };
+                results.push(TextSearchMatch {
+                    path: rel.clone(),
+                    line_number: idx + 1,
+                    line_text: preview,
+                });
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +488,36 @@ mod tests {
         assert_eq!(results[0].path, "search.rs");
         assert_eq!(results[1].path, "crates/ove-core/src/search.rs");
         assert!(results[0].score > results[1].score);
+    }
+
+    #[test]
+    fn parses_file_line_query_and_searches_project_text() {
+        assert_eq!(parse_file_line_query("workbench.rs:42"), ("workbench.rs", Some(42)));
+        assert_eq!(parse_file_line_query("src/main.rs:0"), ("src/main.rs:0", None));
+        assert_eq!(parse_file_line_query("main.rs"), ("main.rs", None));
+
+        let paths = vec!["crates/ove-app/src/workbench.rs".into()];
+        let hits = fuzzy_search_files(&paths, "workbench.rs:42", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "crates/ove-app/src/workbench.rs");
+
+        let dir = std::env::temp_dir().join(format!("ove_text_search_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "fn alpha() {}\nfn FocusGuard() {}\n").unwrap();
+        std::fs::write(dir.join("bin.dat"), b"\x00\x01FocusGuard\x00").unwrap();
+
+        let text_hits = search_project_text(
+            &dir,
+            &["a.rs".into(), "bin.dat".into()],
+            "focusguard",
+            20,
+        );
+        assert_eq!(text_hits.len(), 1);
+        assert_eq!(text_hits[0].path, "a.rs");
+        assert_eq!(text_hits[0].line_number, 2);
+        assert!(text_hits[0].line_text.contains("FocusGuard"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
