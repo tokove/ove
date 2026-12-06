@@ -169,6 +169,7 @@ pub struct OveWorkbench {
     // Right integrated terminals
     pub layout_state: WorkspaceLayoutState,
     workspace_generation: u64,
+    main_columns_rev: u64,
     terminal_layout_rev: u64,
     pub next_terminal_id: u64,
     pub terminal_panes: HashMap<u64, Entity<TerminalPaneView>>,
@@ -358,6 +359,7 @@ impl OveWorkbench {
             tab_subscriptions: HashMap::new(),
             layout_state,
             workspace_generation: 0,
+            main_columns_rev: 0,
             terminal_layout_rev: 0,
             next_terminal_id,
             terminal_panes,
@@ -1228,8 +1230,22 @@ impl OveWorkbench {
         self.search_selected_idx = 0;
     }
 
+    pub fn set_sidebar_visible(&mut self, visible: bool) {
+        if self.show_sidebar != visible {
+            self.show_sidebar = visible;
+            self.main_columns_rev = self.main_columns_rev.wrapping_add(1);
+        }
+    }
+
+    pub fn set_terminals_visible(&mut self, visible: bool) {
+        if self.show_terminals != visible {
+            self.show_terminals = visible;
+            self.main_columns_rev = self.main_columns_rev.wrapping_add(1);
+        }
+    }
+
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_sidebar = true;
+        self.set_sidebar_visible(true);
         self.left_tab = LeftTab::Search;
         self.release_all_webview_focus(cx);
         if self.search_mode == SearchMode::FilesOrUrl {
@@ -1422,7 +1438,7 @@ impl OveWorkbench {
     }
 
     pub fn begin_new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_sidebar = true;
+        self.set_sidebar_visible(true);
         self.left_tab = LeftTab::Files;
         self.root_collapsed = false;
         let prefill = self.selected_parent_dir_prefix();
@@ -1435,7 +1451,7 @@ impl OveWorkbench {
     }
 
     pub fn begin_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_sidebar = true;
+        self.set_sidebar_visible(true);
         self.left_tab = LeftTab::Files;
         self.root_collapsed = false;
         let prefill = self.selected_parent_dir_prefix();
@@ -1455,7 +1471,7 @@ impl OveWorkbench {
         else {
             return;
         };
-        self.show_sidebar = true;
+        self.set_sidebar_visible(true);
         self.left_tab = LeftTab::Files;
         self.file_action = Some(FileTreeAction::Rename {
             target: target.clone(),
@@ -1675,7 +1691,7 @@ impl OveWorkbench {
             self.show_branch_picker = false;
             return;
         }
-        self.show_sidebar = true;
+        self.set_sidebar_visible(true);
         self.left_tab = LeftTab::Diff;
         self.show_branch_picker = !self.show_branch_picker;
         self.trigger_git_refresh(cx);
@@ -1945,7 +1961,7 @@ impl OveWorkbench {
         self.terminal_panes.insert(fresh_id, pane);
         self.active_terminal_id = fresh_id;
         self.terminal_layout_rev = self.terminal_layout_rev.wrapping_add(1);
-        self.show_terminals = true;
+        self.set_terminals_visible(true);
         self.release_all_webview_focus(cx);
         window.focus(&focus, cx);
         self.set_focus_zone(FocusZone::Terminal(fresh_id));
@@ -1996,7 +2012,7 @@ impl OveWorkbench {
             self.terminal_panes.insert(new_id, pane);
             self.active_terminal_id = new_id;
             self.terminal_layout_rev = self.terminal_layout_rev.wrapping_add(1);
-            self.show_terminals = true;
+            self.set_terminals_visible(true);
             self.release_all_webview_focus(cx);
             window.focus(&focus, cx);
             self.set_focus_zone(FocusZone::Terminal(new_id));
@@ -2465,7 +2481,7 @@ impl OveWorkbench {
                 cx.stop_propagation();
             }
             "3" => {
-                self.show_terminals = true;
+                self.set_terminals_visible(true);
                 self.release_all_webview_focus(cx);
                 if let Some(pane) = self.terminal_panes.get(&self.active_terminal_id) {
                     let fh = pane.read(cx).focus_handle(cx);
@@ -2536,7 +2552,7 @@ impl OveWorkbench {
                     .hover(|s| s.bg(p.hover))
                     .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_sidebar = !this.show_sidebar;
+                        this.set_sidebar_visible(!this.show_sidebar);
                         cx.notify();
                     }))
                     .child(ove_icon(
@@ -2893,7 +2909,7 @@ impl OveWorkbench {
             .child(
                 status_btn("sb-term-toggle", self.show_terminals, p)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_terminals = !this.show_terminals;
+                        this.set_terminals_visible(!this.show_terminals);
                         cx.notify();
                     }))
                     .child(ove_icon(
@@ -2912,66 +2928,76 @@ impl Render for OveWorkbench {
 
         let show_sidebar = self.show_sidebar;
         let show_terminals = self.show_terminals;
-        let weak_cols = cx.entity().downgrade();
-        let main_cols_id =
-            SharedString::from(format!("ove-main-columns-{}", self.workspace_generation));
-        let mut main_columns = h_resizable(main_cols_id).on_resize(move |state, _window, cx| {
-            let sizes = state.read(cx).sizes();
-            let mut next_sidebar = None;
-            let mut next_term = None;
-            if show_sidebar && !sizes.is_empty() {
-                next_sidebar = Some(f32::from(sizes[0]));
-            }
-            if show_terminals && sizes.len() >= 2 {
-                if let Some(last) = sizes.last() {
-                    next_term = Some(f32::from(*last));
-                }
-            }
-            let _ = weak_cols.update(cx, |this, _| {
-                let mut changed = false;
-                if let Some(w) = next_sidebar
-                    && (190.0..=420.0).contains(&w)
-                    && (this.layout_state.sidebar_width - w).abs() >= 1.0
-                {
-                    this.layout_state.sidebar_width = w;
-                    changed = true;
-                }
-                if let Some(w) = next_term
-                    && (260.0..=1080.0).contains(&w)
-                    && (this.layout_state.terminal_dock_width - w).abs() >= 1.0
-                {
-                    this.layout_state.terminal_dock_width = w;
-                    changed = true;
-                }
-                if changed {
-                    let _ = this.layout_state.save(&this.layout_state_path);
-                }
-            });
-        });
-
-        if self.show_sidebar {
-            main_columns = main_columns.child(
-                resizable_panel()
-                    .size(px(self.layout_state.sidebar_width))
-                    .size_range(px(190.)..px(420.))
-                    .child(render_left_sidebar(self, window, cx)),
-            );
-        }
-
-        main_columns = main_columns.child(
-            resizable_panel()
-                .size_range(px(340.)..px(2400.))
-                .child(render_center_stage(self, window, cx)),
+        let viewport_w = f32::from(window.viewport_size().width);
+        let (eff_sidebar_w, eff_term_w, tight_viewport) = resolve_workbench_column_widths(
+            viewport_w,
+            show_sidebar,
+            self.layout_state.sidebar_width,
+            show_terminals,
+            self.layout_state.terminal_dock_width,
         );
-
-        if self.show_terminals {
-            main_columns = main_columns.child(
+        let weak_cols = cx.entity().downgrade();
+        let main_cols_id = SharedString::from(format!(
+            "ove-main-columns-{}-{}",
+            self.workspace_generation, self.main_columns_rev
+        ));
+        let main_columns = h_resizable(main_cols_id)
+            .on_resize(move |state, _window, cx| {
+                let sizes = state.read(cx).sizes();
+                if sizes.len() < 3 {
+                    return;
+                }
+                let next_sidebar = show_sidebar.then(|| f32::from(sizes[0]));
+                let next_term = show_terminals.then(|| f32::from(sizes[2]));
+                let _ = weak_cols.update(cx, |this, _| {
+                    let mut changed = false;
+                    if let Some(w) = next_sidebar
+                        && (WORKBENCH_SIDEBAR_MIN..=WORKBENCH_SIDEBAR_MAX).contains(&w)
+                        && (this.layout_state.sidebar_width - w).abs() >= 1.0
+                    {
+                        this.layout_state.sidebar_width = w;
+                        changed = true;
+                    }
+                    if let Some(w) = next_term
+                        && (WORKBENCH_TERMINAL_MIN..=WORKBENCH_TERMINAL_MAX).contains(&w)
+                        && (this.layout_state.terminal_dock_width - w).abs() >= 1.0
+                    {
+                        this.layout_state.terminal_dock_width = w;
+                        changed = true;
+                    }
+                    if changed {
+                        let _ = this.layout_state.save(&this.layout_state_path);
+                    }
+                });
+            })
+            // Fixed slot 0: Left Sidebar (keeps preferred width across hide/show)
+            .child(
                 resizable_panel()
-                    .size(px(self.layout_state.terminal_dock_width))
-                    .size_range(px(260.)..px(1080.))
+                    .visible(show_sidebar)
+                    .size(px(eff_sidebar_w))
+                    .size_range(px(WORKBENCH_SIDEBAR_MIN)..px(WORKBENCH_SIDEBAR_MAX))
+                    .when(!tight_viewport, |panel| panel.fixed())
+                    .flex_grow_0()
+                    .flex_shrink_1()
+                    .child(render_left_sidebar(self, window, cx)),
+            )
+            // Fixed slot 1: Center Editor / Diff / Web stage (absorbs space freed by hiding sidebar)
+            .child(
+                resizable_panel()
+                    .size_range(px(WORKBENCH_CENTER_MIN)..px(2400.))
+                    .child(render_center_stage(self, window, cx)),
+            )
+            // Fixed slot 2: Right Integrated Terminal dock (keeps preferred width across sidebar toggle)
+            .child(
+                resizable_panel()
+                    .visible(show_terminals)
+                    .size(px(eff_term_w))
+                    .size_range(px(WORKBENCH_TERMINAL_MIN)..px(WORKBENCH_TERMINAL_MAX))
+                    .when(!tight_viewport, |panel| panel.fixed())
+                    .flex_grow_0()
+                    .flex_shrink_1()
                     .child(self.render_right_terminal_column(window, cx)),
             );
-        }
 
         div()
             .id("ove-root")
@@ -3005,6 +3031,55 @@ fn status_btn(id: &'static str, active: bool, p: OvePalette) -> Stateful<Div> {
         .gap(px(5.))
         .text_color(if active { p.accent2 } else { p.muted })
         .hover(move |s| s.bg(p.hover).text_color(p.text))
+}
+
+const WORKBENCH_SIDEBAR_MIN: f32 = 190.0;
+const WORKBENCH_SIDEBAR_MAX: f32 = 420.0;
+const WORKBENCH_CENTER_MIN: f32 = 340.0;
+const WORKBENCH_TERMINAL_MIN: f32 = 260.0;
+const WORKBENCH_TERMINAL_MAX: f32 = 1080.0;
+
+/// Computes effective sidebar & terminal widths for the current viewport without mutating
+/// the user's saved preferences, guaranteeing minimum column widths in tight windows (e.g. 980px).
+pub(crate) fn resolve_workbench_column_widths(
+    viewport_w: f32,
+    show_sidebar: bool,
+    saved_sidebar: f32,
+    show_terminals: bool,
+    saved_terminal: f32,
+) -> (f32, f32, bool) {
+    let mut sb = saved_sidebar.clamp(WORKBENCH_SIDEBAR_MIN, WORKBENCH_SIDEBAR_MAX);
+    let mut tm = saved_terminal.clamp(WORKBENCH_TERMINAL_MIN, WORKBENCH_TERMINAL_MAX);
+    let active_sb = if show_sidebar { sb } else { 0.0 };
+    let active_tm = if show_terminals { tm } else { 0.0 };
+    let needed = active_sb + active_tm + WORKBENCH_CENTER_MIN;
+
+    if viewport_w <= 1.0 || needed <= viewport_w {
+        return (sb, tm, false);
+    }
+
+    let excess = needed - viewport_w;
+    let sb_slack = if show_sidebar {
+        (sb - WORKBENCH_SIDEBAR_MIN).max(0.0)
+    } else {
+        0.0
+    };
+    let tm_slack = if show_terminals {
+        (tm - WORKBENCH_TERMINAL_MIN).max(0.0)
+    } else {
+        0.0
+    };
+    let total_slack = sb_slack + tm_slack;
+    if total_slack > 0.0 {
+        let trim = excess.min(total_slack);
+        if show_sidebar {
+            sb = (sb - trim * (sb_slack / total_slack)).max(WORKBENCH_SIDEBAR_MIN);
+        }
+        if show_terminals {
+            tm = (tm - trim * (tm_slack / total_slack)).max(WORKBENCH_TERMINAL_MIN);
+        }
+    }
+    (sb, tm, true)
 }
 
 pub(crate) fn next_tab_index(current: usize, len: usize, forward: bool) -> usize {
@@ -3050,9 +3125,33 @@ fn stable_hash(path: &std::path::Path) -> u64 {
 #[cfg(test)]
 mod web_focus_tests {
     use super::{
-        FocusZone, derive_web_tab_title, next_tab_index, should_refocus_editor,
-        should_sync_address_bar,
+        FocusZone, derive_web_tab_title, next_tab_index, resolve_workbench_column_widths,
+        should_refocus_editor, should_sync_address_bar,
     };
+
+    #[::core::prelude::v1::test]
+    fn resolve_workbench_column_widths_preserves_saved_widths_and_clamps_in_narrow_windows() {
+        // Normal 1440px window keeps exact saved widths with all 3 columns visible.
+        let (sb, tm, tight) = resolve_workbench_column_widths(1440.0, true, 259.0, true, 432.0);
+        assert_eq!((sb, tm, tight), (259.0, 432.0, false));
+
+        // Hiding sidebar on 1440px preserves terminal width verbatim (center absorbs freed 259px).
+        let (sb, tm, tight) = resolve_workbench_column_widths(1440.0, false, 259.0, true, 432.0);
+        assert_eq!((sb, tm, tight), (259.0, 432.0, false));
+
+        // Narrow 980px window with 259 + 432 + 340 = 1031 > 980 trims excess proportionally while
+        // keeping sidebar >= 190, terminal >= 260, and center >= 340.
+        let (sb, tm, tight) = resolve_workbench_column_widths(980.0, true, 259.0, true, 432.0);
+        assert!(tight);
+        assert!(sb >= 190.0 && tm >= 260.0);
+        assert!((sb + tm + 340.0 - 980.0).abs() < 0.1);
+
+        // Hiding sidebar in 980px window lets terminal hold full 432px and gives center 548px.
+        let (_, tm_hidden, tight_hidden) =
+            resolve_workbench_column_widths(980.0, false, 259.0, true, 432.0);
+        assert!(!tight_hidden);
+        assert_eq!(tm_hidden, 432.0);
+    }
 
     #[::core::prelude::v1::test]
     fn next_tab_index_cycles_forward_and_backward() {
