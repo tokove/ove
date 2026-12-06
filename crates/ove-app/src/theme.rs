@@ -201,19 +201,19 @@ impl OvePalette {
             guide: rgb(0xE5E0D5).into(),
             text: rgb(0x2D2A24).into(),
             wordmark: rgb(0x1F1D1A).into(),
-            muted: rgb(0x857F72).into(),
-            dim: rgb(0xACA698).into(),
+            muted: rgb(0x615C51).into(),
+            dim: rgb(0x706A5E).into(),
             accent: rgb(0xD97757).into(),
-            accent2: rgb(0xC2603F).into(),
+            accent2: rgb(0xAF4F30).into(),
             accent_soft: rgba(0xD9775721).into(),
             accent_border: rgba(0xD9775761).into(),
             accent_ring: rgba(0xD977578C).into(),
-            green: rgb(0x557F3E).into(),
-            amber: rgb(0xB47A22).into(),
+            green: rgb(0x456F2E).into(),
+            amber: rgb(0x8E5B10).into(),
             red: rgb(0xB9493A).into(),
             blue: rgb(0x4A6E8F).into(),
-            violet: rgb(0x8A5D99).into(),
-            untracked: rgb(0x4E8A6E).into(),
+            violet: rgb(0x7B508A).into(),
+            untracked: rgb(0x3D755A).into(),
             close_red: rgb(0xC42B1C).into(),
             ok_dot: rgb(0x7FA36A).into(),
 
@@ -301,56 +301,56 @@ const OVE_HIGHLIGHT_THEME_JSON: &str = r##"{
     "editor.background": "#FAF9F5",
     "editor.gutter.background": "#FAF9F5",
     "editor.active_line.background": "#F2EFE6",
-    "editor.line_number": "#ACA698",
+    "editor.line_number": "#756F62",
     "editor.active_line_number": "#2D2A24",
-    "editor.invisible": "#D9D3C6",
+    "editor.invisible": "#C2BBB0",
     "conflict": "#B9493A",
-    "created": "#557F3E",
+    "created": "#456F2E",
     "deleted": "#B9493A",
-    "hidden": "#ACA698",
-    "hint": "#8A5D99",
-    "modified": "#B47A22",
-    "predictive": "#ACA698",
-    "warning": "#B47A22",
+    "hidden": "#706A5E",
+    "hint": "#7B508A",
+    "modified": "#8E5B10",
+    "predictive": "#706A5E",
+    "warning": "#8E5B10",
     "syntax": {
-      "attribute": { "color": "#8A5D99" },
+      "attribute": { "color": "#7B508A" },
       "boolean": { "color": "#A54E33" },
-      "comment": { "color": "#A9A294", "font_style": "italic" },
-      "comment.doc": { "color": "#A9A294", "font_style": "italic" },
-      "constant": { "color": "#A0612B" },
-      "constructor": { "color": "#8A6418" },
+      "comment": { "color": "#716B5E", "font_style": "italic" },
+      "comment.doc": { "color": "#716B5E", "font_style": "italic" },
+      "constant": { "color": "#945420" },
+      "constructor": { "color": "#825C12" },
       "embedded": { "color": "#2D2A24" },
       "emphasis": { "font_style": "italic" },
       "emphasis.strong": { "font_weight": 700 },
-      "enum": { "color": "#8A6418" },
-      "function": { "color": "#3F6A8A" },
-      "hint": { "color": "#857F72" },
+      "enum": { "color": "#825C12" },
+      "function": { "color": "#375E7C" },
+      "hint": { "color": "#615C51" },
       "keyword": { "color": "#A54E33" },
-      "label": { "color": "#8A5D99" },
-      "link_text": { "color": "#3F6A8A" },
-      "link_uri": { "color": "#4A6E8F" },
-      "number": { "color": "#A0612B" },
-      "operator": { "color": "#77705F" },
-      "predictive": { "color": "#ACA698" },
-      "preproc": { "color": "#8A5D99" },
+      "label": { "color": "#7B508A" },
+      "link_text": { "color": "#375E7C" },
+      "link_uri": { "color": "#3D6182" },
+      "number": { "color": "#945420" },
+      "operator": { "color": "#615B4E" },
+      "predictive": { "color": "#706A5E" },
+      "preproc": { "color": "#7B508A" },
       "primary": { "color": "#2D2A24" },
-      "property": { "color": "#6B6458" },
-      "punctuation": { "color": "#77705F" },
-      "punctuation.bracket": { "color": "#77705F" },
-      "punctuation.delimiter": { "color": "#77705F" },
+      "property": { "color": "#5C564B" },
+      "punctuation": { "color": "#615B4E" },
+      "punctuation.bracket": { "color": "#615B4E" },
+      "punctuation.delimiter": { "color": "#615B4E" },
       "punctuation.list_marker": { "color": "#A54E33" },
-      "punctuation.special": { "color": "#8A5D99" },
-      "string": { "color": "#5C7D3A" },
-      "string.escape": { "color": "#A0612B" },
-      "string.regex": { "color": "#5C7D3A" },
-      "string.special": { "color": "#5C7D3A" },
-      "string.special.symbol": { "color": "#8A5D99" },
+      "punctuation.special": { "color": "#7B508A" },
+      "string": { "color": "#456F2E" },
+      "string.escape": { "color": "#945420" },
+      "string.regex": { "color": "#456F2E" },
+      "string.special": { "color": "#456F2E" },
+      "string.special.symbol": { "color": "#7B508A" },
       "tag": { "color": "#A54E33" },
-      "tag.doctype": { "color": "#857F72" },
-      "text.code.span": { "color": "#3F6A8A" },
-      "text.literal": { "color": "#5C7D3A" },
+      "tag.doctype": { "color": "#615C51" },
+      "text.code.span": { "color": "#375E7C" },
+      "text.literal": { "color": "#456F2E" },
       "title": { "color": "#1F1D1A", "font_weight": 600 },
-      "type": { "color": "#8A6418" },
+      "type": { "color": "#825C12" },
       "variable": { "color": "#2D2A24" }
     }
   }
@@ -447,5 +447,38 @@ mod tests {
         assert_eq!(&EB_GARAMOND_OTF[..4], b"OTTO");
         assert_eq!(EB_GARAMOND_OTF.len(), 316_832);
         assert_eq!(CUSTOM_SVGS.len(), 15);
+    }
+
+    fn relative_luminance(hex: u32) -> f64 {
+        let lin = |ch: u32| {
+            let c = f64::from(ch & 0xFF) / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(hex >> 16) + 0.7152 * lin(hex >> 8) + 0.0722 * lin(hex)
+    }
+
+    fn contrast_ratio(fg: u32, bg: u32) -> f64 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    #[::core::prelude::v1::test]
+    fn warm_paper_text_and_comment_tokens_meet_wcag_aa_contrast() {
+        const BG: u32 = 0xFAF9F5;
+        const PANEL: u32 = 0xF3F1EA;
+        // Comment, line number, dim, muted, and semantic accents all meet >= 4.5:1 on bg/panel.
+        assert!(contrast_ratio(0x716B5E, BG) >= 4.5);
+        assert!(contrast_ratio(0x756F62, BG) >= 4.5);
+        assert!(contrast_ratio(0x706A5E, BG) >= 4.5);
+        assert!(contrast_ratio(0x706A5E, PANEL) >= 4.5);
+        assert!(contrast_ratio(0x615C51, PANEL) >= 4.5);
+        assert!(contrast_ratio(0xAF4F30, PANEL) >= 4.5);
+        assert!(contrast_ratio(0x456F2E, PANEL) >= 4.5);
+        assert!(contrast_ratio(0x8E5B10, PANEL) >= 4.5);
     }
 }

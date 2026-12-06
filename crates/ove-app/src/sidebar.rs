@@ -767,7 +767,7 @@ fn render_diff_panel(
                         .child(
                             div()
                                 .text_size(px(11.5))
-                                .text_color(p.dim)
+                                .text_color(p.muted)
                                 .child(format!("{staged_count} of {} staged", diff.files.len())),
                         )
                         .child(
