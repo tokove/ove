@@ -25,12 +25,17 @@ pub enum TerminalLayoutNode {
     },
 }
 
+fn default_terminal_tree() -> Option<TerminalLayoutNode> {
+    Some(TerminalLayoutNode::single())
+}
+
 /// Persisted workspace layout state (restored when reopening a project).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceLayoutState {
     pub sidebar_width: f32,
     pub terminal_dock_width: f32,
-    pub terminal_tree: TerminalLayoutNode,
+    #[serde(default = "default_terminal_tree")]
+    pub terminal_tree: Option<TerminalLayoutNode>,
 }
 
 impl Default for WorkspaceLayoutState {
@@ -39,7 +44,7 @@ impl Default for WorkspaceLayoutState {
             // 18% | 52% | 30% default three-column proportions on a 1440px window
             sidebar_width: 259.0,
             terminal_dock_width: 432.0,
-            terminal_tree: TerminalLayoutNode::single(),
+            terminal_tree: default_terminal_tree(),
         }
     }
 }
@@ -49,7 +54,6 @@ impl WorkspaceLayoutState {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
-            .filter(|state| !state.terminal_tree.pane_ids().is_empty())
             .unwrap_or_default()
     }
 
@@ -182,9 +186,9 @@ mod tests {
     #[test]
     fn split_resize_remove_and_roundtrip_json() {
         let state = WorkspaceLayoutState::default();
-        assert_eq!(state.terminal_tree.pane_ids(), vec![1]);
+        let mut tree = state.terminal_tree.expect("default single terminal");
+        assert_eq!(tree.pane_ids(), vec![1]);
 
-        let mut tree = state.terminal_tree;
         assert!(tree.split_pane(1, SplitAxis::Horizontal, 2));
         assert_eq!(tree.pane_ids(), vec![1, 2]);
 
@@ -200,5 +204,31 @@ mod tests {
 
         let after_remove = restored.remove_pane(2).unwrap();
         assert_eq!(after_remove.pane_ids(), vec![1, 3]);
+    }
+
+    #[test]
+    fn workspace_layout_supports_legacy_non_null_and_empty_terminal_state() {
+        let legacy_json = r#"{
+            "sidebar_width": 240.0,
+            "terminal_dock_width": 400.0,
+            "terminal_tree": { "Leaf": { "pane_id": 7 } }
+        }"#;
+        let legacy: WorkspaceLayoutState = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.sidebar_width, 240.0);
+        assert_eq!(legacy.terminal_dock_width, 400.0);
+        assert_eq!(
+            legacy.terminal_tree.as_ref().map(|t| t.pane_ids()),
+            Some(vec![7])
+        );
+
+        let empty = WorkspaceLayoutState {
+            sidebar_width: 250.0,
+            terminal_dock_width: 410.0,
+            terminal_tree: None,
+        };
+        let encoded = serde_json::to_string(&empty).unwrap();
+        let decoded: WorkspaceLayoutState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, empty);
+        assert!(decoded.terminal_tree.is_none());
     }
 }

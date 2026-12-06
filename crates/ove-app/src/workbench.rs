@@ -207,7 +207,12 @@ impl OveWorkbench {
             .join("ove")
             .join(format!("layout-v2-{:x}.json", stable_hash(&config.workspace_root)));
         let layout_state = WorkspaceLayoutState::load_or_default(&layout_state_path);
-        let next_terminal_id = layout_state.terminal_tree.max_pane_id() + 1;
+        let next_terminal_id = layout_state
+            .terminal_tree
+            .as_ref()
+            .map(|t| t.max_pane_id())
+            .unwrap_or(0)
+            + 1;
 
         // Unified search input (starts empty with exact placeholder required by AGENTS.md)
         let search_input = cx.new(|cx| {
@@ -238,8 +243,12 @@ impl OveWorkbench {
         // Spawn real terminal sessions for every leaf in the restored/default split layout
         let mut terminal_panes = HashMap::new();
         let mut terminal_subscriptions = HashMap::new();
-        let pane_ids = layout_state.terminal_tree.pane_ids();
-        let active_terminal_id = pane_ids.first().copied().unwrap_or(1);
+        let pane_ids = layout_state
+            .terminal_tree
+            .as_ref()
+            .map(|t| t.pane_ids())
+            .unwrap_or_default();
+        let active_terminal_id = pane_ids.first().copied().unwrap_or(0);
         for pane_id in pane_ids {
             let root = config.workspace_root.clone();
             let pane = cx.new(|cx| TerminalPaneView::new(pane_id, root, cx));
@@ -1324,7 +1333,13 @@ impl OveWorkbench {
         self.layout_state = WorkspaceLayoutState::load_or_default(&self.layout_state_path);
         self.workspace_generation = self.workspace_generation.wrapping_add(1);
         self.terminal_layout_rev = self.terminal_layout_rev.wrapping_add(1);
-        self.next_terminal_id = self.layout_state.terminal_tree.max_pane_id() + 1;
+        self.next_terminal_id = self
+            .layout_state
+            .terminal_tree
+            .as_ref()
+            .map(|t| t.max_pane_id())
+            .unwrap_or(0)
+            + 1;
 
         self.project_index = ProjectIndex::default();
         self.index_ready = false;
@@ -1352,8 +1367,13 @@ impl OveWorkbench {
         }
 
         // Respawn terminal panes rooted in the new project directory.
-        let pane_ids = self.layout_state.terminal_tree.pane_ids();
-        self.active_terminal_id = pane_ids.first().copied().unwrap_or(1);
+        let pane_ids = self
+            .layout_state
+            .terminal_tree
+            .as_ref()
+            .map(|t| t.pane_ids())
+            .unwrap_or_default();
+        self.active_terminal_id = pane_ids.first().copied().unwrap_or(0);
         for pane_id in pane_ids {
             let root = new_root.clone();
             let pane = cx.new(|cx| TerminalPaneView::new(pane_id, root, cx));
@@ -1867,7 +1887,12 @@ impl OveWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ids = self.layout_state.terminal_tree.pane_ids();
+        let ids = self
+            .layout_state
+            .terminal_tree
+            .as_ref()
+            .map(|t| t.pane_ids())
+            .unwrap_or_default();
         if ids.len() <= 1 {
             return;
         }
@@ -1884,12 +1909,44 @@ impl OveWorkbench {
         }
     }
 
+    pub fn open_fresh_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fresh_id = self.next_terminal_id;
+        self.next_terminal_id += 1;
+        self.layout_state.terminal_tree = Some(ove_core::TerminalLayoutNode::Leaf {
+            pane_id: fresh_id,
+        });
+        let root = self.workspace_root.clone();
+        let pane = cx.new(|cx| TerminalPaneView::new(fresh_id, root, cx));
+        let focus = pane.read(cx).focus_handle(cx);
+        let sub = cx.subscribe_in(
+            &pane,
+            window,
+            |this, _, event: &TerminalPaneEvent, window, cx| {
+                this.handle_terminal_event(event.clone(), window, cx);
+            },
+        );
+        self.terminal_subscriptions.insert(fresh_id, sub);
+        self.terminal_panes.insert(fresh_id, pane);
+        self.active_terminal_id = fresh_id;
+        self.terminal_layout_rev = self.terminal_layout_rev.wrapping_add(1);
+        self.show_terminals = true;
+        self.release_all_webview_focus(cx);
+        window.focus(&focus, cx);
+        self.set_focus_zone(FocusZone::Terminal(fresh_id));
+        let _ = self.layout_state.save(&self.layout_state_path);
+        cx.notify();
+    }
+
     pub fn split_active_terminal(
         &mut self,
         axis: SplitAxis,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.terminal_panes.is_empty() || self.layout_state.terminal_tree.is_none() {
+            self.open_fresh_terminal(window, cx);
+            return;
+        }
         self.split_terminal_pane(self.active_terminal_id, axis, window, cx);
     }
 
@@ -1903,11 +1960,12 @@ impl OveWorkbench {
         let new_id = self.next_terminal_id;
         self.next_terminal_id += 1;
 
-        if self
+        let did_split = self
             .layout_state
             .terminal_tree
-            .split_pane(target_id, axis, new_id)
-        {
+            .as_mut()
+            .is_some_and(|tree| tree.split_pane(target_id, axis, new_id));
+        if did_split {
             let root = self.workspace_root.clone();
             let pane = cx.new(|cx| TerminalPaneView::new(new_id, root, cx));
             let focus = pane.read(cx).focus_handle(cx);
@@ -1942,38 +2000,22 @@ impl OveWorkbench {
             pane.update(cx, |view, _| view.shutdown());
         }
 
-        let current_tree = self.layout_state.terminal_tree.clone();
-        match current_tree.remove_pane(pane_id) {
-            Some(next_tree) => {
-                self.layout_state.terminal_tree = next_tree;
+        let next_tree = self
+            .layout_state
+            .terminal_tree
+            .take()
+            .and_then(|tree| tree.remove_pane(pane_id));
+        match next_tree {
+            Some(tree) => {
                 if self.active_terminal_id == pane_id {
-                    self.active_terminal_id = self
-                        .layout_state
-                        .terminal_tree
-                        .pane_ids()
-                        .first()
-                        .copied()
-                        .unwrap_or(1);
+                    self.active_terminal_id = tree.pane_ids().first().copied().unwrap_or(0);
                 }
+                self.layout_state.terminal_tree = Some(tree);
             }
             None => {
-                // Closing the last pane respawns a fresh clean shell so the dock remains usable.
-                let fresh_id = self.next_terminal_id;
-                self.next_terminal_id += 1;
-                self.layout_state.terminal_tree =
-                    ove_core::TerminalLayoutNode::Leaf { pane_id: fresh_id };
-                let root = self.workspace_root.clone();
-                let pane = cx.new(|cx| TerminalPaneView::new(fresh_id, root, cx));
-                let sub = cx.subscribe_in(
-                    &pane,
-                    window,
-                    |this, _, event: &TerminalPaneEvent, window, cx| {
-                        this.handle_terminal_event(event.clone(), window, cx);
-                    },
-                );
-                self.terminal_subscriptions.insert(fresh_id, sub);
-                self.terminal_panes.insert(fresh_id, pane);
-                self.active_terminal_id = fresh_id;
+                // Closing the last pane terminates its shell and enters empty state until reopened.
+                self.layout_state.terminal_tree = None;
+                self.active_terminal_id = 0;
             }
         }
         self.terminal_layout_rev = self.terminal_layout_rev.wrapping_add(1);
@@ -1981,6 +2023,9 @@ impl OveWorkbench {
             let focus = active.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
             self.set_focus_zone(FocusZone::Terminal(self.active_terminal_id));
+        } else {
+            window.focus(&self.root_focus, cx);
+            self.set_focus_zone(FocusZone::Editor);
         }
         let _ = self.layout_state.save(&self.layout_state_path);
         cx.notify();
@@ -2592,7 +2637,12 @@ impl OveWorkbench {
     }
 
     fn update_terminal_split_ratio(&mut self, path: &[bool], ratio: f32) {
-        if self.layout_state.terminal_tree.set_ratio_at_path(path, ratio) {
+        if self
+            .layout_state
+            .terminal_tree
+            .as_mut()
+            .is_some_and(|tree| tree.set_ratio_at_path(path, ratio))
+        {
             let _ = self.layout_state.save(&self.layout_state_path);
         }
     }
@@ -2655,14 +2705,16 @@ impl OveWorkbench {
                             ),
                     ),
             )
-            // Resizable terminal split panes
-            .child(
+            // Resizable terminal split panes or empty-dock launch prompt
+            .child(if let Some(tree) = self.layout_state.terminal_tree.as_ref()
+                && !self.terminal_panes.is_empty()
+            {
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(render_terminal_split_tree(
-                        &self.layout_state.terminal_tree,
+                        tree,
                         &self.terminal_panes,
                         "root".to_string(),
                         Vec::new(),
@@ -2670,8 +2722,49 @@ impl OveWorkbench {
                         avail_h,
                         term_rev,
                         on_ratio_change,
-                    )),
-            )
+                    ))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(16.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .child(ove_icon(IconName::Terminal, 22., p.dim))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .child("当前没有运行中的终端会话"),
+                    )
+                    .child(
+                        div()
+                            .id("term-open-fresh-btn")
+                            .h(px(28.))
+                            .px(px(12.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(p.accent)
+                            .hover(|s| s.bg(p.accent2))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_fresh_terminal(window, cx);
+                            }))
+                            .child(ove_icon(IconName::Terminal, 13., rgb(0xFFFFFF).into()))
+                            .child("打开终端"),
+                    )
+                    .into_any_element()
+            })
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
