@@ -574,9 +574,14 @@ fn render_web_view(
         0.0
     };
     let center_w = (f32::from(window.viewport_size().width) - sidebar_w - term_w).max(260.0);
-    let show_status_label = center_w >= 580.0 || has_error;
-    let show_secondary_tools = center_w >= 520.0;
+    let show_status_label = center_w >= 540.0 || has_error;
     let addr_tooltip = format!("{current_url_for_ext} ({status_text})");
+    let web_menu_open = wb.show_web_menu;
+    let web_menu_tip = if zoom_percent != 100 {
+        format!("页面菜单（当前缩放 {zoom_percent}%）")
+    } else {
+        "页面菜单".to_string()
+    };
 
     div()
         .flex_1()
@@ -584,6 +589,7 @@ fn render_web_view(
         .flex()
         .flex_col()
         .bg(p.bg)
+        // Focused navigation bar: Back, Forward, Reload/Stop, full-priority Address Bar, fixed `⋯` menu
         .child(
             div()
                 .h(px(34.))
@@ -626,7 +632,7 @@ fn render_web_view(
                     div()
                         .id(("web-addr-pill", tab_id))
                         .flex_1()
-                        .min_w(px(120.))
+                        .min_w_0()
                         .h(px(24.))
                         .mx(px(4.))
                         .px(px(7.))
@@ -676,56 +682,153 @@ fn render_web_view(
                             )
                         }),
                 )
-                .when(show_secondary_tools, |bar| {
-                    bar.child(
-                        bar_icon_btn(("web-zoom-out", tab_id), IconName::ZoomOut, p).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.web_zoom_out(tab_id, cx);
-                            }),
-                        ),
-                    )
-                    .when(zoom_percent != 100, |bar| {
-                        bar.child(
-                            div()
-                                .id(("web-zoom-reset", tab_id))
-                                .h(px(22.))
-                                .px(px(5.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.))
-                                .text_color(p.muted)
-                                .hover(move |s| s.bg(p.hover).text_color(p.text))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.web_zoom_reset(tab_id, cx);
-                                }))
-                                .child(format!("{zoom_percent}%")),
-                        )
-                    })
-                    .child(
-                        bar_icon_btn(("web-zoom-in", tab_id), IconName::ZoomIn, p).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.web_zoom_in(tab_id, cx);
-                            }),
-                        ),
-                    )
-                })
                 .child(
-                    bar_icon_btn(("web-devtools", tab_id), IconName::Bug, p).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.web_open_devtools(tab_id, cx);
-                        }),
-                    ),
-                )
-                .child(
-                    bar_icon_btn(("web-open-ext", tab_id), IconName::ExternalLink, p).on_click(
-                        cx.listener(move |_this, _, _, cx| {
-                            cx.open_url(&current_url_for_ext);
-                        }),
-                    ),
+                    div()
+                        .id(("web-menu-btn", tab_id))
+                        .w(px(26.))
+                        .h(px(24.))
+                        .flex_none()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(if web_menu_open {
+                            p.hover
+                        } else if zoom_percent != 100 {
+                            p.accent_soft
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .hover(move |s| s.bg(p.hover))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(web_menu_tip.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_web_menu(cx);
+                        }))
+                        .child(ove_icon(
+                            IconName::Ellipsis,
+                            14.,
+                            if zoom_percent != 100 {
+                                p.accent2
+                            } else {
+                                p.muted
+                            },
+                        )),
                 ),
         )
+        // Inline non-overlapping `⋯` menu strip (sits above WebView2 HWND so Windows never clips it)
+        .when(web_menu_open, |col| {
+            let ext_url = current_url_for_ext.clone();
+            col.child(
+                div()
+                    .id(("web-menu-panel", tab_id))
+                    .w_full()
+                    .flex_none()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .bg(p.panel)
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    // Row 1: Zoom controls (always accessible at any width)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(11.5))
+                                    .text_color(p.muted)
+                                    .child("缩放")
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if zoom_percent != 100 {
+                                                p.accent2
+                                            } else {
+                                                p.text
+                                            })
+                                            .child(format!("{zoom_percent}%")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        web_menu_chip(("web-zoom-out", tab_id), "缩小", p).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.web_zoom_out(tab_id, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        web_menu_chip(("web-zoom-in", tab_id), "放大", p).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.web_zoom_in(tab_id, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        web_menu_chip(("web-zoom-reset", tab_id), "恢复 100%", p)
+                                            .when(zoom_percent != 100, |btn| {
+                                                btn.bg(p.accent_soft)
+                                                    .border_color(p.accent_border)
+                                                    .text_color(p.accent2)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.web_zoom_reset(tab_id, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // Row 2: DevTools & External Browser
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                web_menu_action(
+                                    ("web-devtools", tab_id),
+                                    IconName::Bug,
+                                    "开发者工具",
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_web_menu = false;
+                                    this.web_open_devtools(tab_id, cx);
+                                })),
+                            )
+                            .child(
+                                web_menu_action(
+                                    ("web-open-ext", tab_id),
+                                    IconName::ExternalLink,
+                                    "在外部浏览器打开",
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_web_menu = false;
+                                    cx.open_url(&ext_url);
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            )
+        })
         .child(if let Some(host) = host_entity {
             div().flex_1().min_h_0().w_full().child(host).into_any_element()
         } else {
@@ -910,18 +1013,51 @@ fn render_diff_view(
         )
 }
 
-fn bar_icon_btn(id: impl Into<ElementId>, icon: IconName, p: OvePalette) -> Stateful<Div> {
+fn web_menu_chip(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    p: OvePalette,
+) -> Stateful<Div> {
     div()
         .id(id)
-        .w(px(24.))
-        .h(px(24.))
+        .h(px(22.))
+        .px(px(8.))
         .rounded(px(5.))
         .cursor_pointer()
+        .bg(p.bg)
+        .border_1()
+        .border_color(p.border2)
         .flex()
         .items_center()
-        .justify_center()
+        .text_size(px(11.5))
+        .text_color(p.text)
         .hover(move |s| s.bg(p.hover))
-        .child(ove_icon(icon, 14., p.muted))
+        .child(label)
+}
+
+fn web_menu_action(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    label: &'static str,
+    p: OvePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(22.))
+        .px(px(8.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .bg(p.bg)
+        .border_1()
+        .border_color(p.border2)
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .text_size(px(11.5))
+        .text_color(p.text)
+        .hover(move |s| s.bg(p.hover))
+        .child(ove_icon(icon, 12., p.muted))
+        .child(label)
 }
 
 fn nav_btn(id: impl Into<ElementId>, icon: IconName, enabled: bool, p: OvePalette) -> Stateful<Div> {

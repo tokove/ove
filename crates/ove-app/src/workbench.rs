@@ -157,6 +157,7 @@ pub struct OveWorkbench {
     pub tab_bar_scroll_handle: ScrollHandle,
     pub editor_soft_wrap: bool,
     pub show_editor_menu: bool,
+    pub show_web_menu: bool,
     pub code_editors: HashMap<TabId, Entity<EditorState>>,
     pub web_lifecycle: Entity<WebLifecycleCoordinator>,
     pub web_hosts: HashMap<TabId, Entity<WebSurfaceHost>>,
@@ -349,6 +350,7 @@ impl OveWorkbench {
             tab_bar_scroll_handle: ScrollHandle::new(),
             editor_soft_wrap: true,
             show_editor_menu: false,
+            show_web_menu: false,
             code_editors: HashMap::new(),
             web_lifecycle,
             web_hosts: HashMap::new(),
@@ -603,6 +605,11 @@ impl OveWorkbench {
 
     pub fn toggle_editor_menu(&mut self, cx: &mut Context<Self>) {
         self.show_editor_menu = !self.show_editor_menu;
+        cx.notify();
+    }
+
+    pub fn toggle_web_menu(&mut self, cx: &mut Context<Self>) {
+        self.show_web_menu = !self.show_web_menu;
         cx.notify();
     }
 
@@ -1086,6 +1093,8 @@ impl OveWorkbench {
         if !self.tabs.activate(id) {
             return;
         }
+        self.show_editor_menu = false;
+        self.show_web_menu = false;
         self.scroll_active_tab_into_view();
         match self.tabs.active_tab().map(|t| &t.kind) {
             Some(TabKind::Code(_)) => {
@@ -2400,6 +2409,12 @@ impl OveWorkbench {
             }
             if self.show_editor_menu {
                 self.show_editor_menu = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.show_web_menu {
+                self.show_web_menu = false;
                 cx.notify();
                 cx.stop_propagation();
                 return;
