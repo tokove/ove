@@ -845,8 +845,11 @@ fn render_diff_view(
                 .id(("diff-lines-scroll", tab_id))
                 .flex_1()
                 .min_h_0()
+                .w_full()
+                .overflow_x_hidden()
                 .overflow_y_scrollbar()
                 .pt(px(6.))
+                .pb(px(12.))
                 .flex()
                 .flex_col()
                 .font_family("monospace")
@@ -854,7 +857,9 @@ fn render_diff_view(
                 .children(lines.into_iter().map(|line| {
                     if line.kind == DiffLineKind::HunkHeader {
                         return div()
-                            .h(px(22.))
+                            .w_full()
+                            .min_h(px(22.))
+                            .py(px(2.))
                             .px(px(12.))
                             .bg(p.diff_hunk_bg)
                             .border_y_1()
@@ -863,6 +868,7 @@ fn render_diff_view(
                             .items_center()
                             .text_size(px(11.5))
                             .text_color(p.muted)
+                            .whitespace_normal()
                             .child(line.text)
                             .into_any_element();
                     }
@@ -879,46 +885,63 @@ fn render_diff_view(
                         .new_line
                         .map(|n| format!("{n:>4}"))
                         .unwrap_or_else(|| "    ".to_string());
+                    let body_text = if line.text.is_empty() {
+                        " ".to_string()
+                    } else {
+                        line.text
+                    };
 
                     div()
-                        .h(px(20.))
+                        .w_full()
+                        .min_h(px(20.))
                         .bg(row_bg)
                         .flex()
-                        .items_center()
+                        .items_stretch()
                         .child(
                             div()
-                                .w(px(38.))
-                                .h_full()
+                                .w(px(40.))
+                                .flex_none()
                                 .pr(px(8.))
+                                .pt(px(2.))
                                 .bg(gutter_bg)
                                 .text_color(p.dim)
                                 .flex()
-                                .items_center()
                                 .justify_end()
                                 .child(old_ln),
                         )
                         .child(
                             div()
-                                .w(px(38.))
-                                .h_full()
+                                .w(px(40.))
+                                .flex_none()
                                 .pr(px(8.))
+                                .pt(px(2.))
                                 .bg(gutter_bg)
                                 .text_color(p.dim)
                                 .flex()
-                                .items_center()
                                 .justify_end()
                                 .child(new_ln),
                         )
                         .child(
                             div()
-                                .w(px(18.))
+                                .w(px(20.))
+                                .flex_none()
+                                .pt(px(2.))
                                 .flex()
-                                .items_center()
                                 .justify_center()
                                 .text_color(sign_color)
                                 .child(sign),
                         )
-                        .child(div().flex_1().text_color(p.text).child(line.text))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .py(px(2.))
+                                .pr(px(12.))
+                                .whitespace_normal()
+                                .line_height(px(18.))
+                                .text_color(p.text)
+                                .child(body_text),
+                        )
                         .into_any_element()
                 })),
         )
