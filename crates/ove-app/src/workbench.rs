@@ -15,12 +15,12 @@ use ove_core::git::{
 };
 use ove_core::{
     CodeTab, DiffLine, DiffLineKind, DiffSourceKind, DiffTab, DiskSyncAction, FileOpenResult,
-    GitDiffSummary, ProjectIndex, SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId,
-    TabKind, TabManager, TelemetryTracker, TextSearchMatch, WorkspaceLayoutState, WorkspaceWatcher,
-    canonicalize_workspace_path, classify_search_input, create_dir_in_workspace,
+    GitDiffSummary, LineEnding, ProjectIndex, SaveCheckOutcome, SearchIntent, SearchMatch,
+    SplitAxis, TabId, TabKind, TabManager, TelemetryTracker, TextSearchMatch, WorkspaceLayoutState,
+    WorkspaceWatcher, canonicalize_workspace_path, classify_search_input, create_dir_in_workspace,
     create_file_in_workspace, delete_in_workspace, fuzzy_search_files, language_from_path,
-    parse_file_line_query, read_code_file, rename_in_workspace, save_code_file_checked,
-    search_project_text,
+    logical_line_end_col_and_indent, parse_file_line_query, read_code_file, rename_in_workspace,
+    save_code_file_checked, search_project_text,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -597,7 +597,7 @@ impl OveWorkbench {
         let sub = cx.subscribe_in(
             &editor,
             window,
-            move |this, state, event: &InputEvent, _window, cx| match event {
+            move |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let current = state.read(cx).value().to_string();
                     if let Some(tab) = this.tabs.tab_mut(tab_id)
@@ -605,6 +605,44 @@ impl OveWorkbench {
                     {
                         code.dirty = current != code.disk_snapshot
                             && code.eol.apply(&current) != code.disk_snapshot;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {
+                    let pos = state.read(cx).cursor_position();
+                    let current_text = state.read(cx).value().to_string();
+                    let (end_col, indent) =
+                        logical_line_end_col_and_indent(&current_text, pos.line as usize);
+                    let eol_str = match this
+                        .tabs
+                        .tabs()
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .map(|t| &t.kind)
+                    {
+                        Some(TabKind::Code(code)) if code.eol == LineEnding::Crlf => "\r\n",
+                        _ => "\n",
+                    };
+                    let insertion = format!("{eol_str}{indent}");
+                    state.update(cx, |s, cx| {
+                        s.set_cursor_position(
+                            Position {
+                                line: pos.line,
+                                character: end_col,
+                            },
+                            window,
+                            cx,
+                        );
+                        s.insert(insertion, window, cx);
+                    });
+                    let updated = state.read(cx).value().to_string();
+                    if let Some(tab) = this.tabs.tab_mut(tab_id)
+                        && let TabKind::Code(code) = &mut tab.kind
+                    {
+                        code.dirty = updated != code.disk_snapshot
+                            && code.eol.apply(&updated) != code.disk_snapshot;
                     }
                     cx.notify();
                 }

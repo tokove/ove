@@ -46,6 +46,22 @@ impl LineEnding {
     }
 }
 
+/// Returns `(end_char_col, leading_indent)` for the 0-based logical line `line_0based` in `text`.
+///
+/// `end_char_col` is the Unicode character (`char`) length of the logical line excluding any
+/// trailing `\r` or `\n`, matching `gpui_kit`'s `Position { line, character }` coordinates.
+/// `leading_indent` preserves leading spaces and tabs from that logical line.
+pub fn logical_line_end_col_and_indent(text: &str, line_0based: usize) -> (u32, String) {
+    let raw_line = text.split('\n').nth(line_0based).unwrap_or("");
+    let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let end_col = line.chars().count() as u32;
+    let indent: String = line
+        .chars()
+        .take_while(|&c| c == ' ' || c == '\t')
+        .collect();
+    (end_col, indent)
+}
+
 /// Safe text-file load outcome protecting the editor from binary or oversized files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileOpenResult {
@@ -599,5 +615,22 @@ mod tests {
         assert_eq!(LineEnding::Crlf.apply("a\r\nb\nc\r\n"), "a\r\nb\r\nc\r\n");
         assert_eq!(LineEnding::Lf.apply("a\r\nb\nc\n"), "a\nb\nc\n");
         assert_eq!(LineEnding::Crlf.apply("single"), "single");
+    }
+
+    #[test]
+    fn logical_line_end_col_and_indent_handles_spaces_tabs_crlf_cjk_and_emoji() {
+        // Space-indented CRLF lines + CJK + 4-byte emoji (1 Unicode scalar char each)
+        let text = "fn main() {\r\n    let s = \"你好🚀\";\r\n\t\treturn;\r\n}";
+        assert_eq!(logical_line_end_col_and_indent(text, 0), (11, String::new()));
+        assert_eq!(
+            logical_line_end_col_and_indent(text, 1),
+            (18, "    ".to_string())
+        );
+        assert_eq!(
+            logical_line_end_col_and_indent(text, 2),
+            (9, "\t\t".to_string())
+        );
+        assert_eq!(logical_line_end_col_and_indent(text, 3), (1, String::new()));
+        assert_eq!(logical_line_end_col_and_indent("", 0), (0, String::new()));
     }
 }
