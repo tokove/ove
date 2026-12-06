@@ -5,7 +5,7 @@ use std::process::Command;
 use anyhow::{Context, bail};
 use similar::{ChangeTag, TextDiff};
 
-use crate::files::{FileOpenResult, read_code_file};
+use crate::files::{FileOpenResult, LineEnding, MAX_EDITABLE_FILE_BYTES, read_code_file};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileChangeKind {
@@ -301,15 +301,48 @@ fn apply_numstat_z(stdout: &[u8], entries: &mut BTreeMap<String, GitFileStat>) {
 
 /// Loads `HEAD:<rel_path>` for line-by-line diffing; returns empty string for new files.
 pub fn read_git_head_file(root: &Path, rel_path: &str) -> String {
+    match read_git_head_text_file(root, rel_path) {
+        FileOpenResult::Text { content, .. } => content,
+        _ => String::new(),
+    }
+}
+
+/// Loads `HEAD:<rel_path>` with binary and size protection so binary Git objects never
+/// produce bogus or garbled line diffs.
+pub fn read_git_head_text_file(root: &Path, rel_path: &str) -> FileOpenResult {
     let git_path = rel_path.replace('\\', "/");
     let spec = format!("HEAD:{git_path}");
-    git_command(root)
+    let Some(out) = git_command(root)
         .args(["show", &spec])
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+    else {
+        return FileOpenResult::Text {
+            content: String::new(),
+            eol: LineEnding::Lf,
+        };
+    };
+
+    let bytes = out.stdout;
+    let size_bytes = bytes.len() as u64;
+    if size_bytes > MAX_EDITABLE_FILE_BYTES {
+        return FileOpenResult::TooLarge {
+            size_bytes,
+            limit_bytes: MAX_EDITABLE_FILE_BYTES,
+        };
+    }
+    let probe_len = bytes.len().min(8192);
+    if bytes[..probe_len].contains(&0) {
+        return FileOpenResult::Binary { size_bytes };
+    }
+    match String::from_utf8(bytes) {
+        Ok(content) => {
+            let eol = LineEnding::detect(&content);
+            FileOpenResult::Text { content, eol }
+        }
+        Err(_) => FileOpenResult::Binary { size_bytes },
+    }
 }
 
 /// Computes a full line-by-line diff (all lines).
@@ -574,6 +607,44 @@ mod tests {
         assert!(!summary.files.iter().any(|f| f.path == "原名.txt"));
         assert_eq!(summary.total_added, 4);
         assert_eq!(summary.total_removed, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_git_head_text_file_guards_binary_and_reads_text() {
+        let dir = make_temp_git_repo("head_bin");
+        fs::write(dir.join("ok.txt"), "hello\n").unwrap();
+        fs::write(dir.join("bad.bin"), b"\x00\xFF\x01\x02\x03").unwrap();
+        let out = Command::new("git")
+            .args(["-C", dir.to_str().unwrap(), "add", "."])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let out = Command::new("git")
+            .args(["-C", dir.to_str().unwrap(), "commit", "-m", "init"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        assert!(matches!(
+            read_git_head_text_file(&dir, "bad.bin"),
+            FileOpenResult::Binary { size_bytes: 5 }
+        ));
+        assert_eq!(
+            read_git_head_text_file(&dir, "ok.txt"),
+            FileOpenResult::Text {
+                content: "hello\n".to_string(),
+                eol: LineEnding::Lf,
+            }
+        );
+        assert_eq!(
+            read_git_head_text_file(&dir, "untracked.txt"),
+            FileOpenResult::Text {
+                content: String::new(),
+                eol: LineEnding::Lf,
+            }
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

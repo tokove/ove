@@ -10,13 +10,13 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ove_core::git::{
     collect_git_summary, compute_hunk_diff, git_checkout_branch, git_commit, git_stage_all,
-    git_stage_file, git_unstage_all, git_unstage_file, read_git_head_file,
+    git_stage_file, git_unstage_all, git_unstage_file, read_git_head_text_file,
 };
 use ove_core::{
-    CodeTab, DiffLine, DiffSourceKind, DiffTab, DiskSyncAction, FileOpenResult, GitDiffSummary,
-    ProjectIndex, SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind,
-    TabManager, TelemetryTracker, TextSearchMatch, WorkspaceLayoutState, WorkspaceWatcher,
-    canonicalize_workspace_path, classify_search_input, create_dir_in_workspace,
+    CodeTab, DiffLine, DiffLineKind, DiffSourceKind, DiffTab, DiskSyncAction, FileOpenResult,
+    GitDiffSummary, LineEnding, ProjectIndex, SaveCheckOutcome, SearchIntent, SearchMatch,
+    SplitAxis, TabId, TabKind, TabManager, TelemetryTracker, TextSearchMatch, WorkspaceLayoutState,
+    WorkspaceWatcher, canonicalize_workspace_path, classify_search_input, create_dir_in_workspace,
     create_file_in_workspace, delete_in_workspace, fuzzy_search_files, language_from_path,
     parse_file_line_query, read_code_file, rename_in_workspace, save_code_file_checked,
     search_project_text,
@@ -616,6 +616,7 @@ impl OveWorkbench {
                 if let Some(tab) = self.tabs.tab_mut(tab_id)
                     && let TabKind::Code(code) = &mut tab.kind
                 {
+                    code.eol = LineEnding::detect(&text);
                     code.dirty = false;
                     code.disk_conflict = false;
                     code.disk_snapshot = text;
@@ -802,6 +803,56 @@ impl OveWorkbench {
         }
     }
 
+    fn load_head_vs_working_diff(&self, relative_path: &str) -> Result<Vec<DiffLine>, String> {
+        let old_text = match read_git_head_text_file(&self.workspace_root, relative_path) {
+            FileOpenResult::Text { content, .. } => content,
+            FileOpenResult::Binary { size_bytes } => {
+                return Err(format!(
+                    "Binary file cannot show line diff: {relative_path} ({})",
+                    format_byte_size(size_bytes)
+                ));
+            }
+            FileOpenResult::TooLarge {
+                size_bytes,
+                limit_bytes,
+            } => {
+                return Err(format!(
+                    "File too large for line diff: {relative_path} ({} > {})",
+                    format_byte_size(size_bytes),
+                    format_byte_size(limit_bytes)
+                ));
+            }
+        };
+        let full_path = self.workspace_root.join(relative_path);
+        let new_text = if !full_path.exists() {
+            String::new()
+        } else {
+            match read_code_file(&full_path) {
+                Ok(FileOpenResult::Text { content, .. }) => content,
+                Ok(FileOpenResult::Binary { size_bytes }) => {
+                    return Err(format!(
+                        "Binary file cannot show line diff: {relative_path} ({})",
+                        format_byte_size(size_bytes)
+                    ));
+                }
+                Ok(FileOpenResult::TooLarge {
+                    size_bytes,
+                    limit_bytes,
+                }) => {
+                    return Err(format!(
+                        "File too large for line diff: {relative_path} ({} > {})",
+                        format_byte_size(size_bytes),
+                        format_byte_size(limit_bytes)
+                    ));
+                }
+                Err(err) => {
+                    return Err(format!("Unable to diff {relative_path}: {err}"));
+                }
+            }
+        };
+        Ok(compute_hunk_diff(&old_text, &new_text, 3))
+    }
+
     pub fn open_diff_tab(
         &mut self,
         relative_path: String,
@@ -810,11 +861,15 @@ impl OveWorkbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Load hunk-collapsed line diff lazily on demand when the user clicks the file.
-        let old_text = read_git_head_file(&self.workspace_root, &relative_path);
-        let new_text = std::fs::read_to_string(self.workspace_root.join(&relative_path))
-            .unwrap_or_default();
-        let lines = compute_hunk_diff(&old_text, &new_text, 3);
+        // Load hunk-collapsed line diff lazily on demand, refusing binary/oversized files.
+        let lines = match self.load_head_vs_working_diff(&relative_path) {
+            Ok(lines) => lines,
+            Err(notice) => {
+                self.set_status_notice(notice);
+                cx.notify();
+                return;
+            }
+        };
 
         let (tab_id, _) = self.tabs.open_diff_tab(DiffTab {
             relative_path,
@@ -842,16 +897,47 @@ impl OveWorkbench {
             .get(&code_tab_id)
             .map(|ed| ed.read(cx).value().to_string())
             .unwrap_or_default();
-        let disk_text = std::fs::read_to_string(self.workspace_root.join(&relative_path))
-            .unwrap_or_default();
+        let full_path = self.workspace_root.join(&relative_path);
+        let disk_text = if !full_path.exists() {
+            String::new()
+        } else {
+            match read_code_file(&full_path) {
+                Ok(FileOpenResult::Text { content, .. }) => content,
+                Ok(FileOpenResult::Binary { size_bytes }) => {
+                    self.set_status_notice(format!(
+                        "Disk version is binary and cannot be diffed: {relative_path} ({})",
+                        format_byte_size(size_bytes)
+                    ));
+                    cx.notify();
+                    return;
+                }
+                Ok(FileOpenResult::TooLarge {
+                    size_bytes,
+                    limit_bytes,
+                }) => {
+                    self.set_status_notice(format!(
+                        "Disk version too large to diff: {relative_path} ({} > {})",
+                        format_byte_size(size_bytes),
+                        format_byte_size(limit_bytes)
+                    ));
+                    cx.notify();
+                    return;
+                }
+                Err(err) => {
+                    self.set_status_notice(format!("Unable to read disk version: {err}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         let lines = compute_hunk_diff(&buffer_text, &disk_text, 3);
         let added = lines
             .iter()
-            .filter(|l| l.kind == ove_core::DiffLineKind::Added)
+            .filter(|l| l.kind == DiffLineKind::Added)
             .count();
         let removed = lines
             .iter()
-            .filter(|l| l.kind == ove_core::DiffLineKind::Removed)
+            .filter(|l| l.kind == DiffLineKind::Removed)
             .count();
 
         let (diff_id, _) = self.tabs.open_diff_tab(DiffTab {
@@ -872,28 +958,52 @@ impl OveWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path = match self.tabs.tab_mut(tab_id) {
+        let info = match self.tabs.tab_mut(tab_id) {
             Some(tab) => match &tab.kind {
-                TabKind::Code(c) => Some(c.path.clone()),
+                TabKind::Code(c) => Some((c.relative_path.clone(), c.path.clone())),
                 _ => None,
             },
             None => None,
         };
-        if let Some(path) = path
-            && let Ok(disk_text) = std::fs::read_to_string(&path)
-        {
-            if let Some(editor) = self.code_editors.get(&tab_id) {
-                editor.update(cx, |s, cx| s.set_value(disk_text.clone(), window, cx));
+        let Some((rel_path, path)) = info else {
+            return;
+        };
+        match read_code_file(&path) {
+            Ok(FileOpenResult::Text { content, eol }) => {
+                if let Some(editor) = self.code_editors.get(&tab_id) {
+                    editor.update(cx, |s, cx| s.set_value(content.clone(), window, cx));
+                }
+                if let Some(tab) = self.tabs.tab_mut(tab_id)
+                    && let TabKind::Code(code) = &mut tab.kind
+                {
+                    code.eol = eol;
+                    code.dirty = false;
+                    code.disk_conflict = false;
+                    code.disk_snapshot = content;
+                }
+                self.set_status_notice(format!("Reloaded {rel_path}"));
             }
-            if let Some(tab) = self.tabs.tab_mut(tab_id)
-                && let TabKind::Code(code) = &mut tab.kind
-            {
-                code.dirty = false;
-                code.disk_conflict = false;
-                code.disk_snapshot = disk_text;
+            Ok(FileOpenResult::Binary { size_bytes }) => {
+                self.set_status_notice(format!(
+                    "Cannot reload binary file: {rel_path} ({})",
+                    format_byte_size(size_bytes)
+                ));
             }
-            cx.notify();
+            Ok(FileOpenResult::TooLarge {
+                size_bytes,
+                limit_bytes,
+            }) => {
+                self.set_status_notice(format!(
+                    "Cannot reload oversized file: {rel_path} ({} > {})",
+                    format_byte_size(size_bytes),
+                    format_byte_size(limit_bytes)
+                ));
+            }
+            Err(err) => {
+                self.set_status_notice(format!("Reload failed: {err}"));
+            }
         }
+        cx.notify();
     }
 
     fn set_focus_zone(&mut self, zone: FocusZone) -> u64 {
@@ -1570,17 +1680,22 @@ impl OveWorkbench {
             .collect();
 
         for (tab_id, rel_path) in open_diffs {
-            let old_text = read_git_head_file(&self.workspace_root, &rel_path);
-            let new_text = std::fs::read_to_string(self.workspace_root.join(&rel_path))
-                .unwrap_or_default();
-            let lines = compute_hunk_diff(&old_text, &new_text, 3);
+            let lines = match self.load_head_vs_working_diff(&rel_path) {
+                Ok(lines) => lines,
+                Err(notice) => vec![DiffLine {
+                    kind: DiffLineKind::HunkHeader,
+                    old_line: None,
+                    new_line: None,
+                    text: notice,
+                }],
+            };
             let added = lines
                 .iter()
-                .filter(|l| l.kind == ove_core::DiffLineKind::Added)
+                .filter(|l| l.kind == DiffLineKind::Added)
                 .count();
             let removed = lines
                 .iter()
-                .filter(|l| l.kind == ove_core::DiffLineKind::Removed)
+                .filter(|l| l.kind == DiffLineKind::Removed)
                 .count();
             if let Some(tab) = self.tabs.tab_mut(tab_id)
                 && let TabKind::Diff(d) = &mut tab.kind
@@ -2099,13 +2214,18 @@ impl OveWorkbench {
             .collect();
 
         for (rel, path) in code_paths {
-            if let Ok(FileOpenResult::Text { content, .. }) = read_code_file(&path) {
+            if let Ok(FileOpenResult::Text { content, eol }) = read_code_file(&path) {
                 let actions = self.tabs.notify_disk_content(&rel, &content);
                 for (tab_id, action) in actions {
-                    if action == DiskSyncAction::ReloadClean
-                        && let Some(editor) = self.code_editors.get(&tab_id)
-                    {
-                        editor.update(cx, |s, cx| s.set_value(content.clone(), window, cx));
+                    if action == DiskSyncAction::ReloadClean {
+                        if let Some(tab) = self.tabs.tab_mut(tab_id)
+                            && let TabKind::Code(code) = &mut tab.kind
+                        {
+                            code.eol = eol;
+                        }
+                        if let Some(editor) = self.code_editors.get(&tab_id) {
+                            editor.update(cx, |s, cx| s.set_value(content.clone(), window, cx));
+                        }
                     }
                 }
             }
