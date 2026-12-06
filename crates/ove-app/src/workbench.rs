@@ -14,11 +14,11 @@ use ove_core::git::{
 };
 use ove_core::{
     CodeTab, DiffLine, DiffSourceKind, DiffTab, DiskSyncAction, FileOpenResult, GitDiffSummary,
-    ProjectIndex, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
-    TelemetryTracker, TextSearchMatch, WorkspaceLayoutState, WorkspaceWatcher,
+    ProjectIndex, SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind,
+    TabManager, TelemetryTracker, TextSearchMatch, WorkspaceLayoutState, WorkspaceWatcher,
     classify_search_input, create_dir_in_workspace, create_file_in_workspace, delete_in_workspace,
     fuzzy_search_files, language_from_path, parse_file_line_query, read_code_file,
-    rename_in_workspace, search_project_text,
+    rename_in_workspace, save_code_file_checked, search_project_text,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -571,37 +571,68 @@ impl OveWorkbench {
     }
 
     pub fn save_code_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.save_code_tab_inner(tab_id, false, cx);
+    }
+
+    pub fn force_save_code_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.save_code_tab_inner(tab_id, true, cx);
+    }
+
+    fn save_code_tab_inner(&mut self, tab_id: TabId, force: bool, cx: &mut Context<Self>) {
         let Some(editor) = self.code_editors.get(&tab_id) else {
             return;
         };
         let text = editor.read(cx).value().to_string();
-        let path_to_write = match self.tabs.tab_mut(tab_id) {
-            Some(tab) => match &mut tab.kind {
-                TabKind::Code(code) => Some(code.path.clone()),
+        let meta = match self.tabs.tab_mut(tab_id) {
+            Some(tab) => match &tab.kind {
+                TabKind::Code(code) => {
+                    Some((code.path.clone(), code.disk_snapshot.clone(), code.disk_conflict))
+                }
                 _ => None,
             },
             None => None,
         };
 
-        if let Some(path) = path_to_write {
-            match std::fs::write(&path, &text) {
-                Ok(()) => {
-                    if let Some(tab) = self.tabs.tab_mut(tab_id)
-                        && let TabKind::Code(code) = &mut tab.kind
-                    {
-                        code.dirty = false;
-                        code.disk_conflict = false;
-                        code.disk_snapshot = text;
-                    }
-                    self.set_status_notice("Saved");
-                    self.trigger_git_refresh(cx);
-                }
-                Err(err) => {
-                    self.set_status_notice(format!("Save failed: {err}"));
-                }
-            }
+        let Some((path, expected_snapshot, already_conflicted)) = meta else {
+            return;
+        };
+
+        if !force && already_conflicted {
+            self.set_status_notice(
+                "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
+            );
             cx.notify();
+            return;
         }
+
+        match save_code_file_checked(&path, &text, &expected_snapshot, force) {
+            Ok(SaveCheckOutcome::Saved) => {
+                if let Some(tab) = self.tabs.tab_mut(tab_id)
+                    && let TabKind::Code(code) = &mut tab.kind
+                {
+                    code.dirty = false;
+                    code.disk_conflict = false;
+                    code.disk_snapshot = text;
+                }
+                self.set_status_notice(if force { "Overwrote disk" } else { "Saved" });
+                self.trigger_git_refresh(cx);
+            }
+            Ok(SaveCheckOutcome::DiskConflict) => {
+                if let Some(tab) = self.tabs.tab_mut(tab_id)
+                    && let TabKind::Code(code) = &mut tab.kind
+                {
+                    code.disk_conflict = true;
+                }
+                self.set_status_notice(
+                    "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
+                );
+                self.trigger_git_refresh(cx);
+            }
+            Err(err) => {
+                self.set_status_notice(format!("Save failed: {err}"));
+            }
+        }
+        cx.notify();
     }
 
     pub fn save_active_code_tab(&mut self, cx: &mut Context<Self>) {
@@ -854,15 +885,6 @@ impl OveWorkbench {
             }
             cx.notify();
         }
-    }
-
-    pub fn dismiss_disk_conflict(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.tab_mut(tab_id)
-            && let TabKind::Code(code) = &mut tab.kind
-        {
-            code.disk_conflict = false;
-        }
-        cx.notify();
     }
 
     fn set_focus_zone(&mut self, zone: FocusZone) -> u64 {
@@ -2582,6 +2604,7 @@ impl OveWorkbench {
             .when_some(status_notice, |bar, msg| {
                 let is_err = msg.contains("failed")
                     || msg.contains("Failed")
+                    || msg.contains("blocked")
                     || msg.contains("cannot")
                     || msg.contains("too large")
                     || msg.contains("Unable");

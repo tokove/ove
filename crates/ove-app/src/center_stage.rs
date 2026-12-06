@@ -407,9 +407,9 @@ fn render_code_view(
                                     })),
                             )
                             .child(
-                                conflict_btn(("conflict-keep", tab_id), "Keep Buffer", p.muted, p)
+                                conflict_btn(("conflict-overwrite", tab_id), "Overwrite Disk", p.red, p)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dismiss_disk_conflict(tab_id, cx);
+                                        this.force_save_code_tab(tab_id, cx);
                                     })),
                             ),
                     ),

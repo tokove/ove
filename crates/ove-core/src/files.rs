@@ -42,6 +42,13 @@ pub enum FileOpenResult {
     TooLarge { size_bytes: u64, limit_bytes: u64 },
 }
 
+/// Outcome of a conflict-checked code buffer save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveCheckOutcome {
+    Saved,
+    DiskConflict,
+}
+
 /// One node in the flattened project tree displayed in the `Files` rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
@@ -169,6 +176,26 @@ pub fn read_code_file_with_limit(path: &Path, limit_bytes: u64) -> anyhow::Resul
         }
         Err(_) => Ok(FileOpenResult::Binary { size_bytes }),
     }
+}
+
+/// Writes `new_text` to `path` only when the current on-disk bytes still match
+/// `expected_disk_snapshot` (unless `force` is `true`). Prevents `Ctrl+S` from silently
+/// clobbering external changes even if the background watcher has not ticked yet.
+pub fn save_code_file_checked(
+    path: &Path,
+    new_text: &str,
+    expected_disk_snapshot: &str,
+    force: bool,
+) -> anyhow::Result<SaveCheckOutcome> {
+    if !force && path.exists() {
+        let current_bytes = fs::read(path)
+            .with_context(|| format!("failed to read disk state of {}", path.display()))?;
+        if current_bytes != expected_disk_snapshot.as_bytes() {
+            return Ok(SaveCheckOutcome::DiskConflict);
+        }
+    }
+    fs::write(path, new_text).with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(SaveCheckOutcome::Saved)
 }
 
 /// Validates and resolves a workspace-relative path, rejecting absolute paths and `..` traversal.
@@ -470,6 +497,39 @@ mod tests {
 
         delete_in_workspace(&dir, "notes").unwrap();
         assert!(!dir.join("notes").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_code_file_checked_refuses_overwrite_on_external_disk_change() {
+        let dir = make_temp_dir("save_guard");
+        let file = dir.join("sample.rs");
+        fs::write(&file, "v1\n").unwrap();
+
+        // Clean save when disk matches snapshot succeeds.
+        assert_eq!(
+            save_code_file_checked(&file, "v2_editor\n", "v1\n", false).unwrap(),
+            SaveCheckOutcome::Saved
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v2_editor\n");
+
+        // External tool writes to disk while editor still holds snapshot "v2_editor\n".
+        fs::write(&file, "v3_external\n").unwrap();
+
+        // Normal Ctrl+S MUST NOT clobber external write.
+        assert_eq!(
+            save_code_file_checked(&file, "v3_editor\n", "v2_editor\n", false).unwrap(),
+            SaveCheckOutcome::DiskConflict
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v3_external\n");
+
+        // Explicit forced overwrite writes through.
+        assert_eq!(
+            save_code_file_checked(&file, "v3_editor\n", "v2_editor\n", true).unwrap(),
+            SaveCheckOutcome::Saved
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v3_editor\n");
 
         let _ = fs::remove_dir_all(&dir);
     }
