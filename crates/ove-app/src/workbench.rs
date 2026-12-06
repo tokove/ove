@@ -9,8 +9,8 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ove_core::git::{
-    collect_git_summary, compute_hunk_diff, git_checkout_branch, git_commit, git_stage_all,
-    git_stage_file, git_unstage_all, git_unstage_file, read_git_head_text_file,
+    GitPatchResult, collect_git_summary, compute_hunk_diff, git_checkout_branch, git_commit,
+    git_stage_all, git_stage_file, git_unstage_all, git_unstage_file, read_git_working_diff,
 };
 use ove_core::{
     CodeTab, DiffLine, DiffLineKind, DiffSourceKind, DiffTab, DiskSyncAction, FileOpenResult,
@@ -833,67 +833,42 @@ impl OveWorkbench {
         }
     }
 
-    fn load_head_vs_working_diff(&self, relative_path: &str) -> Result<Vec<DiffLine>, String> {
-        let old_text = match read_git_head_text_file(&self.workspace_root, relative_path) {
-            FileOpenResult::Text { content, .. } => content,
-            FileOpenResult::Binary { size_bytes } => {
-                return Err(format!(
-                    "Binary file cannot show line diff: {relative_path} ({})",
-                    format_byte_size(size_bytes)
-                ));
-            }
-            FileOpenResult::TooLarge {
+    fn load_head_vs_working_diff(
+        &self,
+        relative_path: &str,
+    ) -> Result<(Vec<DiffLine>, usize, usize), String> {
+        match read_git_working_diff(&self.workspace_root, relative_path) {
+            Ok(GitPatchResult::Lines {
+                lines,
+                added,
+                removed,
+            }) => Ok((lines, added, removed)),
+            Ok(GitPatchResult::Binary) => Err(format!(
+                "Binary file cannot show line diff: {relative_path}"
+            )),
+            Ok(GitPatchResult::TooLarge {
                 size_bytes,
                 limit_bytes,
-            } => {
-                return Err(format!(
-                    "File too large for line diff: {relative_path} ({} > {})",
-                    format_byte_size(size_bytes),
-                    format_byte_size(limit_bytes)
-                ));
-            }
-        };
-        let full_path = self.workspace_root.join(relative_path);
-        let new_text = if !full_path.exists() {
-            String::new()
-        } else {
-            match read_code_file(&full_path) {
-                Ok(FileOpenResult::Text { content, .. }) => content,
-                Ok(FileOpenResult::Binary { size_bytes }) => {
-                    return Err(format!(
-                        "Binary file cannot show line diff: {relative_path} ({})",
-                        format_byte_size(size_bytes)
-                    ));
-                }
-                Ok(FileOpenResult::TooLarge {
-                    size_bytes,
-                    limit_bytes,
-                }) => {
-                    return Err(format!(
-                        "File too large for line diff: {relative_path} ({} > {})",
-                        format_byte_size(size_bytes),
-                        format_byte_size(limit_bytes)
-                    ));
-                }
-                Err(err) => {
-                    return Err(format!("Unable to diff {relative_path}: {err}"));
-                }
-            }
-        };
-        Ok(compute_hunk_diff(&old_text, &new_text, 3))
+            }) => Err(format!(
+                "File too large for line diff: {relative_path} ({} > {})",
+                format_byte_size(size_bytes),
+                format_byte_size(limit_bytes)
+            )),
+            Err(err) => Err(format!("Unable to diff {relative_path}: {err}")),
+        }
     }
 
     pub fn open_diff_tab(
         &mut self,
         relative_path: String,
-        added: usize,
-        removed: usize,
+        _sidebar_added: usize,
+        _sidebar_removed: usize,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Load hunk-collapsed line diff lazily on demand, refusing binary/oversized files.
-        let lines = match self.load_head_vs_working_diff(&relative_path) {
-            Ok(lines) => lines,
+        // Load unified Git patch lazily on demand using the exact same Git range & EOL rules as sidebar stats.
+        let (lines, added, removed) = match self.load_head_vs_working_diff(&relative_path) {
+            Ok(result) => result,
             Err(notice) => {
                 self.set_status_notice(notice);
                 cx.notify();
@@ -922,11 +897,23 @@ impl OveWorkbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let buffer_text = self
+        let raw_buffer_text = self
             .code_editors
             .get(&code_tab_id)
             .map(|ed| ed.read(cx).value().to_string())
             .unwrap_or_default();
+        let buffer_eol = self
+            .tabs
+            .tabs()
+            .iter()
+            .find(|t| t.id == code_tab_id)
+            .and_then(|t| match &t.kind {
+                TabKind::Code(c) => Some(c.eol),
+                _ => None,
+            });
+        let buffer_text = buffer_eol
+            .map(|eol| eol.apply(&raw_buffer_text))
+            .unwrap_or(raw_buffer_text);
         let full_path = self.workspace_root.join(&relative_path);
         let disk_text = if !full_path.exists() {
             String::new()
@@ -1711,23 +1698,19 @@ impl OveWorkbench {
             .collect();
 
         for (tab_id, rel_path) in open_diffs {
-            let lines = match self.load_head_vs_working_diff(&rel_path) {
-                Ok(lines) => lines,
-                Err(notice) => vec![DiffLine {
-                    kind: DiffLineKind::HunkHeader,
-                    old_line: None,
-                    new_line: None,
-                    text: notice,
-                }],
+            let (lines, added, removed) = match self.load_head_vs_working_diff(&rel_path) {
+                Ok(res) => res,
+                Err(notice) => (
+                    vec![DiffLine {
+                        kind: DiffLineKind::HunkHeader,
+                        old_line: None,
+                        new_line: None,
+                        text: notice,
+                    }],
+                    0,
+                    0,
+                ),
             };
-            let added = lines
-                .iter()
-                .filter(|l| l.kind == DiffLineKind::Added)
-                .count();
-            let removed = lines
-                .iter()
-                .filter(|l| l.kind == DiffLineKind::Removed)
-                .count();
             if let Some(tab) = self.tabs.tab_mut(tab_id)
                 && let TabKind::Diff(d) = &mut tab.kind
             {

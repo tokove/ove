@@ -345,6 +345,232 @@ pub fn read_git_head_text_file(root: &Path, rel_path: &str) -> FileOpenResult {
     }
 }
 
+/// Outcome of loading a Git working-tree line diff using the repository's own Git patch rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitPatchResult {
+    Lines {
+        lines: Vec<DiffLine>,
+        added: usize,
+        removed: usize,
+    },
+    Binary,
+    TooLarge {
+        size_bytes: u64,
+        limit_bytes: u64,
+    },
+}
+
+/// Reads the line-by-line diff for `rel_path` using the exact same Git comparison range
+/// (`HEAD` vs working tree, or index/untracked when `HEAD` is unborn) and repository
+/// line-ending configuration (`core.autocrlf` / `.gitattributes`) as `collect_git_summary`.
+pub fn read_git_working_diff(root: &Path, rel_path: &str) -> anyhow::Result<GitPatchResult> {
+    let git_path = rel_path.replace('\\', "/");
+    let has_head = git_command(root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let diff_out = if has_head {
+        git_command(root)
+            .args([
+                "diff",
+                "HEAD",
+                "--unified=3",
+                "--no-color",
+                "--no-ext-diff",
+                "--",
+                &git_path,
+            ])
+            .output()
+    } else {
+        git_command(root)
+            .args([
+                "diff",
+                "--unified=3",
+                "--no-color",
+                "--no-ext-diff",
+                "--",
+                &git_path,
+            ])
+            .output()
+    };
+
+    if let Ok(out) = diff_out
+        && out.status.success()
+        && !out.stdout.is_empty()
+    {
+        return Ok(parse_git_patch_bytes(&out.stdout));
+    }
+
+    // When HEAD is unborn, a newly staged file appears in `git diff --cached`.
+    if !has_head
+        && let Ok(cached_out) = git_command(root)
+            .args([
+                "diff",
+                "--cached",
+                "--unified=3",
+                "--no-color",
+                "--no-ext-diff",
+                "--",
+                &git_path,
+            ])
+            .output()
+        && cached_out.status.success()
+        && !cached_out.stdout.is_empty()
+    {
+        return Ok(parse_git_patch_bytes(&cached_out.stdout));
+    }
+
+    // Untracked files do not appear in `git diff HEAD`; render them as pure additions.
+    let is_untracked = git_command(root)
+        .args(["ls-files", "--others", "--exclude-standard", "--", &git_path])
+        .output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
+
+    if is_untracked {
+        let full_path = root.join(rel_path);
+        return match read_code_file(&full_path)? {
+            FileOpenResult::Binary { .. } => Ok(GitPatchResult::Binary),
+            FileOpenResult::TooLarge {
+                size_bytes,
+                limit_bytes,
+            } => Ok(GitPatchResult::TooLarge {
+                size_bytes,
+                limit_bytes,
+            }),
+            FileOpenResult::Text { content, .. } => {
+                let raw_lines: Vec<&str> = content.lines().collect();
+                let count = raw_lines.len();
+                let mut lines = Vec::with_capacity(count + 1);
+                if count > 0 {
+                    lines.push(DiffLine {
+                        kind: DiffLineKind::HunkHeader,
+                        old_line: None,
+                        new_line: None,
+                        text: format!("@@ -0,0 +1,{count} @@"),
+                    });
+                    for (idx, text) in raw_lines.into_iter().enumerate() {
+                        lines.push(DiffLine {
+                            kind: DiffLineKind::Added,
+                            old_line: None,
+                            new_line: Some(idx + 1),
+                            text: text.to_string(),
+                        });
+                    }
+                }
+                Ok(GitPatchResult::Lines {
+                    lines,
+                    added: count,
+                    removed: 0,
+                })
+            }
+        };
+    }
+
+    Ok(GitPatchResult::Lines {
+        lines: Vec::new(),
+        added: 0,
+        removed: 0,
+    })
+}
+
+/// Parses a `git diff --unified=N --no-color` stdout byte stream into `DiffLine` rows and counts.
+pub fn parse_git_patch_bytes(stdout: &[u8]) -> GitPatchResult {
+    let text = String::from_utf8_lossy(stdout);
+    let mut lines = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut in_hunk = false;
+    let mut old_ln = 0usize;
+    let mut new_ln = 0usize;
+
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if !in_hunk {
+            if (line.starts_with("Binary files ") && line.ends_with(" differ"))
+                || line == "GIT binary patch"
+            {
+                return GitPatchResult::Binary;
+            }
+            if let Some((o_start, n_start)) = parse_hunk_header_starts(line) {
+                in_hunk = true;
+                old_ln = o_start;
+                new_ln = n_start;
+                lines.push(DiffLine {
+                    kind: DiffLineKind::HunkHeader,
+                    old_line: None,
+                    new_line: None,
+                    text: line.to_string(),
+                });
+            }
+            continue;
+        }
+
+        if let Some((o_start, n_start)) = parse_hunk_header_starts(line) {
+            old_ln = o_start;
+            new_ln = n_start;
+            lines.push(DiffLine {
+                kind: DiffLineKind::HunkHeader,
+                old_line: None,
+                new_line: None,
+                text: line.to_string(),
+            });
+            continue;
+        }
+
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix('+') {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(new_ln),
+                text: rest.to_string(),
+            });
+            new_ln += 1;
+            added += 1;
+        } else if let Some(rest) = line.strip_prefix('-') {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Removed,
+                old_line: Some(old_ln),
+                new_line: None,
+                text: rest.to_string(),
+            });
+            old_ln += 1;
+            removed += 1;
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Context,
+                old_line: Some(old_ln),
+                new_line: Some(new_ln),
+                text: rest.to_string(),
+            });
+            old_ln += 1;
+            new_ln += 1;
+        }
+        // Ignore `\ No newline at end of file` markers cleanly.
+    }
+
+    GitPatchResult::Lines {
+        lines,
+        added,
+        removed,
+    }
+}
+
+fn parse_hunk_header_starts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let end_marker = rest.find(" @@")?;
+    let header_body = &rest[..end_marker];
+    let (old_part, new_part) = header_body.split_once(" +")?;
+    let old_start = old_part.split(',').next()?.parse::<usize>().ok()?;
+    let new_start = new_part.split(',').next()?.parse::<usize>().ok()?;
+    Some((old_start, new_start))
+}
+
 /// Computes a full line-by-line diff (all lines).
 pub fn compute_line_diff(old_text: &str, new_text: &str) -> Vec<DiffLine> {
     let diff = TextDiff::from_lines(old_text, new_text);
@@ -645,6 +871,80 @@ mod tests {
                 eol: LineEnding::Lf,
             }
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crlf_working_tree_diff_matches_git_numstat_without_false_positives() {
+        let dir = make_temp_git_repo("crlf_patch");
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // Simulate Windows Git checkout: LF in index/HEAD, CRLF in working tree (`core.autocrlf=true`).
+        run_git(&["config", "core.autocrlf", "true"]);
+        fs::write(dir.join("sample.rs"), "line1\nline2\nline3\nline4\n").unwrap();
+        run_git(&["add", "sample.rs"]);
+        run_git(&["commit", "-m", "initial lf"]);
+
+        // Replace only line 2, saving the entire file with CRLF endings.
+        fs::write(
+            dir.join("sample.rs"),
+            "line1\r\nline2_updated\r\nline3\r\nline4\r\n",
+        )
+        .unwrap();
+
+        let summary = collect_git_summary(&dir);
+        assert_eq!(summary.files.len(), 1);
+        assert_eq!(summary.files[0].added, 1);
+        assert_eq!(summary.files[0].removed, 1);
+
+        let patch = read_git_working_diff(&dir, "sample.rs").unwrap();
+        match patch {
+            GitPatchResult::Lines {
+                lines,
+                added,
+                removed,
+            } => {
+                assert_eq!(added, 1);
+                assert_eq!(removed, 1);
+                assert_eq!(
+                    lines
+                        .iter()
+                        .filter(|l| l.kind == DiffLineKind::Removed)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    lines
+                        .iter()
+                        .filter(|l| l.kind == DiffLineKind::Added)
+                        .count(),
+                    1
+                );
+                assert!(lines.iter().any(|l| l.kind == DiffLineKind::Context && l.text == "line1"));
+                assert!(lines.iter().any(|l| l.kind == DiffLineKind::Removed && l.text == "line2"));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.kind == DiffLineKind::Added && l.text == "line2_updated")
+                );
+                assert!(lines.iter().any(|l| l.kind == DiffLineKind::Context && l.text == "line4"));
+            }
+            other => panic!("expected text patch lines, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

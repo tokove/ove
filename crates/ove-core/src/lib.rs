@@ -13,9 +13,10 @@ pub use files::{
     save_code_file_checked, strip_windows_verbatim_prefix,
 };
 pub use git::{
-    DiffLine, DiffLineKind, FileChangeKind, GitDiffSummary, GitFileStat, compute_hunk_diff,
-    compute_line_diff, git_checkout_branch, git_commit, git_list_branches, git_stage_all,
-    git_stage_file, git_unstage_all, git_unstage_file,
+    DiffLine, DiffLineKind, FileChangeKind, GitDiffSummary, GitFileStat, GitPatchResult,
+    compute_hunk_diff, compute_line_diff, git_checkout_branch, git_commit, git_list_branches,
+    git_stage_all, git_stage_file, git_unstage_all, git_unstage_file, parse_git_patch_bytes,
+    read_git_working_diff,
 };
 pub use layout::{SplitAxis, TerminalLayoutNode, WorkspaceLayoutState};
 pub use search::{
