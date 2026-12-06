@@ -137,6 +137,7 @@ impl SharedNavState {
         self.mark_dirty();
     }
 
+    #[cfg(test)]
     pub fn on_navigation_completed(&self) {
         self.on_navigation_completed_with_result(true, None);
     }
