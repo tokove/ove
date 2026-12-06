@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Editor, Input};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ove_core::{DiffLineKind, DiffSourceKind, SplitAxis, Tab, TabKind};
@@ -36,7 +37,13 @@ pub fn render_center_stage(
         .overflow_hidden()
         .bg(p.bg)
         // Unified tab bar (32px, `--panel` `#F3F1EA`, seamless active tab overlap)
-        .child(render_unified_tab_bar(&tabs, active_id, p, cx))
+        .child(render_unified_tab_bar(
+            &tabs,
+            active_id,
+            &wb.tab_bar_scroll_handle,
+            p,
+            cx,
+        ))
         .when(dirty_window_count > 0, |col| {
             col.child(
                 div()
@@ -145,14 +152,18 @@ pub fn render_center_stage(
 fn render_unified_tab_bar(
     tabs: &[Tab],
     active_id: Option<u64>,
+    scroll_handle: &ScrollHandle,
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
+    let wheel_handle = scroll_handle.clone();
     div()
         .h(px(32.))
+        .w_full()
         .flex_none()
         .flex()
         .items_center()
+        .overflow_hidden()
         .bg(p.panel)
         .border_b_1()
         .border_color(p.border)
@@ -163,6 +174,20 @@ fn render_unified_tab_bar(
                 .min_w_0()
                 .h_full()
                 .overflow_x_scroll()
+                .track_scroll(scroll_handle)
+                .on_scroll(move |event: &ScrollEvent, _, _| {
+                    let delta = match event.delta {
+                        ScrollDelta::Lines(pt) => pt.y * 32.0,
+                        ScrollDelta::Pixels(pt) => f32::from(pt.y),
+                    };
+                    if delta.abs() > 0.1 {
+                        let mut off = wheel_handle.offset();
+                        let max_x = f32::from(wheel_handle.max_offset().x);
+                        let next_x = (f32::from(off.x) + delta).clamp(-max_x, 0.0);
+                        off.x = px(next_x);
+                        wheel_handle.set_offset(off);
+                    }
+                })
                 .flex()
                 .items_end()
                 .children(tabs.iter().map(|tab| {
@@ -170,8 +195,8 @@ fn render_unified_tab_bar(
                     let is_active = active_id == Some(id);
                     let is_dirty = tab.is_dirty();
 
-                    let (icon_asset, label, suffix) = match &tab.kind {
-                        TabKind::Code(_) => {
+                    let (icon_asset, label, suffix, tooltip_text) = match &tab.kind {
+                        TabKind::Code(c) => {
                             let ext = std::path::Path::new(&tab.title)
                                 .extension()
                                 .and_then(|e| e.to_str())
@@ -180,9 +205,10 @@ fn render_unified_tab_bar(
                                 file_icon_asset(&tab.title, ext.as_deref(), false, false),
                                 tab.title.clone(),
                                 None,
+                                c.relative_path.clone(),
                             )
                         }
-                        TabKind::Web(w) => ("ove-icons/globe.svg", w.title.clone(), None),
+                        TabKind::Web(w) => ("ove-icons/globe.svg", w.title.clone(), None, w.url.clone()),
                         TabKind::Diff(d) => {
                             let name = d
                                 .relative_path
@@ -190,7 +216,12 @@ fn render_unified_tab_bar(
                                 .next()
                                 .unwrap_or(&d.relative_path)
                                 .to_string();
-                            ("ove-icons/diffi.svg", name, Some("· Diff".to_string()))
+                            (
+                                "ove-icons/diffi.svg",
+                                name,
+                                Some("· Diff".to_string()),
+                                format!("Diff · {}", d.relative_path),
+                            )
                         }
                     };
 
@@ -211,6 +242,7 @@ fn render_unified_tab_bar(
                         .border_color(p.border)
                         .text_size(px(12.5))
                         .text_color(if is_active { p.text } else { p.muted })
+                        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                         .hover(move |s| {
                             if is_active {
                                 s
@@ -254,12 +286,16 @@ fn render_unified_tab_bar(
                         )
                 })),
         )
-        // Tab-bar tools (+ search/open, split terminal)
+        // Tab-bar tools pinned cleanly on the right so overflowing tabs never overlap buttons
         .child(
             div()
+                .h_full()
                 .pr(px(6.))
-                .pl(px(4.))
+                .pl(px(5.))
                 .flex_none()
+                .bg(p.panel)
+                .border_l_1()
+                .border_color(p.border)
                 .flex()
                 .items_center()
                 .gap(px(2.))

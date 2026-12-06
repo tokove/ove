@@ -153,6 +153,7 @@ pub struct OveWorkbench {
 
     // Unified center stage
     pub tabs: TabManager,
+    pub tab_bar_scroll_handle: ScrollHandle,
     pub code_editors: HashMap<TabId, Entity<EditorState>>,
     pub web_lifecycle: Entity<WebLifecycleCoordinator>,
     pub web_hosts: HashMap<TabId, Entity<WebSurfaceHost>>,
@@ -327,6 +328,7 @@ impl OveWorkbench {
             commit_input,
             show_branch_picker: false,
             tabs: TabManager::new(),
+            tab_bar_scroll_handle: ScrollHandle::new(),
             code_editors: HashMap::new(),
             web_lifecycle,
             web_hosts: HashMap::new(),
@@ -519,6 +521,7 @@ impl OveWorkbench {
         }
 
         self.record_recent_file(rel_path);
+        self.scroll_active_tab_into_view();
         self.focus_code_editor_with_epoch_guard(tab_id, window, cx);
         if let Some(line) = line_1based
             && let Some(editor) = self.code_editors.get(&tab_id)
@@ -693,6 +696,7 @@ impl OveWorkbench {
         }
 
         self.record_recent_web(url, display_host);
+        self.scroll_active_tab_into_view();
         self.sync_webview_visibility(cx);
         self.set_focus_zone(FocusZone::WebView);
         cx.notify();
@@ -819,6 +823,7 @@ impl OveWorkbench {
             source: DiffSourceKind::HeadVsWorkingTree,
         });
         self.diff_contents.insert(tab_id, lines);
+        self.scroll_active_tab_into_view();
         self.release_all_webview_focus(cx);
         self.sync_webview_visibility(cx);
         self.set_focus_zone(FocusZone::Editor);
@@ -856,6 +861,7 @@ impl OveWorkbench {
             source: DiffSourceKind::BufferVsDisk,
         });
         self.diff_contents.insert(diff_id, lines);
+        self.scroll_active_tab_into_view();
         self.sync_webview_visibility(cx);
         cx.notify();
     }
@@ -925,10 +931,19 @@ impl OveWorkbench {
         });
     }
 
+    pub fn scroll_active_tab_into_view(&self) {
+        if let Some(active_id) = self.tabs.active_id()
+            && let Some(idx) = self.tabs.tabs().iter().position(|t| t.id == active_id)
+        {
+            self.tab_bar_scroll_handle.scroll_to_item(idx);
+        }
+    }
+
     pub fn activate_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tabs.activate(id) {
             return;
         }
+        self.scroll_active_tab_into_view();
         match self.tabs.active_tab().map(|t| &t.kind) {
             Some(TabKind::Code(_)) => {
                 self.focus_code_editor_with_epoch_guard(id, window, cx);
