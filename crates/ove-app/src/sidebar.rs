@@ -928,6 +928,7 @@ fn render_search_panel(
                                         window,
                                         cx,
                                     );
+                                    this.clear_search_query(window, cx);
                                 }))
                                 .child(ove_color_icon("ove-icons/globe.svg"))
                                 .child(
@@ -1091,6 +1092,7 @@ fn render_fuzzy_matches(
                         .hover(move |s| if is_selected { s } else { s.bg(p.hover) })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_file_at_line(&path, target_line, window, cx);
+                            this.clear_search_query(window, cx);
                         }))
                         .child(ove_color_icon(icon_asset))
                         .child(render_highlighted_name(

@@ -1073,10 +1073,22 @@ impl OveWorkbench {
         }
     }
 
+    pub fn clear_search_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.search_intent = SearchIntent::Empty;
+        self.search_matches.clear();
+        self.text_search_matches.clear();
+        self.search_selected_idx = 0;
+    }
+
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_sidebar = true;
         self.left_tab = LeftTab::Search;
         self.release_all_webview_focus(cx);
+        if self.search_mode == SearchMode::FilesOrUrl {
+            self.clear_search_query(window, cx);
+        }
         self.search_input.update(cx, |s, cx| s.focus(window, cx));
         self.set_focus_zone(FocusZone::Search);
         cx.notify();
@@ -1669,11 +1681,7 @@ impl OveWorkbench {
                 ..
             } => {
                 self.open_web_tab(normalized, display_host, window, cx);
-                self.search_input
-                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                self.search_intent = SearchIntent::Empty;
-                self.search_matches.clear();
-                self.search_selected_idx = 0;
+                self.clear_search_query(window, cx);
             }
             SearchIntent::FindFiles { query } => {
                 let (_, line) = parse_file_line_query(&query);
@@ -1684,6 +1692,7 @@ impl OveWorkbench {
                     .cloned()
                 {
                     self.open_file_at_line(&hit.path, line, window, cx);
+                    self.clear_search_query(window, cx);
                 }
             }
             SearchIntent::Empty => {}
