@@ -2385,14 +2385,14 @@ impl OveWorkbench {
             .child(
                 div()
                     .id("wc-close")
+                    .group("wc-close-btn")
                     .w(px(46.))
                     .h(px(34.))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(0x3B372F))
-                    .hover(move |s| s.bg(p.close_red).text_color(rgb(0xFFFFFF)))
+                    .hover(move |s| s.bg(p.close_red))
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.has_dirty_tabs() && !this.pending_close_window_dirty {
                             this.pending_close_window_dirty = true;
@@ -2408,7 +2408,9 @@ impl OveWorkbench {
                             .path("ove-icons/wc-close.svg")
                             .flex_none()
                             .w(px(10.))
-                            .h(px(10.)),
+                            .h(px(10.))
+                            .text_color(rgb(0x3B372F))
+                            .group_hover("wc-close-btn", |s| s.text_color(rgb(0xFFFFFF))),
                     ),
             )
     }
