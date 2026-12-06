@@ -300,8 +300,10 @@ fn render_files_panel(
             )
         })
         .when(!wb.root_collapsed, |col| {
+            let sidebar_w = wb.layout_state.sidebar_width;
             col.children(visible_entries.into_iter().enumerate().map(|(idx, entry)| {
             let rel = entry.relative_path.clone();
+            let tip_path = rel.clone();
             let is_dir = entry.is_dir;
             let is_collapsed = is_dir && wb.collapsed_dirs.contains(&rel);
             let is_selected = selected_path == Some(rel.as_str());
@@ -314,6 +316,9 @@ fn render_files_panel(
                 is_dir,
                 is_collapsed,
             );
+            let avail_px = (sidebar_w - 14.0 * (depth as f32) - 70.0).max(76.0);
+            let max_chars = ((avail_px / 7.2).floor() as usize).max(10);
+            let (display_name, _) = middle_elide_with_indices(&entry.name, max_chars);
 
             let name_color = match file_status {
                 Some(FileChangeKind::Modified | FileChangeKind::Renamed) => p.amber,
@@ -336,6 +341,7 @@ fn render_files_panel(
                 } else {
                     rgba(0x00000000).into()
                 })
+                .tooltip(move |window, cx| Tooltip::new(tip_path.clone()).build(window, cx))
                 .when(is_selected, |row| {
                     row.border_1().border_color(p.accent_border)
                 })
@@ -392,7 +398,7 @@ fn render_files_panel(
                         .min_w_0()
                         .text_color(name_color)
                         .truncate()
-                        .child(entry.name.clone()),
+                        .child(display_name),
                 )
                 .when_some(file_status, |row, st| {
                     let st_color = match st {
@@ -615,6 +621,9 @@ fn render_diff_panel(
                     };
                     let path_for_toggle = path.clone();
                     let diff_tooltip = format!("{path} (+{added} −{removed})");
+                    let diff_max_chars =
+                        (((wb.layout_state.sidebar_width - 125.0).max(72.0)) / 7.2).floor() as usize;
+                    let (display_name, _) = middle_elide_with_indices(&name, diff_max_chars.max(10));
 
                     div()
                         .id(("git-row", idx))
@@ -682,7 +691,7 @@ fn render_diff_panel(
                                         .text_size(px(12.5))
                                         .text_color(col_status)
                                         .truncate()
-                                        .child(name),
+                                        .child(display_name),
                                 )
                                 .when(!dir.is_empty(), |wrap| {
                                     wrap.child(
@@ -979,12 +988,14 @@ fn render_search_panel(
                     selected_idx,
                     search_ms,
                     wb.project_index.file_paths.len(),
+                    wb.layout_state.sidebar_width,
                     p,
                     cx,
                 )
                 .into_any_element(),
                 SearchIntent::Empty => {
-                    render_recent_list(&wb.recent_items, p, cx).into_any_element()
+                    render_recent_list(&wb.recent_items, wb.layout_state.sidebar_width, p, cx)
+                        .into_any_element()
                 }
             }
         })
@@ -1023,12 +1034,14 @@ fn search_mode_pill(
         .child(label)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_fuzzy_matches(
     query: &str,
     matches: &[SearchMatch],
     selected_idx: usize,
     search_ms: Option<f64>,
     total_files: usize,
+    sidebar_width: f32,
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
@@ -1036,6 +1049,7 @@ fn render_fuzzy_matches(
     let latency = search_ms
         .map(|ms| format!("{ms:.2} ms"))
         .unwrap_or_else(|| "—".to_string());
+    let name_max_chars = (((sidebar_width - 72.0).max(86.0)) / 7.2).floor() as usize;
 
     div()
         .flex_1()
@@ -1099,11 +1113,14 @@ fn render_fuzzy_matches(
                         .map(|s| s.to_ascii_lowercase());
                     let icon_asset = file_icon_asset(&name, ext.as_deref(), false, false);
                     let is_selected = idx == selected_idx;
+                    let tip_path = path.clone();
 
                     div()
                         .id(("search-hit", idx))
                         .h(px(24.))
+                        .w_full()
                         .px(px(12.))
+                        .overflow_hidden()
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -1113,6 +1130,7 @@ fn render_fuzzy_matches(
                         } else {
                             rgba(0x00000000).into()
                         })
+                        .tooltip(move |window, cx| Tooltip::new(tip_path.clone()).build(window, cx))
                         .hover(move |s| if is_selected { s } else { s.bg(p.hover) })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_file_at_line(&path, target_line, window, cx);
@@ -1123,6 +1141,7 @@ fn render_fuzzy_matches(
                             &name,
                             basename_char_start,
                             &m.matched_indices,
+                            name_max_chars.max(12),
                             p,
                         ))
                         .child(
@@ -1137,6 +1156,7 @@ fn render_fuzzy_matches(
                         .when_some(target_line, |row, ln| {
                             row.child(
                                 div()
+                                    .flex_none()
                                     .font_family("monospace")
                                     .text_size(px(11.))
                                     .text_color(p.accent2)
@@ -1151,14 +1171,22 @@ fn render_highlighted_name(
     name: &str,
     basename_char_start: usize,
     matched_indices: &[usize],
+    max_chars: usize,
     p: OvePalette,
 ) -> impl IntoElement {
-    let mut row = div().flex().items_center().text_size(px(12.5)).flex_none();
-    for (i, ch) in name.chars().enumerate() {
-        let abs_idx = basename_char_start + i;
-        let hit = matched_indices.contains(&abs_idx);
+    let (display, char_map) = middle_elide_with_indices(name, max_chars);
+    let mut row = div()
+        .flex()
+        .items_center()
+        .text_size(px(12.5))
+        .min_w_0()
+        .flex_shrink(1.0)
+        .overflow_hidden();
+    for (ch, orig_idx) in display.chars().zip(char_map) {
+        let hit = orig_idx.is_some_and(|i| matched_indices.contains(&(basename_char_start + i)));
         row = row.child(
             div()
+                .flex_none()
                 .text_color(if hit { p.accent2 } else { p.text })
                 .when(hit, |el| el.font_weight(FontWeight::SEMIBOLD))
                 .child(ch.to_string()),
@@ -1290,9 +1318,11 @@ fn render_text_matches(
 
 fn render_recent_list(
     recent: &[RecentItem],
+    sidebar_width: f32,
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
+    let name_max_chars = (((sidebar_width - 72.0).max(86.0)) / 7.2).floor() as usize;
     div()
         .flex_1()
         .min_h_0()
@@ -1360,21 +1390,37 @@ fn render_recent_list(
                             .and_then(|e| e.to_str())
                             .map(|s| s.to_ascii_lowercase());
                         let icon_asset = file_icon_asset(&name, ext.as_deref(), false, false);
+                        let tip_path = rel_path.clone();
+                        let (display_name, _) =
+                            middle_elide_with_indices(&name, name_max_chars.max(12));
 
                         div()
                             .id(("recent-row", idx))
                             .h(px(24.))
+                            .w_full()
                             .px(px(12.))
+                            .overflow_hidden()
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .gap(px(7.))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tip_path.clone()).build(window, cx)
+                            })
                             .hover(|s| s.bg(p.hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_file_by_rel_path(&pth, window, cx);
                             }))
                             .child(ove_color_icon(icon_asset))
-                            .child(div().text_size(px(12.5)).text_color(p.text).child(name))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_shrink(1.0)
+                                    .text_size(px(12.5))
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(display_name),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -1554,4 +1600,59 @@ fn compute_dir_status_dots(diff: &GitDiffSummary) -> HashMap<String, FileChangeK
         }
     }
     map
+}
+
+/// Middle-elides long filenames while preserving both the leading prefix and distinguishing
+/// trailing numbers/extension (e.g. `very_long_prefix_01.rs` -> `very_lo…ix_01.rs`).
+/// Also returns each displayed character's original char index so Search highlighting stays accurate.
+pub(crate) fn middle_elide_with_indices(
+    name: &str,
+    max_chars: usize,
+) -> (String, Vec<Option<usize>>) {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max_chars || max_chars < 6 {
+        let map = (0..chars.len()).map(Some).collect();
+        return (name.to_string(), map);
+    }
+
+    let budget = max_chars - 1;
+    let tail_len = ((budget + 1) / 2).max(5).min(budget.saturating_sub(2));
+    let head_len = budget - tail_len;
+
+    let mut out = String::with_capacity(name.len());
+    let mut map = Vec::with_capacity(max_chars);
+    for (i, &ch) in chars.iter().take(head_len).enumerate() {
+        out.push(ch);
+        map.push(Some(i));
+    }
+    out.push('…');
+    map.push(None);
+    let tail_start = chars.len() - tail_len;
+    for (offset, &ch) in chars[tail_start..].iter().enumerate() {
+        out.push(ch);
+        map.push(Some(tail_start + offset));
+    }
+    (out, map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::middle_elide_with_indices;
+
+    #[::core::prelude::v1::test]
+    fn middle_elide_keeps_distinguishing_suffix_for_shared_prefixes() {
+        let (a, map_a) = middle_elide_with_indices("shared_long_report_filename_01.rs", 18);
+        let (b, _) = middle_elide_with_indices("shared_long_report_filename_02.rs", 18);
+        assert_ne!(a, b);
+        assert!(a.ends_with("_01.rs"), "got {a}");
+        assert!(b.ends_with("_02.rs"), "got {b}");
+        assert!(a.contains('…'));
+        assert_eq!(a.chars().count(), 18);
+        assert_eq!(map_a.len(), 18);
+        assert_eq!(map_a[0], Some(0));
+        assert_eq!(map_a[17], Some(32));
+
+        let (short, _) = middle_elide_with_indices("main.rs", 18);
+        assert_eq!(short, "main.rs");
+    }
 }
