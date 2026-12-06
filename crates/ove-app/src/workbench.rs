@@ -16,9 +16,10 @@ use ove_core::{
     CodeTab, DiffLine, DiffSourceKind, DiffTab, DiskSyncAction, FileOpenResult, GitDiffSummary,
     ProjectIndex, SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind,
     TabManager, TelemetryTracker, TextSearchMatch, WorkspaceLayoutState, WorkspaceWatcher,
-    classify_search_input, create_dir_in_workspace, create_file_in_workspace, delete_in_workspace,
-    fuzzy_search_files, language_from_path, parse_file_line_query, read_code_file,
-    rename_in_workspace, save_code_file_checked, search_project_text,
+    canonicalize_workspace_path, classify_search_input, create_dir_in_workspace,
+    create_file_in_workspace, delete_in_workspace, fuzzy_search_files, language_from_path,
+    parse_file_line_query, read_code_file, rename_in_workspace, save_code_file_checked,
+    search_project_text,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -1126,7 +1127,7 @@ impl OveWorkbench {
                 if let Ok(Ok(Some(paths))) = receiver.await
                     && let Some(dir) = paths.into_iter().next()
                 {
-                    let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+                    let canonical = canonicalize_workspace_path(&dir);
                     let _ = cx.update(|window, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             this.switch_workspace(canonical, window, cx);

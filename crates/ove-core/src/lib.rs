@@ -8,8 +8,9 @@ pub mod watcher;
 
 pub use files::{
     FileEntry, FileOpenResult, LineEnding, MAX_EDITABLE_FILE_BYTES, ProjectIndex, SaveCheckOutcome,
-    create_dir_in_workspace, create_file_in_workspace, delete_in_workspace, language_from_path,
-    read_code_file, rename_in_workspace, save_code_file_checked,
+    canonicalize_workspace_path, create_dir_in_workspace, create_file_in_workspace,
+    delete_in_workspace, language_from_path, read_code_file, rename_in_workspace,
+    save_code_file_checked, strip_windows_verbatim_prefix,
 };
 pub use git::{
     DiffLine, DiffLineKind, FileChangeKind, GitDiffSummary, GitFileStat, compute_hunk_diff,

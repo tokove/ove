@@ -33,6 +33,7 @@ pub fn default_shell_label() -> &'static str {
 }
 
 pub fn build_tty_options(cwd: PathBuf) -> Options {
+    let cwd = super::normalize_shell_cwd(cwd);
     let mut env = HashMap::new();
     env.insert("TERM".to_string(), "xterm-256color".to_string());
     env.insert("COLORTERM".to_string(), "truecolor".to_string());

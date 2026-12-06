@@ -9,7 +9,7 @@ mod workbench;
 use std::path::PathBuf;
 
 use gpui_kit::*;
-use ove_core::TelemetryTracker;
+use ove_core::{TelemetryTracker, canonicalize_workspace_path};
 
 use crate::theme::{OveAssets, apply_ove_theme, register_ove_fonts};
 use crate::workbench::{LaunchConfig, OveWorkbench};
@@ -50,8 +50,11 @@ fn parse_launch_config() -> LaunchConfig {
     }
 
     let workspace_root = workspace_root
-        .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        .map(|p| canonicalize_workspace_path(&p))
+        .unwrap_or_else(|| {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            canonicalize_workspace_path(&cwd)
+        });
 
     LaunchConfig {
         workspace_root,

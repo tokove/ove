@@ -198,6 +198,26 @@ pub fn save_code_file_checked(
     Ok(SaveCheckOutcome::Saved)
 }
 
+/// Strips the Windows extended-length verbatim path prefix (`\\?\` or `\\?\UNC\`)
+/// returned by `std::fs::canonicalize` on Windows so shells like PowerShell and UI
+/// path labels always receive standard filesystem paths.
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+/// Canonicalizes a workspace path while stripping Windows `\\?\` verbatim prefixes.
+pub fn canonicalize_workspace_path(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_prefix(resolved)
+}
+
 /// Validates and resolves a workspace-relative path, rejecting absolute paths and `..` traversal.
 pub fn resolve_workspace_rel_path(root: &Path, rel: &str) -> anyhow::Result<(String, PathBuf)> {
     let cleaned = rel.trim().replace('\\', "/");
@@ -532,5 +552,21 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "v3_editor\n");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_windows_verbatim_path_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\dev\project")),
+            PathBuf::from(r"C:\Users\dev\project")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/home/dev/project")),
+            PathBuf::from("/home/dev/project")
+        );
     }
 }
