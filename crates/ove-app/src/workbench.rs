@@ -299,12 +299,16 @@ impl OveWorkbench {
         subscriptions.push(cx.subscribe_in(
             &commit_input,
             window,
-            |this, _, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Focus) {
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Focus => {
                     this.release_all_webview_focus(cx);
                     this.set_focus_zone(FocusZone::Search);
                     cx.notify();
                 }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
             },
         ));
 
@@ -1620,27 +1624,35 @@ impl OveWorkbench {
         cx.notify();
     }
 
-    pub fn toggle_stage_all(&mut self, cx: &mut Context<Self>) {
-        let all_staged = !self.git_summary.files.is_empty()
-            && self.git_summary.files.iter().all(|f| f.staged);
-        let res = if all_staged {
-            git_unstage_all(&self.workspace_root)
-        } else {
-            git_stage_all(&self.workspace_root)
-        };
-        if let Err(err) = res {
+    pub fn stage_all_changes(&mut self, cx: &mut Context<Self>) {
+        if !self.git_summary.is_git_repo || !self.git_summary.files.iter().any(|f| f.unstaged) {
+            return;
+        }
+        if let Err(err) = git_stage_all(&self.workspace_root) {
             self.set_status_notice(format!("Git stage all failed: {err}"));
         }
         self.trigger_git_refresh(cx);
         cx.notify();
     }
 
+    pub fn unstage_all_changes(&mut self, cx: &mut Context<Self>) {
+        if !self.git_summary.is_git_repo || !self.git_summary.files.iter().any(|f| f.staged) {
+            return;
+        }
+        if let Err(err) = git_unstage_all(&self.workspace_root) {
+            self.set_status_notice(format!("Git unstage all failed: {err}"));
+        }
+        self.trigger_git_refresh(cx);
+        cx.notify();
+    }
+
     pub fn commit_staged_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.git_summary.is_git_repo {
+            return;
+        }
         let message = self.commit_input.read(cx).value().to_string();
         let staged_count = self.git_summary.files.iter().filter(|f| f.staged).count();
-        if staged_count == 0 {
-            self.set_status_notice("No staged changes to commit");
-            cx.notify();
+        if staged_count == 0 || message.trim().is_empty() {
             return;
         }
         match git_commit(&self.workspace_root, &message) {
@@ -1659,6 +1671,10 @@ impl OveWorkbench {
     }
 
     pub fn toggle_branch_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.git_summary.is_git_repo {
+            self.show_branch_picker = false;
+            return;
+        }
         self.show_sidebar = true;
         self.left_tab = LeftTab::Diff;
         self.show_branch_picker = !self.show_branch_picker;
@@ -2475,11 +2491,10 @@ impl OveWorkbench {
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let ws_path = self.workspace_display_path();
-        let branch = self
+        let git_branch = self
             .git_summary
-            .branch
-            .clone()
-            .unwrap_or_else(|| "main".to_string());
+            .is_git_repo
+            .then(|| self.git_summary.branch.clone().unwrap_or_else(|| "HEAD".to_string()));
 
         // Titlebar: height 34px, bg `--panel`, border-bottom `--border`
         div()
@@ -2551,29 +2566,30 @@ impl OveWorkbench {
                     .child(ws_path)
                     .child(ove_icon(IconName::ChevronDown, 11., p.dim)),
             )
-            // Vertical separator `.tsep`
-            .child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(p.border2))
-            // Git branch chip
-            .child(
-                div()
-                    .id("title-branch-btn")
-                    .h(px(24.))
-                    .px(px(7.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_size(px(12.5))
-                    .text_color(p.muted)
-                    .hover(|s| s.bg(p.hover).text_color(p.text))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_branch_picker(cx);
-                    }))
-                    .child(ove_icon(IconName::GitBranch, 13., p.muted))
-                    .child(branch)
-                    .child(ove_icon(IconName::ChevronDown, 11., p.dim)),
-            )
+            // Git branch selector (rendered only when workspace is a real Git repository)
+            .when_some(git_branch, |bar, branch| {
+                bar.child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(p.border2))
+                    .child(
+                        div()
+                            .id("title-branch-btn")
+                            .h(px(24.))
+                            .px(px(7.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(12.5))
+                            .text_color(p.muted)
+                            .hover(|s| s.bg(p.hover).text_color(p.text))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_branch_picker(cx);
+                            }))
+                            .child(ove_icon(IconName::GitBranch, 13., p.muted))
+                            .child(branch)
+                            .child(ove_icon(IconName::ChevronDown, 11., p.dim)),
+                    )
+            })
             // Draggable spacer
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
             // Windows 46×34 window controls with 10×10 1px-stroke SVGs

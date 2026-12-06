@@ -31,6 +31,7 @@ pub struct GitFileStat {
     pub path: String,
     pub kind: FileChangeKind,
     pub staged: bool,
+    pub unstaged: bool,
     pub added: usize,
     pub removed: usize,
 }
@@ -147,6 +148,7 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
         }
 
         let staged = x != ' ' && x != '?';
+        let unstaged = y != ' ' || (x == '?' && y == '?');
         let kind = match (x, y) {
             ('?', '?') => FileChangeKind::Added,
             ('D', _) | (_, 'D') => FileChangeKind::Deleted,
@@ -161,6 +163,7 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
                 path,
                 kind,
                 staged,
+                unstaged,
                 added: 0,
                 removed: 0,
             },
@@ -718,6 +721,7 @@ mod tests {
         let s1 = collect_git_summary(&dir);
         assert_eq!(s1.files.len(), 1);
         assert!(s1.files[0].staged);
+        assert!(!s1.files[0].unstaged);
 
         git_commit(&dir, "feat: add a").unwrap();
         assert!(collect_git_summary(&dir).files.is_empty());
@@ -725,12 +729,23 @@ mod tests {
         fs::write(dir.join("a.txt"), "hello\nworld\n").unwrap();
         let s2 = collect_git_summary(&dir);
         assert!(!s2.files[0].staged);
+        assert!(s2.files[0].unstaged);
 
         git_stage_all(&dir).unwrap();
-        assert!(collect_git_summary(&dir).files[0].staged);
+        let s3 = collect_git_summary(&dir);
+        assert!(s3.files[0].staged);
+        assert!(!s3.files[0].unstaged);
+
+        // Partially staged file (`MM`): both staged and unstaged are true
+        fs::write(dir.join("a.txt"), "hello\nworld\nagain\n").unwrap();
+        let s4 = collect_git_summary(&dir);
+        assert!(s4.files[0].staged);
+        assert!(s4.files[0].unstaged);
 
         git_unstage_file(&dir, "a.txt").unwrap();
-        assert!(!collect_git_summary(&dir).files[0].staged);
+        let s5 = collect_git_summary(&dir);
+        assert!(!s5.files[0].staged);
+        assert!(s5.files[0].unstaged);
 
         // Create and switch branch
         let out = Command::new("git")

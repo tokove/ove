@@ -31,7 +31,12 @@ pub fn render_left_sidebar(
         .overflow_hidden()
         .bg(p.panel)
         // 32px segmented switcher (Files | Diff [N] | Search)
-        .child(render_segmented_bar(left_tab, diff.files.len(), p, cx))
+        .child(render_segmented_bar(
+            left_tab,
+            if diff.is_git_repo { diff.files.len() } else { 0 },
+            p,
+            cx,
+        ))
         .child(match left_tab {
             LeftTab::Files => render_files_panel(wb, window, p, cx).into_any_element(),
             LeftTab::Diff => render_diff_panel(wb, window, &diff, p, cx).into_any_element(),
@@ -442,16 +447,19 @@ fn render_diff_panel(
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
-    let branch_label = diff.branch.as_deref().unwrap_or("main");
     let header_title = if diff.is_git_repo {
+        let branch_label = diff.branch.as_deref().unwrap_or("HEAD");
         format!("CHANGES · {branch_label}")
     } else {
         "CHANGES".to_string()
     };
     let active_diff_path = wb.active_diff_rel_path();
     let staged_count = diff.files.iter().filter(|f| f.staged).count();
-    let all_staged = !diff.files.is_empty() && staged_count == diff.files.len();
+    let has_unstaged = diff.is_git_repo && diff.files.iter().any(|f| f.unstaged);
+    let has_staged = diff.is_git_repo && diff.files.iter().any(|f| f.staged);
     let commit_focused = wb.commit_input.read(cx).focus_handle(cx).is_focused(window);
+    let commit_has_text = !wb.commit_input.read(cx).value().trim().is_empty();
+    let commit_enabled = diff.is_git_repo && staged_count > 0 && commit_has_text;
     let show_branches = wb.show_branch_picker && diff.is_git_repo && !diff.branches.is_empty();
     let current_branch = diff.branch.clone();
     let branches = diff.branches.clone();
@@ -556,19 +564,43 @@ fn render_diff_panel(
                             )
                         }),
                 )
-                .child(
-                    div()
-                        .id("diff-stage-all")
-                        .flex_none()
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .text_color(p.accent2)
-                        .hover(|s| s.text_color(p.accent))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_stage_all(cx);
-                        }))
-                        .child(if all_staged { "Unstage all" } else { "Stage all" }),
-                ),
+                .when(has_unstaged || has_staged, |hdr| {
+                    hdr.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .when(has_unstaged, |row| {
+                                row.child(
+                                    div()
+                                        .id("diff-stage-all")
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .text_color(p.accent2)
+                                        .hover(|s| s.text_color(p.accent))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.stage_all_changes(cx);
+                                        }))
+                                        .child("Stage all"),
+                                )
+                            })
+                            .when(has_staged, |row| {
+                                row.child(
+                                    div()
+                                        .id("diff-unstage-all")
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .text_color(p.muted)
+                                        .hover(|s| s.text_color(p.text))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.unstage_all_changes(cx);
+                                        }))
+                                        .child("Unstage all"),
+                                )
+                            }),
+                    )
+                }),
         )
         // Changed files list (`.gitrow`, 24px each)
         .child(
@@ -583,10 +615,10 @@ fn render_diff_panel(
                     col.child(
                         div()
                             .px(px(10.))
-                            .py(px(8.))
+                            .py(px(10.))
                             .text_size(px(12.))
-                            .text_color(p.dim)
-                            .child("Open a Git repository to track live file diffs."),
+                            .text_color(p.muted)
+                            .child("当前文件夹不是 Git 仓库，打开 Git 仓库后可查看实时差异、暂存与提交。"),
                     )
                 })
                 .when(diff.is_git_repo && diff.files.is_empty(), |col| {
@@ -729,70 +761,100 @@ fn render_diff_panel(
                         )
                 })),
         )
-        // Editable Commit box
-        .child(
-            div()
-                .mx(px(8.))
-                .mb(px(8.))
-                .mt(px(6.))
-                .flex_none()
-                .rounded(px(6.))
-                .bg(p.bg)
-                .border_1()
-                .border_color(if commit_focused { p.accent_ring } else { p.border2 })
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .h(px(64.))
-                        .px(px(6.))
-                        .py(px(4.))
-                        .child(
-                            Textarea::new(&wb.commit_input)
-                                .appearance(false)
-                                .bordered(false)
-                                .h(relative(1.0)),
-                        ),
-                )
-                .child(
-                    div()
-                        .pl(px(9.))
-                        .pr(px(6.))
-                        .py(px(5.))
-                        .border_t_1()
-                        .border_color(p.border)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(p.muted)
-                                .child(format!("{staged_count} of {} staged", diff.files.len())),
-                        )
-                        .child(
-                            div()
-                                .id("diff-commit-btn")
-                                .h(px(22.))
-                                .px(px(10.))
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .bg(p.accent)
-                                .hover(|s| s.bg(p.accent2))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xFFFFFF))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.commit_staged_changes(window, cx);
-                                }))
-                                .child(ove_icon(IconName::Check, 12., rgb(0xFFFFFF).into()))
-                                .child("Commit"),
-                        ),
-                ),
-        )
+        // Editable Commit box (only rendered inside a Git repository)
+        .when(diff.is_git_repo, |col| {
+            let disabled_tip = if staged_count == 0 {
+                "请先暂存变更后再提交"
+            } else {
+                "请输入提交消息后再提交"
+            };
+            col.child(
+                div()
+                    .mx(px(8.))
+                    .mb(px(8.))
+                    .mt(px(6.))
+                    .flex_none()
+                    .rounded(px(6.))
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(if commit_focused { p.accent_ring } else { p.border2 })
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(64.))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .child(
+                                Textarea::new(&wb.commit_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .h(relative(1.0)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(px(9.))
+                            .pr(px(6.))
+                            .py(px(5.))
+                            .border_t_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.muted)
+                                    .child(format!("{staged_count} of {} staged", diff.files.len())),
+                            )
+                            .child(if commit_enabled {
+                                div()
+                                    .id("diff-commit-btn")
+                                    .h(px(22.))
+                                    .px(px(10.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .bg(p.accent)
+                                    .hover(|s| s.bg(p.accent2))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.commit_staged_changes(window, cx);
+                                    }))
+                                    .child(ove_icon(IconName::Check, 12., rgb(0xFFFFFF).into()))
+                                    .child("Commit")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id("diff-commit-btn-disabled")
+                                    .h(px(22.))
+                                    .px(px(10.))
+                                    .rounded(px(5.))
+                                    .cursor_default()
+                                    .bg(p.hover)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.dim)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(disabled_tip).build(window, cx)
+                                    })
+                                    .child(ove_icon(IconName::Check, 12., p.dim))
+                                    .child("Commit")
+                                    .into_any_element()
+                            }),
+                    ),
+            )
+        })
 }
 
 fn render_search_panel(
