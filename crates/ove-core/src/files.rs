@@ -32,6 +32,18 @@ impl LineEnding {
             Self::Lf
         }
     }
+
+    /// Normalizes all line breaks in `text` to this line-ending style so saving a CRLF file
+    /// after inserting lines preserves original CRLF line endings without silent LF mixing.
+    pub fn apply(self, text: &str) -> String {
+        match self {
+            Self::Lf => text.replace("\r\n", "\n"),
+            Self::Crlf => {
+                let lf = text.replace("\r\n", "\n");
+                lf.replace('\n', "\r\n")
+            }
+        }
+    }
 }
 
 /// Safe text-file load outcome protecting the editor from binary or oversized files.
@@ -568,5 +580,12 @@ mod tests {
             strip_windows_verbatim_prefix(PathBuf::from("/home/dev/project")),
             PathBuf::from("/home/dev/project")
         );
+    }
+
+    #[test]
+    fn line_ending_apply_preserves_target_eol_without_doubling_cr() {
+        assert_eq!(LineEnding::Crlf.apply("a\r\nb\nc\r\n"), "a\r\nb\r\nc\r\n");
+        assert_eq!(LineEnding::Lf.apply("a\r\nb\nc\n"), "a\nb\nc\n");
+        assert_eq!(LineEnding::Crlf.apply("single"), "single");
     }
 }

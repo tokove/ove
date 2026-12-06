@@ -14,9 +14,9 @@ use ove_core::git::{
 };
 use ove_core::{
     CodeTab, DiffLine, DiffLineKind, DiffSourceKind, DiffTab, DiskSyncAction, FileOpenResult,
-    GitDiffSummary, LineEnding, ProjectIndex, SaveCheckOutcome, SearchIntent, SearchMatch,
-    SplitAxis, TabId, TabKind, TabManager, TelemetryTracker, TextSearchMatch, WorkspaceLayoutState,
-    WorkspaceWatcher, canonicalize_workspace_path, classify_search_input, create_dir_in_workspace,
+    GitDiffSummary, ProjectIndex, SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId,
+    TabKind, TabManager, TelemetryTracker, TextSearchMatch, WorkspaceLayoutState, WorkspaceWatcher,
+    canonicalize_workspace_path, classify_search_input, create_dir_in_workspace,
     create_file_in_workspace, delete_in_workspace, fuzzy_search_files, language_from_path,
     parse_file_line_query, read_code_file, rename_in_workspace, save_code_file_checked,
     search_project_text,
@@ -154,6 +154,8 @@ pub struct OveWorkbench {
     // Unified center stage
     pub tabs: TabManager,
     pub tab_bar_scroll_handle: ScrollHandle,
+    pub editor_soft_wrap: bool,
+    pub show_editor_menu: bool,
     pub code_editors: HashMap<TabId, Entity<EditorState>>,
     pub web_lifecycle: Entity<WebLifecycleCoordinator>,
     pub web_hosts: HashMap<TabId, Entity<WebSurfaceHost>>,
@@ -330,6 +332,8 @@ impl OveWorkbench {
             show_branch_picker: false,
             tabs: TabManager::new(),
             tab_bar_scroll_handle: ScrollHandle::new(),
+            editor_soft_wrap: true,
+            show_editor_menu: false,
             code_editors: HashMap::new(),
             web_lifecycle,
             web_hosts: HashMap::new(),
@@ -546,11 +550,12 @@ impl OveWorkbench {
         cx: &mut Context<Self>,
     ) {
         let lang = language.to_string();
+        let soft_wrap = self.editor_soft_wrap;
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(lang)
                 .line_number(true)
-                .soft_wrap(false)
+                .soft_wrap(soft_wrap)
                 .searchable(true)
                 .default_value(content)
         });
@@ -564,11 +569,13 @@ impl OveWorkbench {
                     if let Some(tab) = this.tabs.tab_mut(tab_id)
                         && let TabKind::Code(code) = &mut tab.kind
                     {
-                        code.dirty = current != code.disk_snapshot;
+                        code.dirty = current != code.disk_snapshot
+                            && code.eol.apply(&current) != code.disk_snapshot;
                     }
                     cx.notify();
                 }
                 InputEvent::Focus => {
+                    this.show_editor_menu = false;
                     this.on_editor_focused(cx);
                 }
                 _ => {}
@@ -576,6 +583,21 @@ impl OveWorkbench {
         );
         self.tab_subscriptions.insert(tab_id, sub);
         self.code_editors.insert(tab_id, editor);
+    }
+
+    pub fn toggle_editor_menu(&mut self, cx: &mut Context<Self>) {
+        self.show_editor_menu = !self.show_editor_menu;
+        cx.notify();
+    }
+
+    pub fn toggle_editor_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor_soft_wrap = !self.editor_soft_wrap;
+        self.show_editor_menu = false;
+        let wrap = self.editor_soft_wrap;
+        for editor in self.code_editors.values() {
+            editor.update(cx, |s, cx| s.set_soft_wrap(wrap, window, cx));
+        }
+        cx.notify();
     }
 
     pub fn save_code_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
@@ -590,18 +612,21 @@ impl OveWorkbench {
         let Some(editor) = self.code_editors.get(&tab_id) else {
             return;
         };
-        let text = editor.read(cx).value().to_string();
+        let raw_text = editor.read(cx).value().to_string();
         let meta = match self.tabs.tab_mut(tab_id) {
             Some(tab) => match &tab.kind {
-                TabKind::Code(code) => {
-                    Some((code.path.clone(), code.disk_snapshot.clone(), code.disk_conflict))
-                }
+                TabKind::Code(code) => Some((
+                    code.path.clone(),
+                    code.eol,
+                    code.disk_snapshot.clone(),
+                    code.disk_conflict,
+                )),
                 _ => None,
             },
             None => None,
         };
 
-        let Some((path, expected_snapshot, already_conflicted)) = meta else {
+        let Some((path, eol, expected_snapshot, already_conflicted)) = meta else {
             return;
         };
 
@@ -613,12 +638,15 @@ impl OveWorkbench {
             return;
         }
 
+        // Preserve the file's original line-ending style (e.g. CRLF on Windows workspaces).
+        let text = eol.apply(&raw_text);
+
         match save_code_file_checked(&path, &text, &expected_snapshot, force) {
             Ok(SaveCheckOutcome::Saved) => {
                 if let Some(tab) = self.tabs.tab_mut(tab_id)
                     && let TabKind::Code(code) = &mut tab.kind
                 {
-                    code.eol = LineEnding::detect(&text);
+                    code.eol = eol;
                     code.dirty = false;
                     code.disk_conflict = false;
                     code.disk_snapshot = text;
@@ -2317,6 +2345,12 @@ impl OveWorkbench {
             }
             if self.show_branch_picker {
                 self.show_branch_picker = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.show_editor_menu {
+                self.show_editor_menu = false;
                 cx.notify();
                 cx.stop_propagation();
                 return;
