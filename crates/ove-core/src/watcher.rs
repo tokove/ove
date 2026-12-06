@@ -89,12 +89,11 @@ pub fn classify_watch_event(root: &Path, event: &Event) -> WatchImpact {
     }
 
     let mut impact = WatchImpact::default();
+    let root_norm = normalize_match_path(root);
     for path in &event.paths {
-        let rel = match path.strip_prefix(root) {
-            Ok(r) => r,
-            Err(_) => continue,
+        let Some(norm) = strip_normalized_root(&root_norm, path) else {
+            continue;
         };
-        let norm = crate::files::normalize_rel_path(rel);
         if norm.is_empty() {
             continue;
         }
@@ -119,6 +118,41 @@ pub fn classify_watch_event(root: &Path, event: &Event) -> WatchImpact {
     }
 
     impact
+}
+
+fn normalize_match_path(path: &Path) -> String {
+    let clean = crate::files::strip_windows_verbatim_prefix(path.to_path_buf());
+    clean
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn strip_normalized_root(root_norm: &str, path: &Path) -> Option<String> {
+    let candidate = normalize_match_path(path);
+    if let Some(rest) = candidate.strip_prefix(root_norm) {
+        if rest.is_empty() {
+            return Some(String::new());
+        }
+        if let Some(rel) = rest.strip_prefix('/') {
+            return Some(rel.to_string());
+        }
+    }
+    // Case-insensitive fallback for Windows drive letters / mixed-case directory notifications.
+    let root_lower = root_norm.to_ascii_lowercase();
+    let cand_lower = candidate.to_ascii_lowercase();
+    if cand_lower.starts_with(&root_lower) {
+        let rest_bytes = candidate.len().checked_sub(root_norm.len())?;
+        if rest_bytes == 0 {
+            return Some(String::new());
+        }
+        let suffix = candidate.get(root_norm.len()..)?;
+        if let Some(rel) = suffix.strip_prefix('/') {
+            return Some(rel.to_string());
+        }
+    }
+    None
 }
 
 fn is_ignored_noise_path(norm: &str) -> bool {
@@ -206,6 +240,20 @@ mod tests {
         assert_eq!(
             classify_watch_event(&root, &target_build),
             WatchImpact::default()
+        );
+
+        // Windows verbatim `\\?\` event path matches non-verbatim workspace root.
+        let win_root = PathBuf::from(r"C:\Users\dev\ove");
+        let win_created = make_event(
+            EventKind::Create(notify::event::CreateKind::Any),
+            vec![PathBuf::from(r"\\?\c:\Users\dev\ove\src\fresh.rs")],
+        );
+        assert_eq!(
+            classify_watch_event(&win_root, &win_created),
+            WatchImpact {
+                tree_dirty: true,
+                content_dirty: true,
+            }
         );
     }
 

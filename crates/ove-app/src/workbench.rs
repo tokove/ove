@@ -2013,7 +2013,7 @@ impl OveWorkbench {
             }
         }
 
-        // 4. Drain real-time OS filesystem watcher with ~190ms quiet debounce to coalesce bursts.
+        // 4. Drain real-time OS filesystem watcher with ~96ms quiet debounce to coalesce bursts.
         if let Some(watcher) = &self.workspace_watcher {
             let mut saw_event = false;
             if watcher.take_tree_dirty() {
@@ -2030,7 +2030,7 @@ impl OveWorkbench {
         }
 
         if (self.pending_tree_refresh || self.pending_content_refresh)
-            && tick_count.saturating_sub(self.last_fs_event_tick) >= 12
+            && tick_count.saturating_sub(self.last_fs_event_tick) >= 6
         {
             if self.pending_tree_refresh {
                 self.pending_tree_refresh = false;
@@ -2041,6 +2041,12 @@ impl OveWorkbench {
                 self.trigger_git_refresh(cx);
                 self.check_external_disk_changes(window, cx);
                 self.refresh_open_diff_tabs();
+                if self.search_mode == SearchMode::TextInFiles {
+                    let q = self.search_input.read(cx).value().to_string();
+                    if !q.trim().is_empty() {
+                        self.on_search_changed(&q, cx);
+                    }
+                }
                 any_dirty = true;
             }
         } else if tick_count % 625 == 0 {
