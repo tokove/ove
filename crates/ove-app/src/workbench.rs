@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{EditorState, InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{EditorState, InputEvent, InputState, Position, TextareaState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::*;
 use ove_core::git::{
@@ -14,9 +14,10 @@ use ove_core::git::{
 use ove_core::{
     CodeTab, DiffLine, DiffSourceKind, DiffTab, DiskSyncAction, FileOpenResult, GitDiffSummary,
     LineEnding, ProjectIndex, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
-    TelemetryTracker, WorkspaceLayoutState, WorkspaceWatcher, classify_search_input,
-    create_dir_in_workspace, create_file_in_workspace, delete_in_workspace, fuzzy_search_files,
-    language_from_path, read_code_file, rename_in_workspace,
+    TelemetryTracker, TextSearchMatch, WorkspaceLayoutState, WorkspaceWatcher,
+    classify_search_input, create_dir_in_workspace, create_file_in_workspace, delete_in_workspace,
+    fuzzy_search_files, language_from_path, parse_file_line_query, read_code_file,
+    rename_in_workspace, search_project_text,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -31,6 +32,12 @@ pub enum LeftTab {
     Files,
     Diff,
     Search,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    FilesOrUrl,
+    TextInFiles,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,8 +130,11 @@ pub struct OveWorkbench {
 
     // Search & project index
     pub search_input: Entity<InputState>,
+    pub search_mode: SearchMode,
     pub search_intent: SearchIntent,
     pub search_matches: Vec<SearchMatch>,
+    pub text_search_matches: Vec<TextSearchMatch>,
+    pub search_selected_idx: usize,
     pub project_index: ProjectIndex,
     pub index_ready: bool,
     pub root_collapsed: bool,
@@ -160,6 +170,8 @@ pub struct OveWorkbench {
     bg_index_inflight: Arc<std::sync::atomic::AtomicBool>,
     bg_git_slot: Arc<Mutex<Option<GitDiffSummary>>>,
     bg_git_inflight: Arc<std::sync::atomic::AtomicBool>,
+    bg_text_search_slot: Arc<Mutex<Option<(u64, Vec<TextSearchMatch>, f64)>>>,
+    text_search_seq: u64,
     pending_tree_refresh: bool,
     pending_content_refresh: bool,
     last_fs_event_tick: u64,
@@ -287,8 +299,11 @@ impl OveWorkbench {
             focus_epoch: 0,
             active_terminal_id,
             search_input,
+            search_mode: SearchMode::FilesOrUrl,
             search_intent: SearchIntent::Empty,
             search_matches: Vec::new(),
+            text_search_matches: Vec::new(),
+            search_selected_idx: 0,
             project_index: ProjectIndex::default(),
             index_ready: false,
             root_collapsed: false,
@@ -316,6 +331,8 @@ impl OveWorkbench {
             bg_index_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bg_git_slot: Arc::new(Mutex::new(None)),
             bg_git_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bg_text_search_slot: Arc::new(Mutex::new(None)),
+            text_search_seq: 0,
             pending_tree_refresh: false,
             pending_content_refresh: false,
             last_fs_event_tick: 0,
@@ -432,6 +449,16 @@ impl OveWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_file_at_line(rel_path, None, window, cx);
+    }
+
+    pub fn open_file_at_line(
+        &mut self,
+        rel_path: &str,
+        line_1based: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.selected_tree_path = Some(rel_path.to_string());
         let full_path = self.workspace_root.join(rel_path);
         let (content, eol) = match read_code_file(&full_path) {
@@ -480,6 +507,15 @@ impl OveWorkbench {
 
         self.record_recent_file(rel_path);
         self.focus_code_editor_with_epoch_guard(tab_id, window, cx);
+        if let Some(line) = line_1based
+            && let Some(editor) = self.code_editors.get(&tab_id)
+        {
+            let target = Position {
+                line: line.saturating_sub(1) as u32,
+                character: 0,
+            };
+            editor.update(cx, |s, cx| s.set_cursor_position(target, window, cx));
+        }
         cx.notify();
     }
 
@@ -976,6 +1012,8 @@ impl OveWorkbench {
         self.file_action = None;
         self.search_intent = SearchIntent::Empty;
         self.search_matches.clear();
+        self.text_search_matches.clear();
+        self.search_selected_idx = 0;
         self.search_input
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.git_summary = GitDiffSummary::default();
@@ -1366,9 +1404,61 @@ impl OveWorkbench {
         }
     }
 
+    pub fn set_search_mode(
+        &mut self,
+        mode: SearchMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_mode == mode {
+            return;
+        }
+        self.search_mode = mode;
+        self.search_selected_idx = 0;
+        let query = self.search_input.read(cx).value().to_string();
+        self.on_search_changed(&query, cx);
+        self.search_input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
     fn on_search_changed(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.search_selected_idx = 0;
         let started = Instant::now();
         let intent = classify_search_input(query);
+
+        if self.search_mode == SearchMode::TextInFiles {
+            self.search_matches.clear();
+            let trimmed = query.trim().to_string();
+            self.text_search_seq = self.text_search_seq.wrapping_add(1);
+            if trimmed.is_empty() {
+                self.text_search_matches.clear();
+            } else {
+                let seq = self.text_search_seq;
+                let root = self.workspace_root.clone();
+                let paths = self.project_index.file_paths.clone();
+                let slot = self.bg_text_search_slot.clone();
+                std::thread::Builder::new()
+                    .name("ove-text-search".to_string())
+                    .spawn(move || {
+                        let t0 = Instant::now();
+                        let hits = search_project_text(&root, &paths, &trimmed, 80);
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        *slot.lock() = Some((seq, hits, ms));
+                    })
+                    .ok();
+            }
+            self.search_intent = if query.trim().is_empty() {
+                SearchIntent::Empty
+            } else {
+                SearchIntent::FindFiles {
+                    query: query.trim().to_string(),
+                }
+            };
+            cx.notify();
+            return;
+        }
+
+        self.text_search_matches.clear();
         match &intent {
             SearchIntent::FindFiles { query } => {
                 self.search_matches =
@@ -1385,6 +1475,18 @@ impl OveWorkbench {
     }
 
     fn on_search_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_mode == SearchMode::TextInFiles {
+            if let Some(hit) = self
+                .text_search_matches
+                .get(self.search_selected_idx)
+                .or_else(|| self.text_search_matches.first())
+                .cloned()
+            {
+                self.open_file_at_line(&hit.path, Some(hit.line_number), window, cx);
+            }
+            return;
+        }
+
         match self.search_intent.clone() {
             SearchIntent::OpenUrl {
                 normalized,
@@ -1396,10 +1498,17 @@ impl OveWorkbench {
                     .update(cx, |s, cx| s.set_value(String::new(), window, cx));
                 self.search_intent = SearchIntent::Empty;
                 self.search_matches.clear();
+                self.search_selected_idx = 0;
             }
-            SearchIntent::FindFiles { .. } => {
-                if let Some(top) = self.search_matches.first().cloned() {
-                    self.open_file_by_rel_path(&top.path, window, cx);
+            SearchIntent::FindFiles { query } => {
+                let (_, line) = parse_file_line_query(&query);
+                if let Some(hit) = self
+                    .search_matches
+                    .get(self.search_selected_idx)
+                    .or_else(|| self.search_matches.first())
+                    .cloned()
+                {
+                    self.open_file_at_line(&hit.path, line, window, cx);
                 }
             }
             SearchIntent::Empty => {}
@@ -1657,6 +1766,17 @@ impl OveWorkbench {
             any_dirty = true;
         }
 
+        // 2b. Consume completed background full-text search results.
+        let next_text_hits = self.bg_text_search_slot.lock().take();
+        if let Some((seq, hits, ms)) = next_text_hits
+            && seq == self.text_search_seq
+        {
+            self.text_search_matches = hits;
+            self.search_selected_idx = 0;
+            self.telemetry.record_search_duration(ms);
+            any_dirty = true;
+        }
+
         // 3. Consume completed background Git diff snapshot.
         let next_summary = self.bg_git_slot.lock().take();
         if let Some(summary) = next_summary {
@@ -1797,6 +1917,51 @@ impl OveWorkbench {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+
+        // Keyboard navigation inside Search / inline Files action bar (`Up` / `Down` / `Escape`).
+        if !ks.modifiers.control && !ks.modifiers.alt && self.focus_zone == FocusZone::Search {
+            match ks.key.as_str() {
+                "escape" => {
+                    if self.file_action.is_some() {
+                        self.cancel_file_tree_action(cx);
+                    } else if let Some(id) = self.tabs.active_id() {
+                        self.activate_tab(id, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" if self.left_tab == LeftTab::Search => {
+                    let count = match self.search_mode {
+                        SearchMode::FilesOrUrl => self.search_matches.len(),
+                        SearchMode::TextInFiles => self.text_search_matches.len(),
+                    };
+                    if count > 0 {
+                        self.search_selected_idx = (self.search_selected_idx + 1) % count;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" if self.left_tab == LeftTab::Search => {
+                    let count = match self.search_mode {
+                        SearchMode::FilesOrUrl => self.search_matches.len(),
+                        SearchMode::TextInFiles => self.text_search_matches.len(),
+                    };
+                    if count > 0 {
+                        self.search_selected_idx = if self.search_selected_idx == 0 {
+                            count - 1
+                        } else {
+                            self.search_selected_idx - 1
+                        };
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if !ks.modifiers.control || ks.modifiers.alt {
             return;
         }
