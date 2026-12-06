@@ -107,6 +107,118 @@ pub fn encode_key(
     None
 }
 
+/// Mouse buttons forwarded to fullscreen TUI programs when terminal mouse mode is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalMouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+}
+
+/// Returns true when a keystroke represents plain printable text (or `space`) without `Ctrl`/`Alt`
+/// modifiers and should flow through the platform IME / `EntityInputHandler::replace_text_in_range`
+/// instead of being eagerly consumed in `on_key_down`.
+pub fn is_plain_text_key(key: &str, key_char: Option<&str>, mods: KeyModifiers) -> bool {
+    if mods.control || mods.alt {
+        return false;
+    }
+    if key == "space" {
+        return true;
+    }
+    if matches!(
+        key,
+        "enter"
+            | "backspace"
+            | "tab"
+            | "escape"
+            | "up"
+            | "down"
+            | "right"
+            | "left"
+            | "home"
+            | "end"
+            | "insert"
+            | "delete"
+            | "pageup"
+            | "pagedown"
+            | "f1"
+            | "f2"
+            | "f3"
+            | "f4"
+            | "f5"
+            | "f6"
+            | "f7"
+            | "f8"
+            | "f9"
+            | "f10"
+            | "f11"
+            | "f12"
+    ) {
+        return false;
+    }
+    key_char.is_some_and(|s| !s.is_empty() && !s.chars().all(|c| c.is_control()))
+}
+
+/// Encodes a mouse press, release, motion, or wheel event in SGR (1006) or X10 normal mode.
+/// `col_0` and `row_0` are 0-based terminal viewport coordinates.
+pub fn encode_mouse_event(
+    button: TerminalMouseButton,
+    col_0: usize,
+    row_0: usize,
+    pressed: bool,
+    motion: bool,
+    mods: KeyModifiers,
+    sgr: bool,
+) -> Option<Vec<u8>> {
+    let mut cb: u8 = match button {
+        TerminalMouseButton::Left => 0,
+        TerminalMouseButton::Middle => 1,
+        TerminalMouseButton::Right => 2,
+        TerminalMouseButton::WheelUp => 64,
+        TerminalMouseButton::WheelDown => 65,
+    };
+    if !pressed && !sgr && !matches!(button, TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown) {
+        cb = 3;
+    }
+    if mods.shift {
+        cb |= 4;
+    }
+    if mods.alt {
+        cb |= 8;
+    }
+    if mods.control {
+        cb |= 16;
+    }
+    if motion {
+        cb |= 32;
+    }
+
+    let col_1 = col_0.saturating_add(1);
+    let row_1 = row_0.saturating_add(1);
+
+    if sgr {
+        let suffix = if pressed || motion || matches!(button, TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown) {
+            'M'
+        } else {
+            'm'
+        };
+        Some(format!("\x1b[<{cb};{col_1};{row_1}{suffix}").into_bytes())
+    } else if col_1 <= 223 && row_1 <= 223 {
+        Some(vec![
+            0x1b,
+            b'[',
+            b'M',
+            32u8.saturating_add(cb),
+            32u8.saturating_add(col_1 as u8),
+            32u8.saturating_add(row_1 as u8),
+        ])
+    } else {
+        None
+    }
+}
+
 /// Encodes clipboard text for terminal paste, wrapping in bracketed paste escapes when enabled.
 pub fn encode_bracketed_paste(text: &str, bracketed: bool) -> Vec<u8> {
     if bracketed {
@@ -184,5 +296,49 @@ mod tests {
             encode_bracketed_paste("hello", true),
             b"\x1b[200~hello\x1b[201~".to_vec()
         );
+    }
+
+    #[test]
+    fn encodes_sgr_and_x10_mouse_events() {
+        let none = KeyModifiers::default();
+        assert_eq!(
+            encode_mouse_event(TerminalMouseButton::Left, 4, 2, true, false, none, true),
+            Some(b"\x1b[<0;5;3M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(TerminalMouseButton::Left, 4, 2, false, false, none, true),
+            Some(b"\x1b[<0;5;3m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(TerminalMouseButton::WheelUp, 0, 0, true, false, none, true),
+            Some(b"\x1b[<64;1;1M".to_vec())
+        );
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_mouse_event(TerminalMouseButton::Right, 1, 1, true, true, ctrl, true),
+            Some(b"\x1b[<50;2;2M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(TerminalMouseButton::Left, 0, 0, true, false, none, false),
+            Some(vec![0x1b, b'[', b'M', 32, 33, 33])
+        );
+    }
+
+    #[test]
+    fn classifies_plain_text_keys_separately_from_control_and_nav_keys() {
+        let none = KeyModifiers::default();
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(is_plain_text_key("a", Some("a"), none));
+        assert!(is_plain_text_key("space", Some(" "), none));
+        assert!(!is_plain_text_key("c", Some("c"), ctrl));
+        assert!(!is_plain_text_key("enter", None, none));
+        assert!(!is_plain_text_key("up", None, none));
+        assert!(!is_plain_text_key("f1", None, none));
     }
 }

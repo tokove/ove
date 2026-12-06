@@ -91,6 +91,10 @@ pub struct TerminalRenderSnapshot {
     pub alt_screen: bool,
     pub app_cursor: bool,
     pub bracketed_paste: bool,
+    pub mouse_mode: bool,
+    pub mouse_motion: bool,
+    pub mouse_drag: bool,
+    pub sgr_mouse: bool,
     pub title: String,
     pub exited: bool,
 }
@@ -313,6 +317,13 @@ impl TerminalSession {
         self.shared.dirty.store(true, Ordering::Release);
     }
 
+    /// Jumps the scrollback viewport back to the live bottom line.
+    pub fn scroll_to_bottom(&self) {
+        let mut term = self.term.lock();
+        term.scroll_display(Scroll::Bottom);
+        self.shared.dirty.store(true, Ordering::Release);
+    }
+
     /// Returns true if new PTY output arrived since the last UI snapshot.
     pub fn take_dirty(&self) -> bool {
         self.shared.dirty.swap(false, Ordering::AcqRel)
@@ -513,9 +524,148 @@ fn extract_snapshot_from_term<T: EventListener>(
         alt_screen: mode.contains(TermMode::ALT_SCREEN),
         app_cursor: mode.contains(TermMode::APP_CURSOR),
         bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+        mouse_mode: mode.intersects(TermMode::MOUSE_MODE),
+        mouse_motion: mode.contains(TermMode::MOUSE_MOTION),
+        mouse_drag: mode.contains(TermMode::MOUSE_DRAG),
+        sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
         title,
         exited,
     }
+}
+
+/// Orders two `(row, col)` selection endpoints into `(start, end)` with `start <= end`.
+pub fn normalize_selection(
+    a: (usize, usize),
+    b: (usize, usize),
+) -> ((usize, usize), (usize, usize)) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Reconstructs per-cell `(start_col, end_col_inclusive, text)` spans for a single rendered row.
+fn row_cells(row: &TerminalRenderRow) -> Vec<(usize, usize, String)> {
+    let mut cells = Vec::new();
+    for run in &row.runs {
+        if run.is_wide {
+            let end_col = run.start_col + run.col_span.saturating_sub(1);
+            cells.push((run.start_col, end_col, run.text.clone()));
+            continue;
+        }
+        let mut col = run.start_col;
+        let max_col = run.start_col + run.col_span;
+        for ch in run.text.chars() {
+            if col < max_col {
+                cells.push((col, col, ch.to_string()));
+                col += 1;
+            } else if let Some(last) = cells.last_mut() {
+                // Combining zero-width character attaches to the previous narrow cell.
+                last.2.push(ch);
+            }
+        }
+    }
+    cells
+}
+
+/// Extracts plain text covered by the inclusive `(row, col)` selection range `[start, end]`,
+/// accurately preserving multi-line breaks and 2-column wide CJK cells while trimming trailing spaces.
+pub fn extract_selected_text(
+    snapshot: &TerminalRenderSnapshot,
+    a: (usize, usize),
+    b: (usize, usize),
+) -> String {
+    if snapshot.rows.is_empty() || snapshot.cols == 0 {
+        return String::new();
+    }
+    let ((start_row, start_col), (end_row, end_col)) = normalize_selection(a, b);
+    let last_row = end_row.min(snapshot.rows.len().saturating_sub(1));
+    if start_row > last_row {
+        return String::new();
+    }
+
+    let mut out_lines = Vec::with_capacity(last_row - start_row + 1);
+    for row_idx in start_row..=last_row {
+        let sel_from = if row_idx == start_row { start_col } else { 0 };
+        let sel_to = if row_idx == end_row {
+            end_col
+        } else {
+            snapshot.cols.saturating_sub(1)
+        };
+        if sel_from > sel_to {
+            out_lines.push(String::new());
+            continue;
+        }
+
+        let cells = row_cells(&snapshot.rows[row_idx]);
+        let mut line = String::new();
+        let mut cursor_col = sel_from;
+
+        for (c_start, c_end, text) in cells {
+            if c_end < sel_from {
+                continue;
+            }
+            if c_start > sel_to {
+                break;
+            }
+            if c_start > cursor_col {
+                for _ in cursor_col..c_start {
+                    line.push(' ');
+                }
+            }
+            line.push_str(&text);
+            cursor_col = c_end + 1;
+        }
+        out_lines.push(line.trim_end_matches(' ').to_string());
+    }
+
+    out_lines.join("\n")
+}
+
+/// Computes double-click word selection bounds `((row, start_col), (row, end_col))` at `(row, col)`.
+pub fn word_bounds_at(
+    snapshot: &TerminalRenderSnapshot,
+    row: usize,
+    col: usize,
+) -> Option<((usize, usize), (usize, usize))> {
+    let render_row = snapshot.rows.get(row)?;
+    let cells = row_cells(render_row);
+    let hit_idx = cells.iter().position(|(s, e, _)| col >= *s && col <= *e)?;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Class {
+        Word,
+        Space,
+        Punct,
+    }
+    let classify = |s: &str| {
+        let Some(ch) = s.chars().next() else {
+            return Class::Space;
+        };
+        if ch.is_whitespace() {
+            Class::Space
+        } else if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '\\' | ':' | '~') {
+            Class::Word
+        } else {
+            Class::Punct
+        }
+    };
+
+    let target_class = classify(&cells[hit_idx].2);
+    let mut left = hit_idx;
+    while left > 0
+        && cells[left - 1].1 + 1 == cells[left].0
+        && classify(&cells[left - 1].2) == target_class
+    {
+        left -= 1;
+    }
+
+    let mut right = hit_idx;
+    while right + 1 < cells.len()
+        && cells[right].1 + 1 == cells[right + 1].0
+        && classify(&cells[right + 1].2) == target_class
+    {
+        right += 1;
+    }
+
+    Some(((row, cells[left].0), (row, cells[right].1)))
 }
 
 impl Drop for TerminalSession {
@@ -681,6 +831,76 @@ mod tests {
                 (9, 2, true, "试".to_string()),
                 (11, 3, false, "123".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn extracts_selected_text_across_multiline_and_wide_cjk_cells() {
+        use alacritty_terminal::vte::ansi::Processor;
+
+        let shared = Arc::new(SessionSharedState {
+            dirty: AtomicBool::new(false),
+            wakeups_total: AtomicU64::new(0),
+            wakeups_coalesced: AtomicU64::new(0),
+            wakeups_window_count: AtomicU64::new(0),
+            last_rate_tick: Mutex::new(Instant::now()),
+            approx_lines_per_sec: AtomicU64::new(0),
+            title: Mutex::new("test".to_string()),
+            exited: AtomicBool::new(false),
+            pty_write_tx: Mutex::new(None),
+        });
+        let mut term = Term::new(
+            term::Config::default(),
+            &TermSize { cols: 40, lines: 4 },
+            OveEventProxy { shared },
+        );
+        let mut processor: Processor = Processor::new();
+        processor.advance(&mut term, "hello 中文 world\r\nsecond line".as_bytes());
+
+        let snap = extract_snapshot_from_term(&term, "test".to_string(), false);
+        // Columns on row 0: "hello " (0..6), "中" (6..8), "文" (8..10), " world" (10..16)
+        assert_eq!(extract_selected_text(&snap, (0, 6), (0, 9)), "中文");
+        assert_eq!(
+            extract_selected_text(&snap, (0, 11), (1, 5)),
+            "world\nsecond"
+        );
+        // Reversed endpoints normalize identically.
+        assert_eq!(
+            extract_selected_text(&snap, (1, 5), (0, 11)),
+            "world\nsecond"
+        );
+    }
+
+    #[test]
+    fn finds_word_bounds_for_shell_identifiers_and_paths() {
+        use alacritty_terminal::vte::ansi::Processor;
+
+        let shared = Arc::new(SessionSharedState {
+            dirty: AtomicBool::new(false),
+            wakeups_total: AtomicU64::new(0),
+            wakeups_coalesced: AtomicU64::new(0),
+            wakeups_window_count: AtomicU64::new(0),
+            last_rate_tick: Mutex::new(Instant::now()),
+            approx_lines_per_sec: AtomicU64::new(0),
+            title: Mutex::new("test".to_string()),
+            exited: AtomicBool::new(false),
+            pty_write_tx: Mutex::new(None),
+        });
+        let mut term = Term::new(
+            term::Config::default(),
+            &TermSize { cols: 50, lines: 3 },
+            OveEventProxy { shared },
+        );
+        let mut processor: Processor = Processor::new();
+        processor.advance(&mut term, "git diff src/main.rs --stat".as_bytes());
+
+        let snap = extract_snapshot_from_term(&term, "test".to_string(), false);
+        // Clicking inside `src/main.rs` (columns 9..=19) selects the entire path token.
+        let bounds = word_bounds_at(&snap, 0, 14).expect("word bounds");
+        assert_eq!(bounds, ((0, 9), (0, 19)));
+        assert_eq!(
+            extract_selected_text(&snap, bounds.0, bounds.1),
+            "src/main.rs"
         );
     }
 }
