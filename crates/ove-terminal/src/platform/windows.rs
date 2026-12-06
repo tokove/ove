@@ -14,9 +14,12 @@ use windows_sys::Win32::System::JobObjects::{
 /// falling back to `cmd.exe`).
 pub fn default_shell() -> Shell {
     if program_exists_in_path("pwsh.exe") {
-        Shell::new("pwsh.exe".to_string(), vec!["-NoLogo".to_string()])
+        Shell::new("pwsh.exe".to_string(), super::powershell_launch_args())
     } else if program_exists_in_path("powershell.exe") {
-        Shell::new("powershell.exe".to_string(), vec!["-NoLogo".to_string()])
+        Shell::new(
+            "powershell.exe".to_string(),
+            super::powershell_launch_args(),
+        )
     } else {
         Shell::new("cmd.exe".to_string(), Vec::new())
     }
@@ -44,7 +47,7 @@ pub fn build_tty_options(cwd: PathBuf) -> Options {
         working_directory: Some(cwd),
         drain_on_exit: false,
         env,
-        escape_args: false,
+        escape_args: true,
     }
 }
 
