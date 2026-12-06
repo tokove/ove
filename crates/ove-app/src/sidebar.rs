@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ove_core::{
@@ -552,6 +553,7 @@ fn render_diff_panel(
                 .child(
                     div()
                         .id("diff-stage-all")
+                        .flex_none()
                         .cursor_pointer()
                         .text_size(px(11.5))
                         .text_color(p.accent2)
@@ -612,19 +614,25 @@ fn render_diff_panel(
                         FileChangeKind::Modified | FileChangeKind::Renamed => p.amber,
                     };
                     let path_for_toggle = path.clone();
+                    let diff_tooltip = format!("{path} (+{added} −{removed})");
 
                     div()
                         .id(("git-row", idx))
                         .h(px(24.))
+                        .w_full()
                         .px(px(10.))
+                        .overflow_hidden()
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(px(7.))
+                        .gap(px(6.))
                         .bg(if is_selected {
                             p.accent_soft
                         } else {
                             rgba(0x00000000).into()
+                        })
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(diff_tooltip.clone()).build(window, cx)
                         })
                         .hover(move |s| {
                             if is_selected {
@@ -660,18 +668,33 @@ fn render_diff_panel(
                         .child(ove_color_icon(icon_asset))
                         .child(
                             div()
-                                .text_size(px(12.5))
-                                .text_color(col_status)
-                                .child(name),
-                        )
-                        .child(
-                            div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(11.5))
-                                .text_color(p.dim)
-                                .truncate()
-                                .child(dir),
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .when(dir.is_empty(), |el| el.flex_1())
+                                        .when(!dir.is_empty(), |el| el.flex_shrink(1.0))
+                                        .text_size(px(12.5))
+                                        .text_color(col_status)
+                                        .truncate()
+                                        .child(name),
+                                )
+                                .when(!dir.is_empty(), |wrap| {
+                                    wrap.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(11.5))
+                                            .text_color(p.dim)
+                                            .truncate()
+                                            .child(dir),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -689,6 +712,7 @@ fn render_diff_panel(
                         .child(
                             div()
                                 .w(px(12.))
+                                .flex_none()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(col_status)
