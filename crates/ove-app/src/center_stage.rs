@@ -3,7 +3,7 @@ use gpui_kit::component::input::{Editor, Input};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ove_core::{DiffLineKind, SplitAxis, Tab, TabKind};
+use ove_core::{DiffLineKind, DiffSourceKind, SplitAxis, Tab, TabKind};
 
 use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_icon};
 use crate::workbench::OveWorkbench;
@@ -508,7 +508,10 @@ fn render_diff_view(
                     div()
                         .text_size(px(12.))
                         .text_color(p.dim)
-                        .child("HEAD ↔ Working tree"),
+                        .child(match diff.source {
+                            DiffSourceKind::HeadVsWorkingTree => "HEAD ↔ Working tree",
+                            DiffSourceKind::BufferVsDisk => "Buffer ↔ Disk",
+                        }),
                 )
                 .child(
                     div()
@@ -539,10 +542,24 @@ fn render_diff_view(
                 .font_family("monospace")
                 .text_size(px(12.5))
                 .children(lines.into_iter().map(|line| {
+                    if line.kind == DiffLineKind::HunkHeader {
+                        return div()
+                            .h(px(22.))
+                            .px(px(12.))
+                            .bg(p.diff_hunk_bg)
+                            .border_y_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .text_color(p.muted)
+                            .child(line.text)
+                            .into_any_element();
+                    }
                     let (row_bg, gutter_bg, sign, sign_color) = match line.kind {
                         DiffLineKind::Added => (p.diff_add_bg, p.diff_add_gutter, "+", p.green),
                         DiffLineKind::Removed => (p.diff_del_bg, p.diff_del_gutter, "−", p.red),
-                        DiffLineKind::Context => (p.bg, p.bg, " ", p.dim),
+                        DiffLineKind::Context | DiffLineKind::HunkHeader => (p.bg, p.bg, " ", p.dim),
                     };
                     let old_ln = line
                         .old_line
@@ -592,6 +609,7 @@ fn render_diff_view(
                                 .child(sign),
                         )
                         .child(div().flex_1().text_color(p.text).child(line.text))
+                        .into_any_element()
                 })),
         )
 }

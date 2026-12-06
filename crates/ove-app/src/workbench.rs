@@ -4,16 +4,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{EditorState, InputEvent, InputState};
+use gpui_kit::component::input::{EditorState, InputEvent, InputState, TextareaState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::*;
-use ove_core::git::{collect_git_summary, compute_line_diff, read_git_head_file};
+use ove_core::git::{
+    collect_git_summary, compute_hunk_diff, git_checkout_branch, git_commit, git_stage_all,
+    git_stage_file, git_unstage_all, git_unstage_file, read_git_head_file,
+};
 use ove_core::{
-    CodeTab, DiffLine, DiffTab, FileOpenResult, GitDiffSummary, LineEnding, ProjectIndex,
-    SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager, TelemetryTracker,
-    WorkspaceLayoutState, WorkspaceWatcher, classify_search_input, create_dir_in_workspace,
-    create_file_in_workspace, delete_in_workspace, fuzzy_search_files, language_from_path,
-    read_code_file, rename_in_workspace,
+    CodeTab, DiffLine, DiffSourceKind, DiffTab, DiskSyncAction, FileOpenResult, GitDiffSummary,
+    LineEnding, ProjectIndex, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
+    TelemetryTracker, WorkspaceLayoutState, WorkspaceWatcher, classify_search_input,
+    create_dir_in_workspace, create_file_in_workspace, delete_in_workspace, fuzzy_search_files,
+    language_from_path, read_code_file, rename_in_workspace,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -133,7 +136,8 @@ pub struct OveWorkbench {
 
     // Git diff
     pub git_summary: GitDiffSummary,
-    pub staged_diff_paths: HashSet<String>,
+    pub commit_input: Entity<TextareaState>,
+    pub show_branch_picker: bool,
 
     // Unified center stage
     pub tabs: TabManager,
@@ -250,6 +254,23 @@ impl OveWorkbench {
             },
         ));
 
+        let commit_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Describe your changes…")
+                .rows(3)
+        });
+        subscriptions.push(cx.subscribe_in(
+            &commit_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Focus) {
+                    this.release_all_webview_focus(cx);
+                    this.set_focus_zone(FocusZone::Search);
+                    cx.notify();
+                }
+            },
+        ));
+
         let workspace_watcher = WorkspaceWatcher::start(config.workspace_root.clone()).ok();
 
         let web_lifecycle = cx.new(|_| WebLifecycleCoordinator::new());
@@ -277,7 +298,8 @@ impl OveWorkbench {
             file_action_input,
             recent_items,
             git_summary: GitDiffSummary::default(),
-            staged_diff_paths: HashSet::new(),
+            commit_input,
+            show_branch_picker: false,
             tabs: TabManager::new(),
             code_editors: HashMap::new(),
             web_lifecycle,
@@ -670,16 +692,17 @@ impl OveWorkbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Load line-by-line diff lazily on demand when the user clicks the file.
+        // Load hunk-collapsed line diff lazily on demand when the user clicks the file.
         let old_text = read_git_head_file(&self.workspace_root, &relative_path);
         let new_text = std::fs::read_to_string(self.workspace_root.join(&relative_path))
             .unwrap_or_default();
-        let lines = compute_line_diff(&old_text, &new_text);
+        let lines = compute_hunk_diff(&old_text, &new_text, 3);
 
         let (tab_id, _) = self.tabs.open_diff_tab(DiffTab {
             relative_path,
             added,
             removed,
+            source: DiffSourceKind::HeadVsWorkingTree,
         });
         self.diff_contents.insert(tab_id, lines);
         self.release_all_webview_focus(cx);
@@ -702,7 +725,7 @@ impl OveWorkbench {
             .unwrap_or_default();
         let disk_text = std::fs::read_to_string(self.workspace_root.join(&relative_path))
             .unwrap_or_default();
-        let lines = compute_line_diff(&buffer_text, &disk_text);
+        let lines = compute_hunk_diff(&buffer_text, &disk_text, 3);
         let added = lines
             .iter()
             .filter(|l| l.kind == ove_core::DiffLineKind::Added)
@@ -716,6 +739,7 @@ impl OveWorkbench {
             relative_path,
             added,
             removed,
+            source: DiffSourceKind::BufferVsDisk,
         });
         self.diff_contents.insert(diff_id, lines);
         self.sync_webview_visibility(cx);
@@ -955,7 +979,9 @@ impl OveWorkbench {
         self.search_input
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.git_summary = GitDiffSummary::default();
-        self.staged_diff_paths.clear();
+        self.show_branch_picker = false;
+        self.commit_input
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.recent_items.clear();
         for candidate in ["Cargo.toml", "AGENTS.md", "README.md", "src/main.rs"] {
             if new_root.join(candidate).is_file() {
@@ -1196,25 +1222,131 @@ impl OveWorkbench {
         cx.notify();
     }
 
-    pub fn toggle_stage_marker(&mut self, rel: &str, cx: &mut Context<Self>) {
-        if !self.staged_diff_paths.remove(rel) {
-            self.staged_diff_paths.insert(rel.to_string());
+    pub fn toggle_stage_file(
+        &mut self,
+        rel: &str,
+        currently_staged: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let res = if currently_staged {
+            git_unstage_file(&self.workspace_root, rel)
+        } else {
+            git_stage_file(&self.workspace_root, rel)
+        };
+        if let Err(err) = res {
+            self.last_status_notice = Some(format!("Git stage failed: {err}"));
         }
+        self.trigger_git_refresh(cx);
         cx.notify();
     }
 
     pub fn toggle_stage_all(&mut self, cx: &mut Context<Self>) {
-        if self.staged_diff_paths.len() == self.git_summary.files.len() {
-            self.staged_diff_paths.clear();
+        let all_staged = !self.git_summary.files.is_empty()
+            && self.git_summary.files.iter().all(|f| f.staged);
+        let res = if all_staged {
+            git_unstage_all(&self.workspace_root)
         } else {
-            self.staged_diff_paths = self
-                .git_summary
-                .files
-                .iter()
-                .map(|f| f.path.clone())
-                .collect();
+            git_stage_all(&self.workspace_root)
+        };
+        if let Err(err) = res {
+            self.last_status_notice = Some(format!("Git stage all failed: {err}"));
+        }
+        self.trigger_git_refresh(cx);
+        cx.notify();
+    }
+
+    pub fn commit_staged_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let message = self.commit_input.read(cx).value().to_string();
+        let staged_count = self.git_summary.files.iter().filter(|f| f.staged).count();
+        if staged_count == 0 {
+            self.last_status_notice = Some("No staged changes to commit".to_string());
+            cx.notify();
+            return;
+        }
+        match git_commit(&self.workspace_root, &message) {
+            Ok(summary) => {
+                self.commit_input
+                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                self.last_status_notice = Some(format!("Committed: {summary}"));
+                self.trigger_git_refresh(cx);
+                self.refresh_open_diff_tabs();
+            }
+            Err(err) => {
+                self.last_status_notice = Some(format!("Commit failed: {err}"));
+            }
         }
         cx.notify();
+    }
+
+    pub fn toggle_branch_picker(&mut self, cx: &mut Context<Self>) {
+        self.show_sidebar = true;
+        self.left_tab = LeftTab::Diff;
+        self.show_branch_picker = !self.show_branch_picker;
+        self.trigger_git_refresh(cx);
+        cx.notify();
+    }
+
+    pub fn switch_git_branch(
+        &mut self,
+        branch: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.git_summary.branch.as_deref() == Some(branch) {
+            self.show_branch_picker = false;
+            cx.notify();
+            return;
+        }
+        match git_checkout_branch(&self.workspace_root, branch) {
+            Ok(()) => {
+                self.show_branch_picker = false;
+                self.last_status_notice = Some(format!("Switched to {branch}"));
+                self.spawn_background_index();
+                self.trigger_git_refresh(cx);
+                self.check_external_disk_changes(window, cx);
+                self.refresh_open_diff_tabs();
+            }
+            Err(err) => {
+                self.last_status_notice = Some(format!("Switch branch failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn refresh_open_diff_tabs(&mut self) {
+        let open_diffs: Vec<(TabId, String)> = self
+            .tabs
+            .tabs()
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TabKind::Diff(d) if d.source == DiffSourceKind::HeadVsWorkingTree => {
+                    Some((t.id, d.relative_path.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        for (tab_id, rel_path) in open_diffs {
+            let old_text = read_git_head_file(&self.workspace_root, &rel_path);
+            let new_text = std::fs::read_to_string(self.workspace_root.join(&rel_path))
+                .unwrap_or_default();
+            let lines = compute_hunk_diff(&old_text, &new_text, 3);
+            let added = lines
+                .iter()
+                .filter(|l| l.kind == ove_core::DiffLineKind::Added)
+                .count();
+            let removed = lines
+                .iter()
+                .filter(|l| l.kind == ove_core::DiffLineKind::Removed)
+                .count();
+            if let Some(tab) = self.tabs.tab_mut(tab_id)
+                && let TabKind::Diff(d) = &mut tab.kind
+            {
+                d.added = added;
+                d.removed = removed;
+            }
+            self.diff_contents.insert(tab_id, lines);
+        }
     }
 
     fn sync_webview_visibility(&mut self, cx: &mut Context<Self>) {
@@ -1526,9 +1658,11 @@ impl OveWorkbench {
         }
 
         // 3. Consume completed background Git diff snapshot.
-        if let Some(summary) = self.bg_git_slot.lock().take() {
+        let next_summary = self.bg_git_slot.lock().take();
+        if let Some(summary) = next_summary {
             if summary != self.git_summary {
                 self.git_summary = summary;
+                self.refresh_open_diff_tabs();
                 any_dirty = true;
             }
         }
@@ -1559,12 +1693,14 @@ impl OveWorkbench {
             if self.pending_content_refresh {
                 self.pending_content_refresh = false;
                 self.trigger_git_refresh(cx);
-                self.check_external_disk_changes();
+                self.check_external_disk_changes(window, cx);
+                self.refresh_open_diff_tabs();
+                any_dirty = true;
             }
         } else if tick_count % 625 == 0 {
             // Low-frequency 10s fallback in case OS watcher misses an event or failed to start.
             self.trigger_git_refresh(cx);
-            self.check_external_disk_changes();
+            self.check_external_disk_changes(window, cx);
         }
 
         if any_dirty {
@@ -1572,7 +1708,7 @@ impl OveWorkbench {
         }
     }
 
-    fn check_external_disk_changes(&mut self) {
+    fn check_external_disk_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let code_paths: Vec<(String, PathBuf)> = self
             .tabs
             .tabs()
@@ -1584,8 +1720,15 @@ impl OveWorkbench {
             .collect();
 
         for (rel, path) in code_paths {
-            if let Ok(disk_content) = std::fs::read_to_string(&path) {
-                self.tabs.notify_disk_content(&rel, &disk_content);
+            if let Ok(FileOpenResult::Text { content, .. }) = read_code_file(&path) {
+                let actions = self.tabs.notify_disk_content(&rel, &content);
+                for (tab_id, action) in actions {
+                    if action == DiskSyncAction::ReloadClean
+                        && let Some(editor) = self.code_editors.get(&tab_id)
+                    {
+                        editor.update(cx, |s, cx| s.set_value(content.clone(), window, cx));
+                    }
+                }
             }
         }
     }
@@ -1785,10 +1928,7 @@ impl OveWorkbench {
                     .text_color(p.muted)
                     .hover(|s| s.bg(p.hover).text_color(p.text))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_sidebar = true;
-                        this.left_tab = LeftTab::Diff;
-                        this.trigger_git_refresh(cx);
-                        cx.notify();
+                        this.toggle_branch_picker(cx);
                     }))
                     .child(ove_icon(IconName::GitBranch, 13., p.muted))
                     .child(branch)
@@ -1988,12 +2128,9 @@ impl OveWorkbench {
                     )),
             )
             .child(
-                status_btn("sb-branch", false, p)
+                status_btn("sb-branch", self.show_branch_picker, p)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_sidebar = true;
-                        this.left_tab = LeftTab::Diff;
-                        this.trigger_git_refresh(cx);
-                        cx.notify();
+                        this.toggle_branch_picker(cx);
                     }))
                     .child(ove_icon(IconName::GitBranch, 13., p.muted))
                     .child(branch),

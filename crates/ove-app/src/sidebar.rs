@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -30,7 +30,7 @@ pub fn render_left_sidebar(
         .child(render_segmented_bar(left_tab, diff.files.len(), p, cx))
         .child(match left_tab {
             LeftTab::Files => render_files_panel(wb, window, p, cx).into_any_element(),
-            LeftTab::Diff => render_diff_panel(wb, &diff, p, cx).into_any_element(),
+            LeftTab::Diff => render_diff_panel(wb, window, &diff, p, cx).into_any_element(),
             LeftTab::Search => render_search_panel(wb, window, p, cx).into_any_element(),
         })
 }
@@ -427,6 +427,7 @@ fn render_files_panel(
 
 fn render_diff_panel(
     wb: &OveWorkbench,
+    window: &mut Window,
     diff: &GitDiffSummary,
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
@@ -438,13 +439,70 @@ fn render_diff_panel(
         "CHANGES".to_string()
     };
     let active_diff_path = wb.active_diff_rel_path();
-    let all_staged = !diff.files.is_empty() && wb.staged_diff_paths.len() == diff.files.len();
+    let staged_count = diff.files.iter().filter(|f| f.staged).count();
+    let all_staged = !diff.files.is_empty() && staged_count == diff.files.len();
+    let commit_focused = wb.commit_input.read(cx).focus_handle(cx).is_focused(window);
+    let show_branches = wb.show_branch_picker && diff.is_git_repo && !diff.branches.is_empty();
+    let current_branch = diff.branch.clone();
+    let branches = diff.branches.clone();
 
     div()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
+        // Optional inline branch switcher (toggled from titlebar or status bar branch chip)
+        .when(show_branches, |col| {
+            col.child(
+                div()
+                    .mx(px(8.))
+                    .mt(px(6.))
+                    .mb(px(2.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.border2)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .pb(px(3.))
+                            .text_size(px(10.5))
+                            .text_color(p.dim)
+                            .child("SWITCH BRANCH"),
+                    )
+                    .children(branches.into_iter().enumerate().map(|(i, br)| {
+                        let is_current = current_branch.as_deref() == Some(br.as_str());
+                        let br_click = br.clone();
+                        div()
+                            .id(("branch-opt", i))
+                            .h(px(22.))
+                            .px(px(8.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .text_color(if is_current { p.accent2 } else { p.text })
+                            .hover(|s| s.bg(p.hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.switch_git_branch(&br_click, window, cx);
+                            }))
+                            .child(ove_icon(
+                                if is_current {
+                                    IconName::Check
+                                } else {
+                                    IconName::GitBranch
+                                },
+                                12.,
+                                if is_current { p.accent2 } else { p.dim },
+                            ))
+                            .child(div().flex_1().truncate().child(br))
+                    })),
+            )
+        })
         // Changes header: `CHANGES · <branch>` + `Stage all`
         .child(
             div()
@@ -535,7 +593,7 @@ fn render_diff_panel(
                     let added = stat.added;
                     let removed = stat.removed;
                     let is_selected = active_diff_path.as_deref() == Some(path.as_str());
-                    let is_staged = wb.staged_diff_paths.contains(&path);
+                    let is_staged = stat.staged;
                     let (dir, name) = match path.rsplit_once('/') {
                         Some((d, f)) => (d.to_string(), f.to_string()),
                         None => (String::new(), path.clone()),
@@ -590,7 +648,7 @@ fn render_diff_panel(
                                 .justify_center()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.toggle_stage_marker(&path_for_toggle, cx);
+                                    this.toggle_stage_file(&path_for_toggle, is_staged, cx);
                                 }))
                                 .when(is_staged, |cb| {
                                     cb.child(ove_icon(IconName::Check, 9., rgb(0xFFFFFF).into()))
@@ -635,7 +693,7 @@ fn render_diff_panel(
                         )
                 })),
         )
-        // Commit box
+        // Editable Commit box
         .child(
             div()
                 .mx(px(8.))
@@ -645,17 +703,20 @@ fn render_diff_panel(
                 .rounded(px(6.))
                 .bg(p.bg)
                 .border_1()
-                .border_color(p.border2)
+                .border_color(if commit_focused { p.accent_ring } else { p.border2 })
                 .flex()
                 .flex_col()
                 .child(
                     div()
                         .h(px(64.))
-                        .px(px(9.))
-                        .py(px(7.))
-                        .text_size(px(12.))
-                        .text_color(p.dim)
-                        .child("Describe your changes…"),
+                        .px(px(6.))
+                        .py(px(4.))
+                        .child(
+                            Textarea::new(&wb.commit_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .h(relative(1.0)),
+                        ),
                 )
                 .child(
                     div()
@@ -671,11 +732,7 @@ fn render_diff_panel(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(p.dim)
-                                .child(format!(
-                                    "{} of {} staged",
-                                    wb.staged_diff_paths.len(),
-                                    diff.files.len()
-                                )),
+                                .child(format!("{staged_count} of {} staged", diff.files.len())),
                         )
                         .child(
                             div()
@@ -692,8 +749,8 @@ fn render_diff_panel(
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(0xFFFFFF))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger_git_refresh(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit_staged_changes(window, cx);
                                 }))
                                 .child(ove_icon(IconName::Check, 12., rgb(0xFFFFFF).into()))
                                 .child("Commit"),
