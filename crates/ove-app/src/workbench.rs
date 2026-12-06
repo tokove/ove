@@ -9,9 +9,11 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::*;
 use ove_core::git::{collect_git_summary, compute_line_diff, read_git_head_file};
 use ove_core::{
-    CodeTab, DiffLine, DiffTab, GitDiffSummary, ProjectIndex, SearchIntent, SearchMatch, SplitAxis,
-    TabId, TabKind, TabManager, TelemetryTracker, WorkspaceLayoutState, classify_search_input,
-    fuzzy_search_files, language_from_path,
+    CodeTab, DiffLine, DiffTab, FileOpenResult, GitDiffSummary, LineEnding, ProjectIndex,
+    SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager, TelemetryTracker,
+    WorkspaceLayoutState, WorkspaceWatcher, classify_search_input, create_dir_in_workspace,
+    create_file_in_workspace, delete_in_workspace, fuzzy_search_files, language_from_path,
+    read_code_file, rename_in_workspace,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -89,6 +91,14 @@ pub enum RecentItem {
     File { rel_path: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileTreeAction {
+    NewFile,
+    NewFolder,
+    Rename { target: String },
+    ConfirmDelete { target: String },
+}
+
 pub struct LaunchConfig {
     pub workspace_root: PathBuf,
     pub open_url: Option<String>,
@@ -116,6 +126,9 @@ pub struct OveWorkbench {
     pub index_ready: bool,
     pub root_collapsed: bool,
     pub collapsed_dirs: HashSet<String>,
+    pub selected_tree_path: Option<String>,
+    pub file_action: Option<FileTreeAction>,
+    pub file_action_input: Entity<InputState>,
     pub recent_items: Vec<RecentItem>,
 
     // Git diff
@@ -138,9 +151,14 @@ pub struct OveWorkbench {
     // Telemetry & background workers
     pub telemetry: TelemetryTracker,
     pub last_status_notice: Option<String>,
+    workspace_watcher: Option<WorkspaceWatcher>,
     bg_index_slot: Arc<Mutex<Option<ProjectIndex>>>,
+    bg_index_inflight: Arc<std::sync::atomic::AtomicBool>,
     bg_git_slot: Arc<Mutex<Option<GitDiffSummary>>>,
     bg_git_inflight: Arc<std::sync::atomic::AtomicBool>,
+    pending_tree_refresh: bool,
+    pending_content_refresh: bool,
+    last_fs_event_tick: u64,
     root_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -213,6 +231,27 @@ impl OveWorkbench {
             }
         }
 
+        let file_action_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Path relative to workspace…")
+        });
+        subscriptions.push(cx.subscribe_in(
+            &file_action_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.submit_file_tree_action(window, cx);
+                }
+                InputEvent::Focus => {
+                    this.release_all_webview_focus(cx);
+                    this.set_focus_zone(FocusZone::Search);
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+
+        let workspace_watcher = WorkspaceWatcher::start(config.workspace_root.clone()).ok();
+
         let web_lifecycle = cx.new(|_| WebLifecycleCoordinator::new());
 
         let mut this = Self {
@@ -233,6 +272,9 @@ impl OveWorkbench {
             index_ready: false,
             root_collapsed: false,
             collapsed_dirs: HashSet::new(),
+            selected_tree_path: None,
+            file_action: None,
+            file_action_input,
             recent_items,
             git_summary: GitDiffSummary::default(),
             staged_diff_paths: HashSet::new(),
@@ -247,9 +289,14 @@ impl OveWorkbench {
             terminal_panes,
             telemetry,
             last_status_notice: None,
+            workspace_watcher,
             bg_index_slot: Arc::new(Mutex::new(None)),
+            bg_index_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bg_git_slot: Arc::new(Mutex::new(None)),
             bg_git_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending_tree_refresh: false,
+            pending_content_refresh: false,
+            last_fs_event_tick: 0,
             root_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -349,6 +396,7 @@ impl OveWorkbench {
             path: self.workspace_root.join(&scratch_rel),
             relative_path: scratch_rel,
             language: "rust".to_string(),
+            eol: LineEnding::Lf,
             dirty: false,
             disk_conflict: false,
             disk_snapshot: initial.clone(),
@@ -362,16 +410,43 @@ impl OveWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.selected_tree_path = Some(rel_path.to_string());
         let full_path = self.workspace_root.join(rel_path);
-        let content = std::fs::read_to_string(&full_path).unwrap_or_else(|err| {
-            format!("// Unable to read {rel_path}: {err}\n")
-        });
+        let (content, eol) = match read_code_file(&full_path) {
+            Ok(FileOpenResult::Text { content, eol }) => (content, eol),
+            Ok(FileOpenResult::Binary { size_bytes }) => {
+                self.last_status_notice = Some(format!(
+                    "Binary file cannot be edited: {rel_path} ({})",
+                    format_byte_size(size_bytes)
+                ));
+                cx.notify();
+                return;
+            }
+            Ok(FileOpenResult::TooLarge {
+                size_bytes,
+                limit_bytes,
+            }) => {
+                self.last_status_notice = Some(format!(
+                    "File too large: {rel_path} ({} > {} limit)",
+                    format_byte_size(size_bytes),
+                    format_byte_size(limit_bytes)
+                ));
+                cx.notify();
+                return;
+            }
+            Err(err) => {
+                self.last_status_notice = Some(format!("Unable to open {rel_path}: {err}"));
+                cx.notify();
+                return;
+            }
+        };
         let lang = language_from_path(rel_path).to_string();
 
         let (tab_id, newly_created) = self.tabs.open_code_tab(CodeTab {
             path: full_path,
             relative_path: rel_path.to_string(),
             language: lang.clone(),
+            eol,
             dirty: false,
             disk_conflict: false,
             disk_snapshot: content.clone(),
@@ -793,8 +868,330 @@ impl OveWorkbench {
     }
 
     pub fn toggle_dir(&mut self, rel: &str, cx: &mut Context<Self>) {
+        self.selected_tree_path = Some(rel.to_string());
         if !self.collapsed_dirs.remove(rel) {
             self.collapsed_dirs.insert(rel.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_workspace_index(&mut self, cx: &mut Context<Self>) {
+        self.spawn_background_index();
+        self.trigger_git_refresh(cx);
+        self.last_status_notice = Some("Workspace refreshed".to_string());
+        cx.notify();
+    }
+
+    pub fn prompt_open_workspace_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_all_webview_focus(cx);
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open project folder".into()),
+        });
+        let weak = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                if let Ok(Ok(Some(paths))) = receiver.await
+                    && let Some(dir) = paths.into_iter().next()
+                {
+                    let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+                    let _ = cx.update(|window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.switch_workspace(canonical, window, cx);
+                        });
+                    });
+                }
+            })
+            .detach();
+    }
+
+    pub fn switch_workspace(
+        &mut self,
+        new_root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !new_root.is_dir() || new_root == self.workspace_root {
+            return;
+        }
+
+        // Persist current layout and cleanly tear down workspace-scoped sessions.
+        let _ = self.layout_state.save(&self.layout_state_path);
+        self.workspace_watcher = None;
+        for pane in self.terminal_panes.values() {
+            pane.update(cx, |view, _| view.shutdown());
+        }
+        self.terminal_panes.clear();
+
+        let hosts: Vec<Entity<WebSurfaceHost>> = self.web_hosts.drain().map(|(_, h)| h).collect();
+        for host in hosts {
+            let (host_id, was_ready) = host.update(cx, |h, cx| (h.host_id(), h.dispose(cx)));
+            self.web_lifecycle
+                .update(cx, |coord, _| coord.retire_host(host_id, was_ready));
+        }
+        self.web_url_inputs.clear();
+        self.code_editors.clear();
+        self.diff_contents.clear();
+        self.tabs = TabManager::new();
+
+        self.workspace_root = new_root.clone();
+        self.layout_state_path = dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("ove")
+            .join(format!("layout-v2-{:x}.json", stable_hash(&new_root)));
+        self.layout_state = WorkspaceLayoutState::load_or_default(&self.layout_state_path);
+        self.next_terminal_id = self.layout_state.terminal_tree.max_pane_id() + 1;
+
+        self.project_index = ProjectIndex::default();
+        self.index_ready = false;
+        self.root_collapsed = false;
+        self.collapsed_dirs.clear();
+        self.selected_tree_path = None;
+        self.file_action = None;
+        self.search_intent = SearchIntent::Empty;
+        self.search_matches.clear();
+        self.search_input
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.git_summary = GitDiffSummary::default();
+        self.staged_diff_paths.clear();
+        self.recent_items.clear();
+        for candidate in ["Cargo.toml", "AGENTS.md", "README.md", "src/main.rs"] {
+            if new_root.join(candidate).is_file() {
+                self.recent_items.push(RecentItem::File {
+                    rel_path: candidate.to_string(),
+                });
+            }
+        }
+
+        // Respawn terminal panes rooted in the new project directory.
+        let pane_ids = self.layout_state.terminal_tree.pane_ids();
+        self.active_terminal_id = pane_ids.first().copied().unwrap_or(1);
+        for pane_id in pane_ids {
+            let root = new_root.clone();
+            let pane = cx.new(|cx| TerminalPaneView::new(pane_id, root, cx));
+            let sub = cx.subscribe_in(
+                &pane,
+                window,
+                |this, _, event: &TerminalPaneEvent, window, cx| {
+                    this.handle_terminal_event(event.clone(), window, cx);
+                },
+            );
+            self._subscriptions.push(sub);
+            self.terminal_panes.insert(pane_id, pane);
+        }
+
+        self.workspace_watcher = WorkspaceWatcher::start(new_root).ok();
+        self.pending_tree_refresh = false;
+        self.pending_content_refresh = false;
+        self.open_initial_code_tab(window, cx);
+        self.spawn_background_index();
+        self.trigger_git_refresh(cx);
+        self.last_status_notice = Some(format!("Opened {}", self.workspace_name()));
+        cx.notify();
+    }
+
+    fn selected_parent_dir_prefix(&self) -> String {
+        let Some(sel) = self.selected_tree_path.as_deref() else {
+            return String::new();
+        };
+        let is_dir = self
+            .project_index
+            .tree
+            .iter()
+            .find(|e| e.relative_path == sel)
+            .is_some_and(|e| e.is_dir);
+        if is_dir {
+            format!("{sel}/")
+        } else if let Some((parent, _)) = sel.rsplit_once('/') {
+            format!("{parent}/")
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn begin_new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_sidebar = true;
+        self.left_tab = LeftTab::Files;
+        self.root_collapsed = false;
+        let prefill = self.selected_parent_dir_prefix();
+        self.file_action = Some(FileTreeAction::NewFile);
+        self.file_action_input.update(cx, |s, cx| {
+            s.set_value(prefill, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn begin_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_sidebar = true;
+        self.left_tab = LeftTab::Files;
+        self.root_collapsed = false;
+        let prefill = self.selected_parent_dir_prefix();
+        self.file_action = Some(FileTreeAction::NewFolder);
+        self.file_action_input.update(cx, |s, cx| {
+            s.set_value(prefill, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn begin_rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self
+            .selected_tree_path
+            .clone()
+            .or_else(|| self.active_code_rel_path())
+        else {
+            return;
+        };
+        self.show_sidebar = true;
+        self.left_tab = LeftTab::Files;
+        self.file_action = Some(FileTreeAction::Rename {
+            target: target.clone(),
+        });
+        self.file_action_input.update(cx, |s, cx| {
+            s.set_value(target, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn begin_delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self
+            .selected_tree_path
+            .clone()
+            .or_else(|| self.active_code_rel_path())
+        else {
+            return;
+        };
+        self.file_action = Some(FileTreeAction::ConfirmDelete { target });
+        cx.notify();
+    }
+
+    pub fn cancel_file_tree_action(&mut self, cx: &mut Context<Self>) {
+        self.file_action = None;
+        cx.notify();
+    }
+
+    pub fn submit_file_tree_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.file_action.clone() else {
+            return;
+        };
+        let raw_val = self.file_action_input.read(cx).value().to_string();
+        match action {
+            FileTreeAction::NewFile => match create_file_in_workspace(&self.workspace_root, &raw_val) {
+                Ok(rel) => {
+                    self.file_action = None;
+                    self.selected_tree_path = Some(rel.clone());
+                    self.spawn_background_index();
+                    self.trigger_git_refresh(cx);
+                    self.open_file_by_rel_path(&rel, window, cx);
+                    self.last_status_notice = Some(format!("Created {rel}"));
+                }
+                Err(err) => {
+                    self.last_status_notice = Some(format!("Create file failed: {err}"));
+                }
+            },
+            FileTreeAction::NewFolder => {
+                match create_dir_in_workspace(&self.workspace_root, &raw_val) {
+                    Ok(rel) => {
+                        self.file_action = None;
+                        self.selected_tree_path = Some(rel.clone());
+                        self.spawn_background_index();
+                        self.last_status_notice = Some(format!("Created folder {rel}"));
+                    }
+                    Err(err) => {
+                        self.last_status_notice = Some(format!("Create folder failed: {err}"));
+                    }
+                }
+            }
+            FileTreeAction::Rename { target } => {
+                match rename_in_workspace(&self.workspace_root, &target, &raw_val) {
+                    Ok(new_rel) => {
+                        self.file_action = None;
+                        self.selected_tree_path = Some(new_rel.clone());
+                        // Update any open CodeTab referencing the renamed file or folder prefix.
+                        let prefix = format!("{target}/");
+                        let ids: Vec<TabId> = self.tabs.tabs().iter().map(|t| t.id).collect();
+                        for id in ids {
+                            if let Some(tab) = self.tabs.tab_mut(id)
+                                && let TabKind::Code(code) = &mut tab.kind
+                            {
+                                let updated_rel = if code.relative_path == target {
+                                    Some(new_rel.clone())
+                                } else if let Some(rest) = code.relative_path.strip_prefix(&prefix) {
+                                    Some(format!("{new_rel}/{rest}"))
+                                } else {
+                                    None
+                                };
+                                if let Some(next_rel) = updated_rel {
+                                    code.path = self.workspace_root.join(&next_rel);
+                                    code.language = language_from_path(&next_rel).to_string();
+                                    tab.title = next_rel
+                                        .rsplit('/')
+                                        .next()
+                                        .unwrap_or(&next_rel)
+                                        .to_string();
+                                    code.relative_path = next_rel;
+                                }
+                            }
+                        }
+                        self.spawn_background_index();
+                        self.trigger_git_refresh(cx);
+                        self.last_status_notice = Some(format!("Renamed to {new_rel}"));
+                    }
+                    Err(err) => {
+                        self.last_status_notice = Some(format!("Rename failed: {err}"));
+                    }
+                }
+            }
+            FileTreeAction::ConfirmDelete { .. } => {
+                self.confirm_delete_entry(window, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn confirm_delete_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(FileTreeAction::ConfirmDelete { target }) = self.file_action.take() else {
+            return;
+        };
+        match delete_in_workspace(&self.workspace_root, &target) {
+            Ok(rel) => {
+                if self.selected_tree_path.as_deref() == Some(rel.as_str()) {
+                    self.selected_tree_path = None;
+                }
+                let prefix = format!("{rel}/");
+                let to_close: Vec<TabId> = self
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .filter_map(|t| match &t.kind {
+                        TabKind::Code(c)
+                            if c.relative_path == rel || c.relative_path.starts_with(&prefix) =>
+                        {
+                            Some(t.id)
+                        }
+                        TabKind::Diff(d)
+                            if d.relative_path == rel || d.relative_path.starts_with(&prefix) =>
+                        {
+                            Some(t.id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for id in to_close {
+                    self.close_tab(id, window, cx);
+                }
+                self.spawn_background_index();
+                self.trigger_git_refresh(cx);
+                self.last_status_notice = Some(format!("Deleted {rel}"));
+            }
+            Err(err) => {
+                self.last_status_notice = Some(format!("Delete failed: {err}"));
+            }
         }
         cx.notify();
     }
@@ -999,13 +1396,21 @@ impl OveWorkbench {
     }
 
     fn spawn_background_index(&self) {
+        if self
+            .bg_index_inflight
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
         let root = self.workspace_root.clone();
         let slot = self.bg_index_slot.clone();
+        let inflight = self.bg_index_inflight.clone();
         std::thread::Builder::new()
             .name("ove-indexer".to_string())
             .spawn(move || {
                 let index = ProjectIndex::build(&root, 40_000);
                 *slot.lock() = Some(index);
+                inflight.store(false, std::sync::atomic::Ordering::Release);
             })
             .ok();
     }
@@ -1128,8 +1533,36 @@ impl OveWorkbench {
             }
         }
 
-        // 4. Every ~2.5s (150 ticks @ 16ms): refresh Git diff & check external disk modifications.
-        if tick_count % 150 == 0 {
+        // 4. Drain real-time OS filesystem watcher with ~190ms quiet debounce to coalesce bursts.
+        if let Some(watcher) = &self.workspace_watcher {
+            let mut saw_event = false;
+            if watcher.take_tree_dirty() {
+                self.pending_tree_refresh = true;
+                saw_event = true;
+            }
+            if watcher.take_content_dirty() {
+                self.pending_content_refresh = true;
+                saw_event = true;
+            }
+            if saw_event {
+                self.last_fs_event_tick = tick_count;
+            }
+        }
+
+        if (self.pending_tree_refresh || self.pending_content_refresh)
+            && tick_count.saturating_sub(self.last_fs_event_tick) >= 12
+        {
+            if self.pending_tree_refresh {
+                self.pending_tree_refresh = false;
+                self.spawn_background_index();
+            }
+            if self.pending_content_refresh {
+                self.pending_content_refresh = false;
+                self.trigger_git_refresh(cx);
+                self.check_external_disk_changes();
+            }
+        } else if tick_count % 625 == 0 {
+            // Low-frequency 10s fallback in case OS watcher misses an event or failed to start.
             self.trigger_git_refresh(cx);
             self.check_external_disk_changes();
         }
@@ -1176,6 +1609,7 @@ impl OveWorkbench {
     }
 
     fn shutdown_all_and_persist(&mut self, cx: &mut Context<Self>) {
+        self.workspace_watcher = None;
         let _ = self.layout_state.save(&self.layout_state_path);
         if self.dump_telemetry_path.is_some() {
             self.dump_telemetry_to_default_file(cx);
@@ -1328,8 +1762,9 @@ impl OveWorkbench {
                     .text_color(p.text)
                     .hover(|s| s.bg(p.hover))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.focus_search(window, cx);
+                        this.prompt_open_workspace_folder(window, cx);
                     }))
+                    .child(ove_icon(IconName::FolderOpen, 13., p.muted))
                     .child(ws_path)
                     .child(ove_icon(IconName::ChevronDown, 11., p.dim)),
             )
@@ -1666,6 +2101,16 @@ fn status_btn(id: &'static str, active: bool, p: OvePalette) -> Stateful<Div> {
         .gap(px(5.))
         .text_color(if active { p.accent2 } else { p.muted })
         .hover(move |s| s.bg(p.hover).text_color(p.text))
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn capitalize(s: &str) -> String {

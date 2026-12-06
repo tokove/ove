@@ -8,7 +8,7 @@ use gpui_kit::*;
 use ove_core::{FileChangeKind, FileEntry, GitDiffSummary, SearchIntent, SearchMatch};
 
 use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_icon};
-use crate::workbench::{LeftTab, OveWorkbench, RecentItem};
+use crate::workbench::{FileTreeAction, LeftTab, OveWorkbench, RecentItem};
 
 pub fn render_left_sidebar(
     wb: &OveWorkbench,
@@ -29,7 +29,7 @@ pub fn render_left_sidebar(
         // 32px segmented switcher (Files | Diff [N] | Search)
         .child(render_segmented_bar(left_tab, diff.files.len(), p, cx))
         .child(match left_tab {
-            LeftTab::Files => render_files_panel(wb, p, cx).into_any_element(),
+            LeftTab::Files => render_files_panel(wb, window, p, cx).into_any_element(),
             LeftTab::Diff => render_diff_panel(wb, &diff, p, cx).into_any_element(),
             LeftTab::Search => render_search_panel(wb, window, p, cx).into_any_element(),
         })
@@ -157,11 +157,16 @@ fn seg_button(
 
 fn render_files_panel(
     wb: &OveWorkbench,
+    window: &mut Window,
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
     let active_path = wb.active_code_rel_path();
+    let selected_path = wb.selected_tree_path.as_deref().or(active_path.as_deref());
+    let has_selection = selected_path.is_some();
     let root_name = wb.workspace_name();
+    let file_action = wb.file_action.clone();
+    let action_focused = wb.file_action_input.read(cx).focus_handle(cx).is_focused(window);
     let status_map: HashMap<&str, FileChangeKind> = wb
         .git_summary
         .files
@@ -186,13 +191,13 @@ fn render_files_panel(
         .pb(px(8.))
         .flex()
         .flex_col()
-        // Root workspace row (`depth = 0`, bold 600, collapsible like subfolders)
+        // Root workspace row (`depth = 0`, bold 600, collapsible + compact CRUD actions)
         .child(
             div()
                 .id("tree-root-row")
-                .h(px(22.))
+                .h(px(24.))
                 .pl(px(6.))
-                .pr(px(8.))
+                .pr(px(4.))
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -226,11 +231,60 @@ fn render_files_panel(
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .font_weight(FontWeight::SEMIBOLD)
                         .truncate()
                         .child(root_name),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(1.))
+                        .child(
+                            tree_action_btn("tree-act-new-file", IconName::FilePlus, p.muted, p)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.begin_new_file(window, cx);
+                                })),
+                        )
+                        .child(
+                            tree_action_btn("tree-act-new-dir", IconName::FolderPlus, p.muted, p)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.begin_new_folder(window, cx);
+                                })),
+                        )
+                        .when(has_selection, |row| {
+                            row.child(
+                                tree_action_btn("tree-act-rename", IconName::Pencil, p.muted, p)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.begin_rename_selected(window, cx);
+                                    })),
+                            )
+                            .child(
+                                tree_action_btn("tree-act-delete", IconName::X, p.muted, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.begin_delete_selected(cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            tree_action_btn("tree-act-refresh", IconName::RefreshCw, p.muted, p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.refresh_workspace_index(cx);
+                                })),
+                        ),
                 ),
         )
+        // Inline create / rename / delete confirmation bar
+        .when_some(file_action, |col, action| {
+            col.child(render_file_action_bar(wb, action, action_focused, p, cx))
+        })
         .when(!wb.root_collapsed && !wb.index_ready && visible_entries.is_empty(), |col| {
             col.child(
                 div()
@@ -246,7 +300,7 @@ fn render_files_panel(
             let rel = entry.relative_path.clone();
             let is_dir = entry.is_dir;
             let is_collapsed = is_dir && wb.collapsed_dirs.contains(&rel);
-            let is_selected = !is_dir && active_path.as_deref() == Some(rel.as_str());
+            let is_selected = selected_path == Some(rel.as_str());
             let depth = entry.depth + 1;
             let file_status = (!is_dir).then(|| status_map.get(rel.as_str()).copied()).flatten();
             let folder_dot = is_dir.then(|| dir_dots.get(&rel).copied()).flatten();
@@ -996,6 +1050,149 @@ fn render_recent_list(
                     }
                 })),
         )
+}
+
+fn tree_action_btn(
+    id: &'static str,
+    icon: IconName,
+    color: Hsla,
+    p: OvePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(19.))
+        .h(px(19.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(p.sel))
+        .child(ove_icon(icon, 11.5, color))
+}
+
+fn render_file_action_bar(
+    wb: &OveWorkbench,
+    action: FileTreeAction,
+    focused: bool,
+    p: OvePalette,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    match action {
+        FileTreeAction::ConfirmDelete { target } => div()
+            .mx(px(8.))
+            .my(px(4.))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .bg(rgb(0xF8EFE0))
+            .border_1()
+            .border_color(p.red)
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.text)
+                    .truncate()
+                    .child(format!("Delete {target}?")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("file-del-confirm")
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .bg(p.red)
+                            .text_size(px(11.5))
+                            .text_color(rgb(0xFFFFFF))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_delete_entry(window, cx);
+                            }))
+                            .child("Delete"),
+                    )
+                    .child(
+                        div()
+                            .id("file-del-cancel")
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(p.border2)
+                            .text_size(px(11.5))
+                            .text_color(p.muted)
+                            .hover(|s| s.bg(p.hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_file_tree_action(cx);
+                            }))
+                            .child("Cancel"),
+                    ),
+            )
+            .into_any_element(),
+        FileTreeAction::NewFile | FileTreeAction::NewFolder | FileTreeAction::Rename { .. } => {
+            let label = match action {
+                FileTreeAction::NewFile => "New file",
+                FileTreeAction::NewFolder => "New folder",
+                FileTreeAction::Rename { .. } => "Rename",
+                FileTreeAction::ConfirmDelete { .. } => "",
+            };
+            div()
+                .mx(px(8.))
+                .my(px(4.))
+                .px(px(7.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(p.bg)
+                .border_1()
+                .border_color(if focused { p.accent_ring } else { p.border2 })
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(10.5))
+                        .text_color(p.muted)
+                        .child(label)
+                        .child(
+                            div()
+                                .id("file-act-cancel")
+                                .cursor_pointer()
+                                .px(px(4.))
+                                .rounded(px(3.))
+                                .hover(|s| s.bg(p.hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_file_tree_action(cx);
+                                }))
+                                .child("Cancel"),
+                        ),
+                )
+                .child(
+                    div()
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&wb.file_action_input).appearance(false).bordered(false)),
+                        ),
+                )
+                .into_any_element()
+        }
+    }
 }
 
 fn has_collapsed_ancestor(rel_path: &str, collapsed: &HashSet<String>) -> bool {
