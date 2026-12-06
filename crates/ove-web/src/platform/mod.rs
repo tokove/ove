@@ -24,12 +24,13 @@ pub mod windows {
         WebContext::new(Some(dir))
     }
 
-    /// Applies Windows-specific WebView2 defaults (warm-paper `#FAF9F5` background).
+    /// Applies Windows-specific WebView2 defaults (warm-paper `#FAF9F5` background & native Ctrl+wheel zoom).
     pub fn configure_builder<'a>(builder: WebViewBuilder<'a>) -> WebViewBuilder<'a> {
         builder
             .with_background_color((0xFA, 0xF9, 0xF5, 0xFF))
             .with_theme(wry::Theme::Light)
             .with_browser_accelerator_keys(true)
+            .with_hotkeys_zoom(true)
     }
 }
 
@@ -48,6 +49,8 @@ pub mod native {
     }
 
     pub fn configure_builder<'a>(builder: WebViewBuilder<'a>) -> WebViewBuilder<'a> {
-        builder.with_background_color((0xFA, 0xF9, 0xF5, 0xFF))
+        builder
+            .with_background_color((0xFA, 0xF9, 0xF5, 0xFF))
+            .with_hotkeys_zoom(true)
     }
 }

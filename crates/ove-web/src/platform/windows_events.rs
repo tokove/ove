@@ -2,7 +2,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS
 use webview2_com::{
     DocumentTitleChangedEventHandler, HistoryChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, SourceChangedEventHandler, take_pwstr,
+    NewWindowRequestedEventHandler, SourceChangedEventHandler, ZoomFactorChangedEventHandler,
+    take_pwstr,
 };
 use windows_core::{BOOL, PWSTR};
 use wry::WebViewExtWindows as _;
@@ -19,6 +20,7 @@ pub struct NativeEventSubscriptions {
     history_changed: Option<i64>,
     document_title_changed: Option<i64>,
     new_window_requested: Option<i64>,
+    zoom_factor_changed: Option<i64>,
 }
 
 impl NativeEventSubscriptions {
@@ -31,15 +33,17 @@ impl NativeEventSubscriptions {
     /// drains on its 16ms UI tick.
     pub fn attach(raw_webview: &wry::WebView, nav: SharedNavState) -> Self {
         let wv = raw_webview.webview();
+        let controller = raw_webview.controller();
         let mut subs = Self::default();
 
-        // Keep DevTools enabled even in Release builds so developers can inspect embedded pages.
+        // Keep DevTools and native Ctrl+wheel/hotkey zoom enabled even in Release builds.
         if let Ok(settings) = unsafe { wv.Settings() } {
             let _ = unsafe { settings.SetAreDevToolsEnabled(true) };
+            let _ = unsafe { settings.SetIsZoomControlEnabled(true) };
         }
 
-        // Sync initial URL / history / title right away.
-        sync_initial_state(&wv, &nav);
+        // Sync initial URL / history / title / zoom right away.
+        sync_initial_state(&wv, &controller, &nav);
 
         let nav_start = nav.clone();
         let mut token: i64 = 0;
@@ -115,7 +119,7 @@ impl NativeEventSubscriptions {
             subs.document_title_changed = Some(token);
         }
 
-        let nav_new_win = nav;
+        let nav_new_win = nav.clone();
         let mut token: i64 = 0;
         let new_win_handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
             if let Some(a) = args {
@@ -134,12 +138,25 @@ impl NativeEventSubscriptions {
             subs.new_window_requested = Some(token);
         }
 
+        let nav_zoom = nav;
+        let mut token: i64 = 0;
+        let zoom_handler = ZoomFactorChangedEventHandler::create(Box::new(move |ctrl, _| {
+            if let Some(c) = ctrl {
+                sync_zoom_factor(&c, &nav_zoom);
+            }
+            Ok(())
+        }));
+        if unsafe { controller.add_ZoomFactorChanged(&zoom_handler, &mut token) }.is_ok() {
+            subs.zoom_factor_changed = Some(token);
+        }
+
         subs
     }
 
-    /// Unregisters all `ICoreWebView2` COM callbacks prior to closing/dropping the WebView2.
+    /// Unregisters all `ICoreWebView2` / `ICoreWebView2Controller` COM callbacks prior to closing/dropping the WebView2.
     pub fn detach(&mut self, raw_webview: &wry::WebView) {
         let wv = raw_webview.webview();
+        let controller = raw_webview.controller();
         if let Some(tok) = self.navigation_starting.take() {
             let _ = unsafe { wv.remove_NavigationStarting(tok) };
         }
@@ -157,6 +174,9 @@ impl NativeEventSubscriptions {
         }
         if let Some(tok) = self.new_window_requested.take() {
             let _ = unsafe { wv.remove_NewWindowRequested(tok) };
+        }
+        if let Some(tok) = self.zoom_factor_changed.take() {
+            let _ = unsafe { controller.remove_ZoomFactorChanged(tok) };
         }
     }
 }
@@ -191,11 +211,23 @@ pub fn reload(raw_webview: &wry::WebView) -> bool {
 
 fn sync_initial_state(
     wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
     nav: &SharedNavState,
 ) {
     sync_source(wv, nav);
     sync_history(wv, nav);
     sync_title(wv, nav);
+    sync_zoom_factor(controller, nav);
+}
+
+fn sync_zoom_factor(
+    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+    nav: &SharedNavState,
+) {
+    let mut factor: f64 = 1.0;
+    if unsafe { controller.ZoomFactor(&mut factor) }.is_ok() {
+        nav.on_zoom_factor_changed(factor);
+    }
 }
 
 fn sync_source(

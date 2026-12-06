@@ -29,7 +29,20 @@ pub struct WebNavSnapshot {
     pub can_go_forward: bool,
 }
 
-const ZOOM_STEPS: &[u16] = &[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250];
+const ZOOM_MIN_PERCENT: u16 = 25;
+const ZOOM_MAX_PERCENT: u16 = 500;
+const ZOOM_STEPS: &[u16] = &[
+    25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500,
+];
+
+/// Converts a raw WebView2 `ZoomFactor` (`1.0` == `100%`) into a rounded, clamped percentage.
+pub fn zoom_factor_to_percent(factor: f64) -> Option<u16> {
+    if !factor.is_finite() || factor <= 0.0 {
+        return None;
+    }
+    let pct = (factor * 100.0).round();
+    Some((pct as u16).clamp(ZOOM_MIN_PERCENT, ZOOM_MAX_PERCENT))
+}
 
 /// Computes the next Chromium-style zoom stop (`delta > 0` zooms in, `delta < 0` zooms out).
 pub fn next_zoom_percent(current: u16, delta: i8) -> u16 {
@@ -38,16 +51,16 @@ pub fn next_zoom_percent(current: u16, delta: i8) -> u16 {
             .iter()
             .copied()
             .find(|&step| step > current)
-            .unwrap_or(*ZOOM_STEPS.last().unwrap_or(&250))
+            .unwrap_or(*ZOOM_STEPS.last().unwrap_or(&ZOOM_MAX_PERCENT))
     } else if delta < 0 {
         ZOOM_STEPS
             .iter()
             .rev()
             .copied()
             .find(|&step| step < current)
-            .unwrap_or(*ZOOM_STEPS.first().unwrap_or(&50))
+            .unwrap_or(*ZOOM_STEPS.first().unwrap_or(&ZOOM_MIN_PERCENT))
     } else {
-        current.clamp(50, 250)
+        current.clamp(ZOOM_MIN_PERCENT, ZOOM_MAX_PERCENT)
     }
 }
 
@@ -161,12 +174,18 @@ impl SharedNavState {
     }
 
     pub fn set_zoom_percent(&self, percent: u16) {
-        let clamped = percent.clamp(50, 250);
+        let clamped = percent.clamp(ZOOM_MIN_PERCENT, ZOOM_MAX_PERCENT);
         let mut guard = self.inner.lock();
         if guard.zoom_percent != clamped {
             guard.zoom_percent = clamped;
             drop(guard);
             self.mark_dirty();
+        }
+    }
+
+    pub fn on_zoom_factor_changed(&self, factor: f64) {
+        if let Some(percent) = zoom_factor_to_percent(factor) {
+            self.set_zoom_percent(percent);
         }
     }
 
@@ -612,7 +631,7 @@ impl WebSurfaceHost {
     }
 
     pub fn set_zoom_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
-        let clamped = percent.clamp(50, 250);
+        let clamped = percent.clamp(ZOOM_MIN_PERCENT, ZOOM_MAX_PERCENT);
         self.nav.set_zoom_percent(clamped);
         #[cfg(any(
             target_os = "windows",
@@ -1036,7 +1055,7 @@ impl Render for WebSurfaceHost {
 
 #[cfg(test)]
 mod tests {
-    use super::{SharedNavState, next_zoom_percent, web_error_status_label};
+    use super::{SharedNavState, next_zoom_percent, web_error_status_label, zoom_factor_to_percent};
 
     #[::core::prelude::v1::test]
     fn nav_state_tracks_spa_source_history_loading_and_dirty_flag() {
@@ -1133,8 +1152,34 @@ mod tests {
     fn zoom_stops_step_and_clamp_cleanly() {
         assert_eq!(next_zoom_percent(100, 1), 110);
         assert_eq!(next_zoom_percent(110, 1), 125);
-        assert_eq!(next_zoom_percent(250, 1), 250);
+        assert_eq!(next_zoom_percent(500, 1), 500);
         assert_eq!(next_zoom_percent(100, -1), 90);
-        assert_eq!(next_zoom_percent(50, -1), 50);
+        assert_eq!(next_zoom_percent(25, -1), 25);
+    }
+
+    #[::core::prelude::v1::test]
+    fn zoom_factor_changed_syncs_live_percent_and_marks_dirty() {
+        assert_eq!(zoom_factor_to_percent(1.1000001), Some(110));
+        assert_eq!(zoom_factor_to_percent(1.0), Some(100));
+        assert_eq!(zoom_factor_to_percent(0.25), Some(25));
+        assert_eq!(zoom_factor_to_percent(6.0), Some(500));
+        assert_eq!(zoom_factor_to_percent(0.0), None);
+        assert_eq!(zoom_factor_to_percent(f64::NAN), None);
+
+        let state = SharedNavState::new("http://localhost:3000/".to_string());
+        assert!(!state.take_dirty());
+
+        // Native Ctrl+wheel zoom updates SharedNavState and flags UI refresh.
+        state.on_zoom_factor_changed(1.25);
+        assert!(state.take_dirty());
+        assert_eq!(state.snapshot().zoom_percent, 125);
+
+        // Next menu zoom-in steps cleanly from the live gesture zoom (125 -> 150).
+        assert_eq!(next_zoom_percent(state.snapshot().zoom_percent, 1), 150);
+
+        // Resetting to 1.0 returns to 100%.
+        state.on_zoom_factor_changed(1.0);
+        assert!(state.take_dirty());
+        assert_eq!(state.snapshot().zoom_percent, 100);
     }
 }
