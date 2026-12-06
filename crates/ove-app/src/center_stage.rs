@@ -4,7 +4,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ove_core::{DiffLineKind, DiffSourceKind, SplitAxis, Tab, TabKind};
+use ove_core::{DiffLineKind, DiffSourceKind, Tab, TabKind};
 
 use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_icon};
 use crate::workbench::OveWorkbench;
@@ -145,7 +145,7 @@ pub fn render_center_stage(
                 }
                 TabKind::Diff(diff) => render_diff_view(wb, tab.id, diff, cx).into_any_element(),
             },
-            None => render_empty_stage(p, cx).into_any_element(),
+            None => render_empty_stage(p).into_any_element(),
         })
 }
 
@@ -285,34 +285,6 @@ fn render_unified_tab_bar(
                                 .child(ove_icon(IconName::X, 11., p.dim)),
                         )
                 })),
-        )
-        // Tab-bar tools pinned cleanly on the right so overflowing tabs never overlap buttons
-        .child(
-            div()
-                .h_full()
-                .pr(px(6.))
-                .pl(px(5.))
-                .flex_none()
-                .bg(p.panel)
-                .border_l_1()
-                .border_color(p.border)
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .child(
-                    bar_icon_btn("tool-open-search", IconName::Plus, p).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.focus_search(window, cx);
-                        },
-                    )),
-                )
-                .child(
-                    bar_icon_btn("tool-split-right", IconName::Columns2, p).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.split_active_terminal(SplitAxis::Horizontal, window, cx);
-                        },
-                    )),
-                ),
         )
 }
 
@@ -746,15 +718,6 @@ fn render_web_view(
                         }),
                     ),
                 )
-                .when(show_secondary_tools, |bar| {
-                    bar.child(
-                        bar_icon_btn(("web-focus-editor", tab_id), IconName::Code, p).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.focus_first_code_tab(window, cx);
-                            }),
-                        ),
-                    )
-                })
                 .child(
                     bar_icon_btn(("web-open-ext", tab_id), IconName::ExternalLink, p).on_click(
                         cx.listener(move |_this, _, _, cx| {
@@ -996,7 +959,7 @@ fn conflict_btn(
         .child(label)
 }
 
-fn render_empty_stage(p: OvePalette, cx: &mut Context<OveWorkbench>) -> impl IntoElement {
+fn render_empty_stage(p: OvePalette) -> impl IntoElement {
     div()
         .flex_1()
         .bg(p.bg)
@@ -1004,7 +967,7 @@ fn render_empty_stage(p: OvePalette, cx: &mut Context<OveWorkbench>) -> impl Int
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(12.))
+        .gap(px(10.))
         .child(
             div()
                 .font_family("EB Garamond")
@@ -1017,26 +980,5 @@ fn render_empty_stage(p: OvePalette, cx: &mut Context<OveWorkbench>) -> impl Int
                 .text_size(px(12.5))
                 .text_color(p.muted)
                 .child("Open a file from Files, or press Ctrl+P to search files or enter a URL"),
-        )
-        .child(
-            div()
-                .id("empty-open-search")
-                .h(px(30.))
-                .px(px(14.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .bg(p.accent)
-                .hover(|s| s.bg(p.accent2))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0xFFFFFF))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.focus_search(window, cx);
-                }))
-                .child(ove_icon(IconName::Search, 13., rgb(0xFFFFFF).into()))
-                .child("Search files or URL"),
         )
 }

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{EditorState, InputEvent, InputState, Position, TextareaState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ove_core::git::{
@@ -1202,18 +1203,6 @@ impl OveWorkbench {
             self.activate_tab(next_id, window, cx);
         } else {
             cx.notify();
-        }
-    }
-
-    pub fn focus_first_code_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let code_id = self
-            .tabs
-            .tabs()
-            .iter()
-            .find(|t| matches!(t.kind, TabKind::Code(_)))
-            .map(|t| t.id);
-        if let Some(id) = code_id {
-            self.activate_tab(id, window, cx);
         }
     }
 
@@ -2468,10 +2457,16 @@ impl OveWorkbench {
                     .text_color(p.wordmark)
                     .child("ove"),
             )
-            // Menu icon button
-            .child(
+            // Single sidebar toggle button with tooltip
+            .child({
+                let sidebar_visible = self.show_sidebar;
+                let tip = if sidebar_visible {
+                    "隐藏侧栏"
+                } else {
+                    "显示侧栏"
+                };
                 div()
-                    .id("title-menu-btn")
+                    .id("title-sidebar-btn")
                     .h(px(24.))
                     .px(px(7.))
                     .rounded(px(5.))
@@ -2479,12 +2474,17 @@ impl OveWorkbench {
                     .flex()
                     .items_center()
                     .hover(|s| s.bg(p.hover))
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_sidebar = !this.show_sidebar;
                         cx.notify();
                     }))
-                    .child(ove_icon(IconName::Menu, 14., p.muted)),
-            )
+                    .child(ove_icon(
+                        IconName::PanelLeft,
+                        14.,
+                        if sidebar_visible { p.accent2 } else { p.muted },
+                    ))
+            })
             // Workspace path pill
             .child(
                 div()
@@ -2621,12 +2621,12 @@ impl OveWorkbench {
             .flex_col()
             .overflow_hidden()
             .bg(p.bg)
-            // Terminal dock header: `>_ Terminal [count]` + tmux-style split right / split down controls
+            // Terminal dock header: `>_ Terminal [count]` (splits live in each pane's `⋯` menu & shortcuts)
             .child(
                 div()
                     .h(px(32.))
                     .pl(px(10.))
-                    .pr(px(6.))
+                    .pr(px(8.))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -2653,30 +2653,6 @@ impl OveWorkbench {
                                     .text_color(p.muted)
                                     .child(format!("{pane_count}")),
                             ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .child(
-                                term_bar_btn("term-bar-split-h", IconName::Columns2, p).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.split_active_terminal(
-                                            SplitAxis::Horizontal,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                ),
-                            )
-                            .child(
-                                term_bar_btn("term-bar-split-v", IconName::Rows2, p).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.split_active_terminal(SplitAxis::Vertical, window, cx);
-                                    }),
-                                ),
-                            ),
                     ),
             )
             // Resizable terminal split panes
@@ -2700,13 +2676,6 @@ impl OveWorkbench {
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let branch = self
-            .git_summary
-            .branch
-            .clone()
-            .unwrap_or_else(|| "main".to_string());
-        let changed = self.git_summary.files.len();
-        let is_git_repo = self.git_summary.is_git_repo;
         let status_notice = self.last_status_notice.clone();
 
         let (ctx_primary, ctx_lang, ctx_eol) = match self.tabs.active_tab() {
@@ -2758,7 +2727,7 @@ impl OveWorkbench {
             None => ("Ready".to_string(), "Plain".to_string(), None),
         };
 
-        // Status bar: 26px height, left git/notice summary & right contextual readout
+        // Status bar: 26px height, left notice & right contextual readout
         div()
             .h(px(26.))
             .px(px(6.))
@@ -2771,43 +2740,6 @@ impl OveWorkbench {
             .border_color(p.border)
             .text_size(px(11.5))
             .text_color(p.muted)
-            .child(
-                status_btn("sb-sidebar", self.show_sidebar, p)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_sidebar = !this.show_sidebar;
-                        cx.notify();
-                    }))
-                    .child(ove_icon(
-                        IconName::PanelLeft,
-                        13.,
-                        if self.show_sidebar { p.accent2 } else { p.muted },
-                    )),
-            )
-            .when(is_git_repo, |bar| {
-                bar.child(
-                    status_btn("sb-branch", self.show_branch_picker, p)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_branch_picker(cx);
-                        }))
-                        .child(ove_icon(IconName::GitBranch, 13., p.muted))
-                        .child(branch),
-                )
-                .child(
-                    status_btn("sb-diff-count", false, p)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_sidebar = true;
-                            this.left_tab = LeftTab::Diff;
-                            this.trigger_git_refresh(cx);
-                            cx.notify();
-                        }))
-                        .child(ove_icon(
-                            IconName::GitPullRequest,
-                            12.5,
-                            if changed > 0 { p.amber } else { p.dim },
-                        ))
-                        .child(format!("{changed}")),
-                )
-            })
             .when_some(status_notice, |bar, msg| {
                 let is_err = msg.contains("failed")
                     || msg.contains("Failed")
@@ -2950,20 +2882,6 @@ impl Render for OveWorkbench {
             // 3. Quiet 26px Status Bar
             .child(self.render_status_bar(cx))
     }
-}
-
-fn term_bar_btn(id: &'static str, icon: IconName, p: OvePalette) -> Stateful<Div> {
-    div()
-        .id(id)
-        .w(px(24.))
-        .h(px(24.))
-        .rounded(px(5.))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .hover(move |s| s.bg(p.hover))
-        .child(ove_icon(icon, 14., p.muted))
 }
 
 fn status_btn(id: &'static str, active: bool, p: OvePalette) -> Stateful<Div> {
