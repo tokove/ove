@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui_kit::assets::IconName;
@@ -566,11 +567,13 @@ fn compact_cwd(path: &PathBuf) -> String {
 }
 
 /// Recursively renders the terminal split tree using GPUI Kit's `h_resizable` / `v_resizable`
-/// with crisp 1px dividers.
+/// with crisp 1px dividers, applying and persisting each split node's ratio.
 pub fn render_terminal_split_tree(
     node: &TerminalLayoutNode,
     panes: &HashMap<u64, Entity<TerminalPaneView>>,
     path_tag: String,
+    path: Vec<bool>,
+    on_ratio_change: Arc<dyn Fn(&[bool], f32, &mut App)>,
 ) -> AnyElement {
     match node {
         TerminalLayoutNode::Leaf { pane_id } => {
@@ -582,21 +585,62 @@ pub fn render_terminal_split_tree(
         }
         TerminalLayoutNode::Split {
             axis,
+            ratio,
             first,
             second,
-            ..
         } => {
-            let left_el = render_terminal_split_tree(first, panes, format!("{path_tag}-0"));
-            let right_el = render_terminal_split_tree(second, panes, format!("{path_tag}-1"));
+            let mut left_path = path.clone();
+            left_path.push(false);
+            let mut right_path = path.clone();
+            right_path.push(true);
 
+            let left_el = render_terminal_split_tree(
+                first,
+                panes,
+                format!("{path_tag}-0"),
+                left_path,
+                on_ratio_change.clone(),
+            );
+            let right_el = render_terminal_split_tree(
+                second,
+                panes,
+                format!("{path_tag}-1"),
+                right_path,
+                on_ratio_change.clone(),
+            );
+
+            let r = ratio.clamp(0.15, 0.85);
             let group = match axis {
                 SplitAxis::Horizontal => h_resizable(SharedString::from(format!("term-h-{path_tag}"))),
                 SplitAxis::Vertical => v_resizable(SharedString::from(format!("term-v-{path_tag}"))),
             };
 
+            let path_for_cb = path;
+            let cb = on_ratio_change;
             group
-                .child(resizable_panel().size_range(px(80.)..px(2000.)).child(left_el))
-                .child(resizable_panel().size_range(px(80.)..px(2000.)).child(right_el))
+                .on_resize(move |state, _window, cx| {
+                    let sizes = state.read(cx).sizes();
+                    if sizes.len() >= 2 {
+                        let s0 = f32::from(sizes[0]);
+                        let s1 = f32::from(sizes[1]);
+                        let total = s0 + s1;
+                        if total > 1.0 {
+                            cb(&path_for_cb, s0 / total, cx);
+                        }
+                    }
+                })
+                .child(
+                    resizable_panel()
+                        .size(px(r * 1000.))
+                        .size_range(px(80.)..px(2000.))
+                        .child(left_el),
+                )
+                .child(
+                    resizable_panel()
+                        .size(px((1.0 - r) * 1000.))
+                        .size_range(px(80.)..px(2000.))
+                        .child(right_el),
+                )
                 .into_any_element()
         }
     }

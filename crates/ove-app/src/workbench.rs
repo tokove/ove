@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{EditorState, InputEvent, InputState, Position, TextareaState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ove_core::git::{
     collect_git_summary, compute_hunk_diff, git_checkout_branch, git_commit, git_stage_all,
@@ -13,7 +14,7 @@ use ove_core::git::{
 };
 use ove_core::{
     CodeTab, DiffLine, DiffSourceKind, DiffTab, DiskSyncAction, FileOpenResult, GitDiffSummary,
-    LineEnding, ProjectIndex, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
+    ProjectIndex, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
     TelemetryTracker, TextSearchMatch, WorkspaceLayoutState, WorkspaceWatcher,
     classify_search_input, create_dir_in_workspace, create_file_in_workspace, delete_in_workspace,
     fuzzy_search_files, language_from_path, parse_file_line_query, read_code_file,
@@ -156,15 +157,21 @@ pub struct OveWorkbench {
     pub web_hosts: HashMap<TabId, Entity<WebSurfaceHost>>,
     pub web_url_inputs: HashMap<TabId, Entity<InputState>>,
     pub diff_contents: HashMap<TabId, Vec<DiffLine>>,
+    pub pending_close_dirty_tab: Option<TabId>,
+    pub pending_close_window_dirty: bool,
+    tab_subscriptions: HashMap<TabId, Subscription>,
 
     // Right integrated terminals
     pub layout_state: WorkspaceLayoutState,
     pub next_terminal_id: u64,
     pub terminal_panes: HashMap<u64, Entity<TerminalPaneView>>,
+    terminal_subscriptions: HashMap<u64, Subscription>,
 
     // Telemetry & background workers
     pub telemetry: TelemetryTracker,
     pub last_status_notice: Option<String>,
+    status_notice_tick: u64,
+    current_tick: u64,
     workspace_watcher: Option<WorkspaceWatcher>,
     bg_index_slot: Arc<Mutex<Option<ProjectIndex>>>,
     bg_index_inflight: Arc<std::sync::atomic::AtomicBool>,
@@ -221,20 +228,22 @@ impl OveWorkbench {
             },
         ));
 
-        // Spawn real terminal sessions for every leaf in the restored/default dual split layout
+        // Spawn real terminal sessions for every leaf in the restored/default split layout
         let mut terminal_panes = HashMap::new();
+        let mut terminal_subscriptions = HashMap::new();
         let pane_ids = layout_state.terminal_tree.pane_ids();
         let active_terminal_id = pane_ids.first().copied().unwrap_or(1);
         for pane_id in pane_ids {
             let root = config.workspace_root.clone();
             let pane = cx.new(|cx| TerminalPaneView::new(pane_id, root, cx));
-            subscriptions.push(cx.subscribe_in(
+            let sub = cx.subscribe_in(
                 &pane,
                 window,
                 |this, _, event: &TerminalPaneEvent, window, cx| {
                     this.handle_terminal_event(event.clone(), window, cx);
                 },
-            ));
+            );
+            terminal_subscriptions.insert(pane_id, sub);
             terminal_panes.insert(pane_id, pane);
         }
 
@@ -321,11 +330,17 @@ impl OveWorkbench {
             web_hosts: HashMap::new(),
             web_url_inputs: HashMap::new(),
             diff_contents: HashMap::new(),
+            pending_close_dirty_tab: None,
+            pending_close_window_dirty: false,
+            tab_subscriptions: HashMap::new(),
             layout_state,
             next_terminal_id,
             terminal_panes,
+            terminal_subscriptions,
             telemetry,
             last_status_notice: None,
+            status_notice_tick: 0,
+            current_tick: 0,
             workspace_watcher,
             bg_index_slot: Arc::new(Mutex::new(None)),
             bg_index_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -365,13 +380,21 @@ impl OveWorkbench {
         // 3. Start coalesced 16ms (~60Hz) terminal + web nav + background sync timer.
         this.start_coalesced_sync_loop(window, cx);
 
-        // 4. Register clean shutdown hook: persist split layout & terminate all terminals on exit.
+        // 4. Register clean shutdown hook: warn on unsaved files, otherwise persist & tear down.
         let entity_for_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
-            let _ = entity_for_close.update(cx, |wb, cx| {
-                wb.shutdown_all_and_persist(cx);
-            });
-            true
+            entity_for_close
+                .update(cx, |wb, cx| {
+                    if wb.has_dirty_tabs() && !wb.pending_close_window_dirty {
+                        wb.pending_close_window_dirty = true;
+                        wb.pending_close_dirty_tab = None;
+                        cx.notify();
+                        return false;
+                    }
+                    wb.shutdown_all_and_persist(cx);
+                    true
+                })
+                .unwrap_or(true)
         });
 
         this
@@ -417,9 +440,10 @@ impl OveWorkbench {
         let candidates = [
             "crates/ove-app/src/main.rs",
             "src/main.rs",
-            "AGENTS.md",
-            "Cargo.toml",
             "README.md",
+            "Cargo.toml",
+            "package.json",
+            "AGENTS.md",
         ];
         for rel in candidates {
             if self.workspace_root.join(rel).is_file() {
@@ -427,20 +451,6 @@ impl OveWorkbench {
                 return;
             }
         }
-
-        // Empty directory fallback: create an immediately editable scratch buffer.
-        let scratch_rel = "untitled.rs".to_string();
-        let initial = "// ove — start typing immediately\nfn main() {\n    println!(\"hello ove\");\n}\n".to_string();
-        let (tab_id, _) = self.tabs.open_code_tab(CodeTab {
-            path: self.workspace_root.join(&scratch_rel),
-            relative_path: scratch_rel,
-            language: "rust".to_string(),
-            eol: LineEnding::Lf,
-            dirty: false,
-            disk_conflict: false,
-            disk_snapshot: initial.clone(),
-        });
-        self.create_editor_for_tab(tab_id, "rust", initial, window, cx);
     }
 
     pub fn open_file_by_rel_path(
@@ -464,7 +474,7 @@ impl OveWorkbench {
         let (content, eol) = match read_code_file(&full_path) {
             Ok(FileOpenResult::Text { content, eol }) => (content, eol),
             Ok(FileOpenResult::Binary { size_bytes }) => {
-                self.last_status_notice = Some(format!(
+                self.set_status_notice(format!(
                     "Binary file cannot be edited: {rel_path} ({})",
                     format_byte_size(size_bytes)
                 ));
@@ -475,7 +485,7 @@ impl OveWorkbench {
                 size_bytes,
                 limit_bytes,
             }) => {
-                self.last_status_notice = Some(format!(
+                self.set_status_notice(format!(
                     "File too large: {rel_path} ({} > {} limit)",
                     format_byte_size(size_bytes),
                     format_byte_size(limit_bytes)
@@ -484,7 +494,7 @@ impl OveWorkbench {
                 return;
             }
             Err(err) => {
-                self.last_status_notice = Some(format!("Unable to open {rel_path}: {err}"));
+                self.set_status_notice(format!("Unable to open {rel_path}: {err}"));
                 cx.notify();
                 return;
             }
@@ -556,7 +566,7 @@ impl OveWorkbench {
                 _ => {}
             },
         );
-        self._subscriptions.push(sub);
+        self.tab_subscriptions.insert(tab_id, sub);
         self.code_editors.insert(tab_id, editor);
     }
 
@@ -583,11 +593,11 @@ impl OveWorkbench {
                         code.disk_conflict = false;
                         code.disk_snapshot = text;
                     }
-                    self.last_status_notice = Some("Saved".to_string());
+                    self.set_status_notice("Saved");
                     self.trigger_git_refresh(cx);
                 }
                 Err(err) => {
-                    self.last_status_notice = Some(format!("Save failed: {err}"));
+                    self.set_status_notice(format!("Save failed: {err}"));
                 }
             }
             cx.notify();
@@ -639,7 +649,7 @@ impl OveWorkbench {
                     _ => {}
                 },
             );
-            self._subscriptions.push(sub);
+            self.tab_subscriptions.insert(tab_id, sub);
 
             let coordinator = self.web_lifecycle.clone();
             host.update(cx, |h, cx| h.start_init(coordinator, window, cx));
@@ -877,12 +887,111 @@ impl OveWorkbench {
         cx.notify();
     }
 
+    pub fn has_dirty_tabs(&self) -> bool {
+        self.tabs.tabs().iter().any(|t| t.is_dirty())
+    }
+
+    pub fn request_close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let is_dirty = self
+            .tabs
+            .tabs()
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.is_dirty());
+        if is_dirty {
+            self.pending_close_dirty_tab = Some(id);
+            self.pending_close_window_dirty = false;
+            self.activate_tab(id, window, cx);
+            cx.notify();
+            return;
+        }
+        self.close_tab(id, window, cx);
+    }
+
+    pub fn confirm_save_and_close_tab(
+        &mut self,
+        id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_code_tab(id, cx);
+        let still_dirty = self
+            .tabs
+            .tabs()
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.is_dirty());
+        if !still_dirty {
+            self.pending_close_dirty_tab = None;
+            self.close_tab(id, window, cx);
+        }
+    }
+
+    pub fn confirm_discard_and_close_tab(
+        &mut self,
+        id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_close_dirty_tab = None;
+        self.close_tab(id, window, cx);
+    }
+
+    pub fn cancel_dirty_close(&mut self, cx: &mut Context<Self>) {
+        self.pending_close_dirty_tab = None;
+        self.pending_close_window_dirty = false;
+        cx.notify();
+    }
+
+    pub fn save_all_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dirty_ids: Vec<TabId> = self
+            .tabs
+            .tabs()
+            .iter()
+            .filter(|t| t.is_dirty())
+            .map(|t| t.id)
+            .collect();
+        for id in dirty_ids {
+            self.save_code_tab(id, cx);
+        }
+        if !self.has_dirty_tabs() {
+            self.pending_close_window_dirty = false;
+            self.shutdown_all_and_persist(cx);
+            window.remove_window();
+        }
+    }
+
+    pub fn discard_all_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_close_window_dirty = false;
+        self.shutdown_all_and_persist(cx);
+        window.remove_window();
+    }
+
+    pub fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.tabs.tabs();
+        if tabs.len() < 2 {
+            return;
+        }
+        let current_idx = self
+            .tabs
+            .active_id()
+            .and_then(|id| tabs.iter().position(|t| t.id == id))
+            .unwrap_or(0);
+        let next_idx = next_tab_index(current_idx, tabs.len(), forward);
+        let next_id = tabs[next_idx].id;
+        self.activate_tab(next_id, window, cx);
+    }
+
     pub fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_close_dirty_tab == Some(id) {
+            self.pending_close_dirty_tab = None;
+        }
         if let Some(host) = self.web_hosts.remove(&id) {
             let (host_id, was_ready) = host.update(cx, |h, cx| (h.host_id(), h.dispose(cx)));
             self.web_lifecycle
                 .update(cx, |coord, _| coord.retire_host(host_id, was_ready));
         }
+        self.tab_subscriptions.remove(&id);
         self.web_url_inputs.remove(&id);
         self.code_editors.remove(&id);
         self.diff_contents.remove(&id);
@@ -935,10 +1044,15 @@ impl OveWorkbench {
         cx.notify();
     }
 
+    pub fn set_status_notice(&mut self, msg: impl Into<String>) {
+        self.last_status_notice = Some(msg.into());
+        self.status_notice_tick = self.current_tick;
+    }
+
     pub fn refresh_workspace_index(&mut self, cx: &mut Context<Self>) {
         self.spawn_background_index();
         self.trigger_git_refresh(cx);
-        self.last_status_notice = Some("Workspace refreshed".to_string());
+        self.set_status_notice("Workspace refreshed");
         cx.notify();
     }
 
@@ -984,6 +1098,7 @@ impl OveWorkbench {
             pane.update(cx, |view, _| view.shutdown());
         }
         self.terminal_panes.clear();
+        self.terminal_subscriptions.clear();
 
         let hosts: Vec<Entity<WebSurfaceHost>> = self.web_hosts.drain().map(|(_, h)| h).collect();
         for host in hosts {
@@ -991,6 +1106,9 @@ impl OveWorkbench {
             self.web_lifecycle
                 .update(cx, |coord, _| coord.retire_host(host_id, was_ready));
         }
+        self.tab_subscriptions.clear();
+        self.pending_close_dirty_tab = None;
+        self.pending_close_window_dirty = false;
         self.web_url_inputs.clear();
         self.code_editors.clear();
         self.diff_contents.clear();
@@ -1042,7 +1160,7 @@ impl OveWorkbench {
                     this.handle_terminal_event(event.clone(), window, cx);
                 },
             );
-            self._subscriptions.push(sub);
+            self.terminal_subscriptions.insert(pane_id, sub);
             self.terminal_panes.insert(pane_id, pane);
         }
 
@@ -1052,7 +1170,7 @@ impl OveWorkbench {
         self.open_initial_code_tab(window, cx);
         self.spawn_background_index();
         self.trigger_git_refresh(cx);
-        self.last_status_notice = Some(format!("Opened {}", self.workspace_name()));
+        self.set_status_notice(format!("Opened {}", self.workspace_name()));
         cx.notify();
     }
 
@@ -1151,10 +1269,10 @@ impl OveWorkbench {
                     self.spawn_background_index();
                     self.trigger_git_refresh(cx);
                     self.open_file_by_rel_path(&rel, window, cx);
-                    self.last_status_notice = Some(format!("Created {rel}"));
+                    self.set_status_notice(format!("Created {rel}"));
                 }
                 Err(err) => {
-                    self.last_status_notice = Some(format!("Create file failed: {err}"));
+                    self.set_status_notice(format!("Create file failed: {err}"));
                 }
             },
             FileTreeAction::NewFolder => {
@@ -1163,10 +1281,10 @@ impl OveWorkbench {
                         self.file_action = None;
                         self.selected_tree_path = Some(rel.clone());
                         self.spawn_background_index();
-                        self.last_status_notice = Some(format!("Created folder {rel}"));
+                        self.set_status_notice(format!("Created folder {rel}"));
                     }
                     Err(err) => {
-                        self.last_status_notice = Some(format!("Create folder failed: {err}"));
+                        self.set_status_notice(format!("Create folder failed: {err}"));
                     }
                 }
             }
@@ -1203,10 +1321,10 @@ impl OveWorkbench {
                         }
                         self.spawn_background_index();
                         self.trigger_git_refresh(cx);
-                        self.last_status_notice = Some(format!("Renamed to {new_rel}"));
+                        self.set_status_notice(format!("Renamed to {new_rel}"));
                     }
                     Err(err) => {
-                        self.last_status_notice = Some(format!("Rename failed: {err}"));
+                        self.set_status_notice(format!("Rename failed: {err}"));
                     }
                 }
             }
@@ -1251,10 +1369,10 @@ impl OveWorkbench {
                 }
                 self.spawn_background_index();
                 self.trigger_git_refresh(cx);
-                self.last_status_notice = Some(format!("Deleted {rel}"));
+                self.set_status_notice(format!("Deleted {rel}"));
             }
             Err(err) => {
-                self.last_status_notice = Some(format!("Delete failed: {err}"));
+                self.set_status_notice(format!("Delete failed: {err}"));
             }
         }
         cx.notify();
@@ -1272,7 +1390,7 @@ impl OveWorkbench {
             git_stage_file(&self.workspace_root, rel)
         };
         if let Err(err) = res {
-            self.last_status_notice = Some(format!("Git stage failed: {err}"));
+            self.set_status_notice(format!("Git stage failed: {err}"));
         }
         self.trigger_git_refresh(cx);
         cx.notify();
@@ -1287,7 +1405,7 @@ impl OveWorkbench {
             git_stage_all(&self.workspace_root)
         };
         if let Err(err) = res {
-            self.last_status_notice = Some(format!("Git stage all failed: {err}"));
+            self.set_status_notice(format!("Git stage all failed: {err}"));
         }
         self.trigger_git_refresh(cx);
         cx.notify();
@@ -1297,7 +1415,7 @@ impl OveWorkbench {
         let message = self.commit_input.read(cx).value().to_string();
         let staged_count = self.git_summary.files.iter().filter(|f| f.staged).count();
         if staged_count == 0 {
-            self.last_status_notice = Some("No staged changes to commit".to_string());
+            self.set_status_notice("No staged changes to commit");
             cx.notify();
             return;
         }
@@ -1305,12 +1423,12 @@ impl OveWorkbench {
             Ok(summary) => {
                 self.commit_input
                     .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                self.last_status_notice = Some(format!("Committed: {summary}"));
+                self.set_status_notice(format!("Committed: {summary}"));
                 self.trigger_git_refresh(cx);
                 self.refresh_open_diff_tabs();
             }
             Err(err) => {
-                self.last_status_notice = Some(format!("Commit failed: {err}"));
+                self.set_status_notice(format!("Commit failed: {err}"));
             }
         }
         cx.notify();
@@ -1338,14 +1456,14 @@ impl OveWorkbench {
         match git_checkout_branch(&self.workspace_root, branch) {
             Ok(()) => {
                 self.show_branch_picker = false;
-                self.last_status_notice = Some(format!("Switched to {branch}"));
+                self.set_status_notice(format!("Switched to {branch}"));
                 self.spawn_background_index();
                 self.trigger_git_refresh(cx);
                 self.check_external_disk_changes(window, cx);
                 self.refresh_open_diff_tabs();
             }
             Err(err) => {
-                self.last_status_notice = Some(format!("Switch branch failed: {err}"));
+                self.set_status_notice(format!("Switch branch failed: {err}"));
             }
         }
         cx.notify();
@@ -1571,7 +1689,7 @@ impl OveWorkbench {
                     this.handle_terminal_event(event.clone(), window, cx);
                 },
             );
-            self._subscriptions.push(sub);
+            self.terminal_subscriptions.insert(new_id, sub);
             self.terminal_panes.insert(new_id, pane);
             self.active_terminal_id = new_id;
             self.show_terminals = true;
@@ -1589,6 +1707,7 @@ impl OveWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.terminal_subscriptions.remove(&pane_id);
         if let Some(pane) = self.terminal_panes.remove(&pane_id) {
             pane.update(cx, |view, _| view.shutdown());
         }
@@ -1622,7 +1741,7 @@ impl OveWorkbench {
                         this.handle_terminal_event(event.clone(), window, cx);
                     },
                 );
-                self._subscriptions.push(sub);
+                self.terminal_subscriptions.insert(fresh_id, sub);
                 self.terminal_panes.insert(fresh_id, pane);
                 self.active_terminal_id = fresh_id;
             }
@@ -1704,8 +1823,21 @@ impl OveWorkbench {
     }
 
     fn on_sync_tick(&mut self, tick_count: u64, window: &mut Window, cx: &mut Context<Self>) {
-        // 1. Poll coalesced terminal updates (~60Hz cap prevents UI starvation under heavy output).
+        self.current_tick = tick_count;
         let mut any_dirty = false;
+        if self.last_status_notice.is_some() {
+            if self.status_notice_tick == 0 {
+                self.status_notice_tick = tick_count;
+            } else if tick_count.saturating_sub(self.status_notice_tick) >= 310 {
+                self.last_status_notice = None;
+                self.status_notice_tick = 0;
+                any_dirty = true;
+            }
+        } else {
+            self.status_notice_tick = 0;
+        }
+
+        // 1. Poll coalesced terminal updates (~60Hz cap prevents UI starvation under heavy output).
         let mut agg_rate: u64 = 0;
         let mut agg_coalesced: u64 = 0;
 
@@ -1866,7 +1998,7 @@ impl OveWorkbench {
         if let Ok(json) = serde_json::to_string_pretty(&snap)
             && std::fs::write(&target, json).is_ok()
         {
-            self.last_status_notice = Some(format!("Telemetry saved: {}", target.display()));
+            self.set_status_notice(format!("Telemetry saved: {}", target.display()));
             cx.notify();
         }
     }
@@ -1972,6 +2104,16 @@ impl OveWorkbench {
             }
             "s" => {
                 self.save_active_code_tab(cx);
+                cx.stop_propagation();
+            }
+            "w" => {
+                if let Some(id) = self.tabs.active_id() {
+                    self.request_close_tab(id, window, cx);
+                }
+                cx.stop_propagation();
+            }
+            "tab" => {
+                self.cycle_tab(!ks.modifiers.shift, window, cx);
                 cx.stop_propagation();
             }
             "1" => {
@@ -2140,6 +2282,12 @@ impl OveWorkbench {
                     .text_color(rgb(0x3B372F))
                     .hover(move |s| s.bg(p.close_red).text_color(rgb(0xFFFFFF)))
                     .on_click(cx.listener(|this, _, window, cx| {
+                        if this.has_dirty_tabs() && !this.pending_close_window_dirty {
+                            this.pending_close_window_dirty = true;
+                            this.pending_close_dirty_tab = None;
+                            cx.notify();
+                            return;
+                        }
                         this.shutdown_all_and_persist(cx);
                         window.remove_window();
                     }))
@@ -2153,9 +2301,21 @@ impl OveWorkbench {
             )
     }
 
+    fn update_terminal_split_ratio(&mut self, path: &[bool], ratio: f32) {
+        if self.layout_state.terminal_tree.set_ratio_at_path(path, ratio) {
+            let _ = self.layout_state.save(&self.layout_state_path);
+        }
+    }
+
     fn render_right_terminal_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let pane_count = self.terminal_panes.len();
+        let weak_wb = cx.entity().downgrade();
+        let on_ratio_change: Arc<dyn Fn(&[bool], f32, &mut App)> = Arc::new(move |path, ratio, cx| {
+            let _ = weak_wb.update(cx, |this, _| {
+                this.update_terminal_split_ratio(path, ratio);
+            });
+        });
 
         div()
             .id("ove-right-terminal-col")
@@ -2232,6 +2392,8 @@ impl OveWorkbench {
                         &self.layout_state.terminal_tree,
                         &self.terminal_panes,
                         "root".to_string(),
+                        Vec::new(),
+                        on_ratio_change,
                     )),
             )
     }
@@ -2244,10 +2406,30 @@ impl OveWorkbench {
             .clone()
             .unwrap_or_else(|| "main".to_string());
         let changed = self.git_summary.files.len();
+        let is_git_repo = self.git_summary.is_git_repo;
+        let status_notice = self.last_status_notice.clone();
 
-        let (ctx_primary, ctx_lang) = match self.tabs.active_tab() {
+        let (ctx_primary, ctx_lang, ctx_eol) = match self.tabs.active_tab() {
             Some(tab) => match &tab.kind {
-                TabKind::Web(w) => (format!("{} · 200 OK", w.title), "HTML".to_string()),
+                TabKind::Web(w) => {
+                    let state_label = self
+                        .web_hosts
+                        .get(&tab.id)
+                        .map(|h| {
+                            let snap = h.read(cx).snapshot();
+                            if snap.init_error.is_some() {
+                                "Error"
+                            } else if !snap.initialized {
+                                "Starting…"
+                            } else if snap.is_loading {
+                                "Loading…"
+                            } else {
+                                "WebView2"
+                            }
+                        })
+                        .unwrap_or("WebView2");
+                    (format!("{} · {state_label}", w.title), "Web".to_string(), None)
+                }
                 TabKind::Code(c) => {
                     let pos = self
                         .code_editors
@@ -2257,17 +2439,18 @@ impl OveWorkbench {
                             format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)
                         })
                         .unwrap_or_else(|| "Ln 1, Col 1".to_string());
-                    (pos, capitalize(&c.language))
+                    (pos, capitalize(&c.language), Some(c.eol.label()))
                 }
                 TabKind::Diff(d) => (
                     format!("+{} −{}", d.added, d.removed),
-                    "Rust".to_string(),
+                    capitalize(language_from_path(&d.relative_path)),
+                    None,
                 ),
             },
-            None => ("Ready".to_string(), "Plain".to_string()),
+            None => ("Ready".to_string(), "Plain".to_string(), None),
         };
 
-        // Status bar: 26px height, left git/diagnostic summary & right contextual readout
+        // Status bar: 26px height, left git/notice summary & right contextual readout
         div()
             .h(px(26.))
             .px(px(6.))
@@ -2292,36 +2475,82 @@ impl OveWorkbench {
                         if self.show_sidebar { p.accent2 } else { p.muted },
                     )),
             )
-            .child(
-                status_btn("sb-branch", self.show_branch_picker, p)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_branch_picker(cx);
-                    }))
-                    .child(ove_icon(IconName::GitBranch, 13., p.muted))
-                    .child(branch),
-            )
-            .child(
-                status_btn("sb-warn", false, p)
-                    .child(ove_icon(IconName::TriangleAlert, 13., p.amber))
-                    .child(format!("{changed}")),
-            )
-            .child(
-                status_btn("sb-err", false, p)
-                    .child(ove_icon(IconName::CircleX, 13., p.muted))
-                    .child("0"),
-            )
+            .when(is_git_repo, |bar| {
+                bar.child(
+                    status_btn("sb-branch", self.show_branch_picker, p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_branch_picker(cx);
+                        }))
+                        .child(ove_icon(IconName::GitBranch, 13., p.muted))
+                        .child(branch),
+                )
+                .child(
+                    status_btn("sb-diff-count", false, p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_sidebar = true;
+                            this.left_tab = LeftTab::Diff;
+                            this.trigger_git_refresh(cx);
+                            cx.notify();
+                        }))
+                        .child(ove_icon(
+                            IconName::GitPullRequest,
+                            12.5,
+                            if changed > 0 { p.amber } else { p.dim },
+                        ))
+                        .child(format!("{changed}")),
+                )
+            })
+            .when_some(status_notice, |bar, msg| {
+                let is_err = msg.contains("failed")
+                    || msg.contains("Failed")
+                    || msg.contains("cannot")
+                    || msg.contains("too large")
+                    || msg.contains("Unable");
+                bar.child(
+                    div()
+                        .id("sb-notice")
+                        .ml(px(6.))
+                        .px(px(6.))
+                        .h(px(18.))
+                        .rounded(px(4.))
+                        .bg(if is_err {
+                            rgb(0xF8E6E1).into()
+                        } else {
+                            p.hover
+                        })
+                        .text_size(px(11.))
+                        .text_color(if is_err { p.red } else { p.text })
+                        .flex()
+                        .items_center()
+                        .max_w(px(360.))
+                        .truncate()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.last_status_notice = None;
+                            this.status_notice_tick = 0;
+                            cx.notify();
+                        }))
+                        .child(msg),
+                )
+            })
             .child(div().flex_1())
             .child(status_btn("sb-ctx", false, p).child(ctx_primary))
             .child(status_btn("sb-lang", false, p).child(ctx_lang))
             .child(status_btn("sb-enc", false, p).child("UTF-8"))
-            .child(status_btn("sb-eol", false, p).child("LF"))
+            .when_some(ctx_eol, |bar, eol| {
+                bar.child(status_btn("sb-eol", false, p).child(eol))
+            })
             .child(
-                status_btn("sb-term-toggle", false, p)
+                status_btn("sb-term-toggle", self.show_terminals, p)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_terminals = !this.show_terminals;
                         cx.notify();
                     }))
-                    .child(ove_icon(IconName::Terminal, 13., p.muted)),
+                    .child(ove_icon(
+                        IconName::Terminal,
+                        13.,
+                        if self.show_terminals { p.accent2 } else { p.muted },
+                    )),
             )
     }
 }
@@ -2331,7 +2560,42 @@ impl Render for OveWorkbench {
         self.telemetry.record_ui_frame();
         let p = self.palette;
 
-        let mut main_columns = h_resizable("ove-main-columns");
+        let show_sidebar = self.show_sidebar;
+        let show_terminals = self.show_terminals;
+        let weak_cols = cx.entity().downgrade();
+        let mut main_columns = h_resizable("ove-main-columns").on_resize(move |state, _window, cx| {
+            let sizes = state.read(cx).sizes();
+            let mut next_sidebar = None;
+            let mut next_term = None;
+            if show_sidebar && !sizes.is_empty() {
+                next_sidebar = Some(f32::from(sizes[0]));
+            }
+            if show_terminals && sizes.len() >= 2 {
+                if let Some(last) = sizes.last() {
+                    next_term = Some(f32::from(*last));
+                }
+            }
+            let _ = weak_cols.update(cx, |this, _| {
+                let mut changed = false;
+                if let Some(w) = next_sidebar
+                    && (190.0..=420.0).contains(&w)
+                    && (this.layout_state.sidebar_width - w).abs() >= 1.0
+                {
+                    this.layout_state.sidebar_width = w;
+                    changed = true;
+                }
+                if let Some(w) = next_term
+                    && (260.0..=1080.0).contains(&w)
+                    && (this.layout_state.terminal_dock_width - w).abs() >= 1.0
+                {
+                    this.layout_state.terminal_dock_width = w;
+                    changed = true;
+                }
+                if changed {
+                    let _ = this.layout_state.save(&this.layout_state_path);
+                }
+            });
+        });
 
         if self.show_sidebar {
             main_columns = main_columns.child(
@@ -2405,6 +2669,19 @@ fn status_btn(id: &'static str, active: bool, p: OvePalette) -> Stateful<Div> {
         .hover(move |s| s.bg(p.hover).text_color(p.text))
 }
 
+pub(crate) fn next_tab_index(current: usize, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if forward {
+        (current + 1) % len
+    } else if current == 0 {
+        len - 1
+    } else {
+        current - 1
+    }
+}
+
 fn format_byte_size(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
@@ -2435,8 +2712,18 @@ fn stable_hash(path: &std::path::Path) -> u64 {
 #[cfg(test)]
 mod web_focus_tests {
     use super::{
-        FocusZone, derive_web_tab_title, should_refocus_editor, should_sync_address_bar,
+        FocusZone, derive_web_tab_title, next_tab_index, should_refocus_editor,
+        should_sync_address_bar,
     };
+
+    #[::core::prelude::v1::test]
+    fn next_tab_index_cycles_forward_and_backward() {
+        assert_eq!(next_tab_index(0, 0, true), 0);
+        assert_eq!(next_tab_index(0, 3, true), 1);
+        assert_eq!(next_tab_index(2, 3, true), 0);
+        assert_eq!(next_tab_index(0, 3, false), 2);
+        assert_eq!(next_tab_index(2, 3, false), 1);
+    }
 
     #[::core::prelude::v1::test]
     fn focus_epoch_guard_respects_subsequent_click_before_deferred_refocus() {

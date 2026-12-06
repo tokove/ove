@@ -17,6 +17,17 @@ pub fn render_center_stage(
     let tabs: Vec<Tab> = wb.tabs.tabs().to_vec();
     let active_id = wb.tabs.active_id();
 
+    let dirty_tab_prompt = wb.pending_close_dirty_tab.and_then(|dirty_id| {
+        tabs.iter()
+            .find(|t| t.id == dirty_id)
+            .map(|t| (dirty_id, t.title.clone()))
+    });
+    let dirty_window_count = if wb.pending_close_window_dirty {
+        tabs.iter().filter(|t| t.is_dirty()).count()
+    } else {
+        0
+    };
+
     div()
         .id("ove-center-stage")
         .size_full()
@@ -26,6 +37,99 @@ pub fn render_center_stage(
         .bg(p.bg)
         // Unified tab bar (32px, `--panel` `#F3F1EA`, seamless active tab overlap)
         .child(render_unified_tab_bar(&tabs, active_id, p, cx))
+        .when(dirty_window_count > 0, |col| {
+            col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .flex_none()
+                    .bg(rgb(0xF8EFE0))
+                    .border_b_1()
+                    .border_color(p.amber)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.text)
+                            .child(format!(
+                                "You have {dirty_window_count} unsaved file(s). Save before closing?"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                conflict_btn("win-save-quit", "Save All & Quit", p.accent2, p)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_all_and_quit(window, cx);
+                                    })),
+                            )
+                            .child(
+                                conflict_btn("win-discard-quit", "Discard & Quit", p.red, p)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.discard_all_and_quit(window, cx);
+                                    })),
+                            )
+                            .child(
+                                conflict_btn("win-cancel-quit", "Cancel", p.muted, p).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cancel_dirty_close(cx);
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+        })
+        .when_some(dirty_tab_prompt, |col, (dirty_id, title)| {
+            col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .flex_none()
+                    .bg(rgb(0xF8EFE0))
+                    .border_b_1()
+                    .border_color(p.amber)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.text)
+                            .child(format!("Unsaved changes in {title}.")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                conflict_btn(("tab-save-close", dirty_id), "Save & Close", p.accent2, p)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.confirm_save_and_close_tab(dirty_id, window, cx);
+                                    })),
+                            )
+                            .child(
+                                conflict_btn(("tab-discard-close", dirty_id), "Discard", p.red, p)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.confirm_discard_and_close_tab(dirty_id, window, cx);
+                                    })),
+                            )
+                            .child(
+                                conflict_btn(("tab-cancel-close", dirty_id), "Cancel", p.muted, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_dirty_close(cx);
+                                    })),
+                            ),
+                    ),
+            )
+        })
         .child(match wb.tabs.active_tab() {
             Some(tab) => match &tab.kind {
                 TabKind::Code(code) => render_code_view(wb, tab.id, code, cx).into_any_element(),
@@ -58,6 +162,7 @@ fn render_unified_tab_bar(
                 .flex_1()
                 .min_w_0()
                 .h_full()
+                .overflow_x_scroll()
                 .flex()
                 .items_end()
                 .children(tabs.iter().map(|tab| {
@@ -116,6 +221,13 @@ fn render_unified_tab_bar(
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.activate_tab(id, window, cx);
                         }))
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.request_close_tab(id, window, cx);
+                            }),
+                        )
                         .child(ove_color_icon(icon_asset))
                         .child(div().max_w(px(170.)).truncate().child(label))
                         .when_some(suffix, |row, suf| {
@@ -136,7 +248,7 @@ fn render_unified_tab_bar(
                                 .hover(move |s| s.bg(p.hover))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.close_tab(id, window, cx);
+                                    this.request_close_tab(id, window, cx);
                                 }))
                                 .child(ove_icon(IconName::X, 11., p.dim)),
                         )
