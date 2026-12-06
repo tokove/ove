@@ -12,7 +12,9 @@ use ove_core::{
 };
 
 use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_icon};
-use crate::workbench::{FileTreeAction, LeftTab, OveWorkbench, RecentItem, SearchMode};
+use crate::workbench::{
+    FileTreeAction, FilesContextMenuTarget, LeftTab, OveWorkbench, RecentItem, SearchMode,
+};
 
 pub fn render_left_sidebar(
     wb: &OveWorkbench,
@@ -172,10 +174,15 @@ fn render_files_panel(
 ) -> impl IntoElement {
     let active_path = wb.active_code_rel_path();
     let selected_path = wb.selected_tree_path.as_deref().or(active_path.as_deref());
-    let has_selection = selected_path.is_some();
     let root_name = wb.workspace_name();
     let file_action = wb.file_action.clone();
+    let action_error = wb.file_action_error.clone();
     let action_focused = wb.file_action_input.read(cx).focus_handle(cx).is_focused(window);
+    let context_menu = wb.files_context_menu.clone();
+    let root_menu_active = matches!(
+        context_menu.as_ref(),
+        Some((FilesContextMenuTarget::Root, _))
+    );
     let status_map: HashMap<&str, FileChangeKind> = wb
         .git_summary
         .files
@@ -191,252 +198,365 @@ fn render_files_panel(
         .filter(|entry| !has_collapsed_ancestor(&entry.relative_path, &wb.collapsed_dirs))
         .collect();
 
+    let is_root_create = matches!(
+        &file_action,
+        Some(FileTreeAction::NewFile { parent_dir: None })
+            | Some(FileTreeAction::NewFolder { parent_dir: None })
+    );
+    let confirm_delete_target = match &file_action {
+        Some(FileTreeAction::ConfirmDelete { target }) => Some(target.clone()),
+        _ => None,
+    };
+
     div()
-        .id("files-tree-scroll")
+        .id("files-panel-wrap")
+        .relative()
         .flex_1()
         .min_h_0()
-        .overflow_y_scrollbar()
-        .pt(px(2.))
-        .pb(px(8.))
         .flex()
         .flex_col()
-        // Root workspace row (`depth = 0`, bold 600, collapsible + compact CRUD actions)
         .child(
             div()
-                .id("tree-root-row")
-                .h(px(24.))
-                .pl(px(6.))
-                .pr(px(4.))
-                .cursor_pointer()
+                .id("files-tree-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .pt(px(2.))
+                .pb(px(8.))
                 .flex()
-                .items_center()
-                .text_size(px(12.5))
-                .text_color(p.text)
-                .hover(move |s| s.bg(p.hover))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_root_dir(cx);
-                }))
+                .flex_col()
+                // Root workspace row (`depth = 0`, bold 600, collapsible; CRUD via right-click menu)
                 .child(
                     div()
-                        .w(px(16.))
+                        .id("tree-root-row")
+                        .h(px(24.))
+                        .pl(px(6.))
+                        .pr(px(8.))
+                        .cursor_pointer()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .child(ove_icon(
-                            if wb.root_collapsed {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            },
-                            12.,
-                            p.dim,
-                        )),
-                )
-                .child(div().mr(px(6.)).child(ove_color_icon(if wb.root_collapsed {
-                    "ove-icons/folder.svg"
-                } else {
-                    "ove-icons/folder-open.svg"
-                })))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
-                        .child(root_name),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(1.))
-                        .child(
-                            tree_action_btn("tree-act-new-file", IconName::FilePlus, p.muted, p)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.begin_new_file(window, cx);
-                                })),
-                        )
-                        .child(
-                            tree_action_btn("tree-act-new-dir", IconName::FolderPlus, p.muted, p)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.begin_new_folder(window, cx);
-                                })),
-                        )
-                        .when(has_selection, |row| {
-                            row.child(
-                                tree_action_btn("tree-act-rename", IconName::Pencil, p.muted, p)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.begin_rename_selected(window, cx);
-                                    })),
-                            )
-                            .child(
-                                tree_action_btn("tree-act-delete", IconName::X, p.muted, p)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.begin_delete_selected(cx);
-                                    })),
-                            )
+                        .text_size(px(12.5))
+                        .text_color(p.text)
+                        .bg(if root_menu_active {
+                            p.accent_soft
+                        } else {
+                            rgba(0x00000000).into()
                         })
+                        .hover(move |s| {
+                            if root_menu_active {
+                                s
+                            } else {
+                                s.bg(p.hover)
+                            }
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_files_context_menu(cx);
+                            this.toggle_root_dir(cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_files_context_menu(
+                                    FilesContextMenuTarget::Root,
+                                    event.position,
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(
-                            tree_action_btn("tree-act-refresh", IconName::RefreshCw, p.muted, p)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.refresh_workspace_index(cx);
-                                })),
+                            div()
+                                .w(px(16.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(ove_icon(
+                                    if wb.root_collapsed {
+                                        IconName::ChevronRight
+                                    } else {
+                                        IconName::ChevronDown
+                                    },
+                                    12.,
+                                    p.dim,
+                                )),
+                        )
+                        .child(div().mr(px(6.)).child(ove_color_icon(if wb.root_collapsed {
+                            "ove-icons/folder.svg"
+                        } else {
+                            "ove-icons/folder-open.svg"
+                        })))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(root_name),
+                        ),
+                )
+                // Delete confirmation card (always visible at top of tree, with unsaved buffer guard)
+                .when_some(confirm_delete_target, |col, target| {
+                    col.child(render_delete_confirm_card(wb, &target, p, cx))
+                })
+                // Inline root-level New File / New Folder input directly below root row
+                .when(is_root_create, |col| {
+                    let is_dir = matches!(file_action, Some(FileTreeAction::NewFolder { .. }));
+                    col.child(render_inline_tree_input(
+                        wb,
+                        1,
+                        is_dir,
+                        action_focused,
+                        action_error.as_deref(),
+                        p,
+                        cx,
+                    ))
+                })
+                .when(!wb.root_collapsed && !wb.index_ready && visible_entries.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .px(px(14.))
+                            .py(px(8.))
+                            .text_size(px(12.))
+                            .text_color(p.dim)
+                            .child("Indexing workspace…"),
+                    )
+                })
+                .when(!wb.root_collapsed, |col| {
+                    let sidebar_w = wb.layout_state.sidebar_width;
+                    col.children(visible_entries.into_iter().enumerate().flat_map(|(idx, entry)| {
+                        let rel = entry.relative_path.clone();
+                        let rel_right = rel.clone();
+                        let tip_path = rel.clone();
+                        let is_dir = entry.is_dir;
+                        let is_collapsed = is_dir && wb.collapsed_dirs.contains(&rel);
+                        let is_selected = selected_path == Some(rel.as_str());
+                        let depth = entry.depth + 1;
+
+                        let mut rows: Vec<AnyElement> = Vec::with_capacity(2);
+
+                        // In-place rename input replaces the target row while editing
+                        if matches!(
+                            &file_action,
+                            Some(FileTreeAction::Rename { target }) if target == &rel
+                        ) {
+                            rows.push(
+                                render_inline_tree_input(
+                                    wb,
+                                    depth,
+                                    is_dir,
+                                    action_focused,
+                                    action_error.as_deref(),
+                                    p,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            );
+                            return rows;
+                        }
+
+                        let file_status =
+                            (!is_dir).then(|| status_map.get(rel.as_str()).copied()).flatten();
+                        let folder_dot = is_dir.then(|| dir_dots.get(&rel).copied()).flatten();
+                        let icon_asset = file_icon_asset(
+                            &entry.name,
+                            entry.extension.as_deref(),
+                            is_dir,
+                            is_collapsed,
+                        );
+                        let avail_px = (sidebar_w - 14.0 * (depth as f32) - 70.0).max(76.0);
+                        let max_chars = ((avail_px / 7.2).floor() as usize).max(10);
+                        let (display_name, _) = middle_elide_with_indices(&entry.name, max_chars);
+
+                        let name_color = match file_status {
+                            Some(FileChangeKind::Modified | FileChangeKind::Renamed) => p.amber,
+                            Some(FileChangeKind::Added) => p.green,
+                            Some(FileChangeKind::Deleted) => p.red,
+                            None => p.text,
+                        };
+
+                        rows.push(
+                            div()
+                                .id(("tree-row", idx))
+                                .h(px(22.))
+                                .pl(px(6.))
+                                .pr(px(8.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.5))
+                                .bg(if is_selected {
+                                    p.accent_soft
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip_path.clone()).build(window, cx)
+                                })
+                                .when(is_selected, |row| {
+                                    row.border_1().border_color(p.accent_border)
+                                })
+                                .hover(move |s| {
+                                    if is_selected {
+                                        s
+                                    } else {
+                                        s.bg(p.hover)
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.dismiss_files_context_menu(cx);
+                                    if is_dir {
+                                        this.toggle_dir(&rel, cx);
+                                    } else {
+                                        this.open_file_by_rel_path(&rel, window, cx);
+                                    }
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let target = if is_dir {
+                                            FilesContextMenuTarget::Dir(rel_right.clone())
+                                        } else {
+                                            FilesContextMenuTarget::File(rel_right.clone())
+                                        };
+                                        this.open_files_context_menu(target, event.position, cx);
+                                    }),
+                                )
+                                // Vertical 14px indent guides
+                                .children((0..depth).map(|_| {
+                                    div()
+                                        .w(px(14.))
+                                        .h(px(22.))
+                                        .flex_none()
+                                        .flex()
+                                        .items_stretch()
+                                        .pl(px(8.))
+                                        .child(div().w(px(1.)).h_full().bg(p.guide))
+                                }))
+                                // Chevron column (16px)
+                                .child(
+                                    div()
+                                        .w(px(16.))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(is_dir, |slot| {
+                                            slot.child(ove_icon(
+                                                if is_collapsed {
+                                                    IconName::ChevronRight
+                                                } else {
+                                                    IconName::ChevronDown
+                                                },
+                                                12.,
+                                                p.dim,
+                                            ))
+                                        }),
+                                )
+                                // Embedded multi-color 14×14 SVG file/folder icon
+                                .child(
+                                    div()
+                                        .mr(px(6.))
+                                        .flex_none()
+                                        .child(ove_color_icon(icon_asset)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(name_color)
+                                        .truncate()
+                                        .child(display_name),
+                                )
+                                .when_some(file_status, |row, st| {
+                                    let st_color = match st {
+                                        FileChangeKind::Added => p.green,
+                                        FileChangeKind::Deleted => p.red,
+                                        FileChangeKind::Modified | FileChangeKind::Renamed => {
+                                            p.amber
+                                        }
+                                    };
+                                    row.child(
+                                        div()
+                                            .w(px(12.))
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(st_color)
+                                            .child(st.short_label()),
+                                    )
+                                })
+                                .when_some(folder_dot, |row, dot_kind| {
+                                    let dot_color = match dot_kind {
+                                        FileChangeKind::Added => p.green,
+                                        FileChangeKind::Deleted => p.red,
+                                        FileChangeKind::Modified | FileChangeKind::Renamed => {
+                                            p.amber
+                                        }
+                                    };
+                                    row.child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .mr(px(3.))
+                                            .rounded_full()
+                                            .flex_none()
+                                            .bg(dot_color),
+                                    )
+                                })
+                                .into_any_element(),
+                        );
+
+                        // Inline child creation input directly under the target subdirectory
+                        let child_create_dir = match &file_action {
+                            Some(FileTreeAction::NewFile {
+                                parent_dir: Some(dir),
+                            }) if dir == &entry.relative_path => Some(false),
+                            Some(FileTreeAction::NewFolder {
+                                parent_dir: Some(dir),
+                            }) if dir == &entry.relative_path => Some(true),
+                            _ => None,
+                        };
+                        if let Some(creating_folder) = child_create_dir {
+                            rows.push(
+                                render_inline_tree_input(
+                                    wb,
+                                    depth + 1,
+                                    creating_folder,
+                                    action_focused,
+                                    action_error.as_deref(),
+                                    p,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            );
+                        }
+
+                        rows
+                    }))
+                })
+                // Empty tree space below rows: right-clicking opens Root menu (New File / New Folder / Refresh)
+                .child(
+                    div()
+                        .id("tree-empty-space")
+                        .flex_1()
+                        .min_h(px(48.))
+                        .w_full()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_files_context_menu(
+                                    FilesContextMenuTarget::Root,
+                                    event.position,
+                                    cx,
+                                );
+                            }),
                         ),
                 ),
         )
-        // Inline create / rename / delete confirmation bar
-        .when_some(file_action, |col, action| {
-            col.child(render_file_action_bar(wb, action, action_focused, p, cx))
-        })
-        .when(!wb.root_collapsed && !wb.index_ready && visible_entries.is_empty(), |col| {
-            col.child(
-                div()
-                    .px(px(14.))
-                    .py(px(8.))
-                    .text_size(px(12.))
-                    .text_color(p.dim)
-                    .child("Indexing workspace…"),
-            )
-        })
-        .when(!wb.root_collapsed, |col| {
-            let sidebar_w = wb.layout_state.sidebar_width;
-            col.children(visible_entries.into_iter().enumerate().map(|(idx, entry)| {
-            let rel = entry.relative_path.clone();
-            let tip_path = rel.clone();
-            let is_dir = entry.is_dir;
-            let is_collapsed = is_dir && wb.collapsed_dirs.contains(&rel);
-            let is_selected = selected_path == Some(rel.as_str());
-            let depth = entry.depth + 1;
-            let file_status = (!is_dir).then(|| status_map.get(rel.as_str()).copied()).flatten();
-            let folder_dot = is_dir.then(|| dir_dots.get(&rel).copied()).flatten();
-            let icon_asset = file_icon_asset(
-                &entry.name,
-                entry.extension.as_deref(),
-                is_dir,
-                is_collapsed,
-            );
-            let avail_px = (sidebar_w - 14.0 * (depth as f32) - 70.0).max(76.0);
-            let max_chars = ((avail_px / 7.2).floor() as usize).max(10);
-            let (display_name, _) = middle_elide_with_indices(&entry.name, max_chars);
-
-            let name_color = match file_status {
-                Some(FileChangeKind::Modified | FileChangeKind::Renamed) => p.amber,
-                Some(FileChangeKind::Added) => p.green,
-                Some(FileChangeKind::Deleted) => p.red,
-                None => p.text,
-            };
-
-            div()
-                .id(("tree-row", idx))
-                .h(px(22.))
-                .pl(px(6.))
-                .pr(px(8.))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .text_size(px(12.5))
-                .bg(if is_selected {
-                    p.accent_soft
-                } else {
-                    rgba(0x00000000).into()
-                })
-                .tooltip(move |window, cx| Tooltip::new(tip_path.clone()).build(window, cx))
-                .when(is_selected, |row| {
-                    row.border_1().border_color(p.accent_border)
-                })
-                .hover(move |s| {
-                    if is_selected {
-                        s
-                    } else {
-                        s.bg(p.hover)
-                    }
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if is_dir {
-                        this.toggle_dir(&rel, cx);
-                    } else {
-                        this.open_file_by_rel_path(&rel, window, cx);
-                    }
-                }))
-                // Vertical 14px indent guides
-                .children((0..depth).map(|_| {
-                    div()
-                        .w(px(14.))
-                        .h(px(22.))
-                        .flex_none()
-                        .flex()
-                        .items_stretch()
-                        .pl(px(8.))
-                        .child(div().w(px(1.)).h_full().bg(p.guide))
-                }))
-                // Chevron column (16px)
-                .child(
-                    div()
-                        .w(px(16.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(is_dir, |slot| {
-                            slot.child(ove_icon(
-                                if is_collapsed {
-                                    IconName::ChevronRight
-                                } else {
-                                    IconName::ChevronDown
-                                },
-                                12.,
-                                p.dim,
-                            ))
-                        }),
-                )
-                // Embedded multi-color 14×14 SVG file/folder icon
-                .child(div().mr(px(6.)).flex_none().child(ove_color_icon(icon_asset)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(name_color)
-                        .truncate()
-                        .child(display_name),
-                )
-                .when_some(file_status, |row, st| {
-                    let st_color = match st {
-                        FileChangeKind::Added => p.green,
-                        FileChangeKind::Deleted => p.red,
-                        FileChangeKind::Modified | FileChangeKind::Renamed => p.amber,
-                    };
-                    row.child(
-                        div()
-                            .w(px(12.))
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(st_color)
-                            .child(st.short_label()),
-                    )
-                })
-                .when_some(folder_dot, |row, dot_kind| {
-                    let dot_color = match dot_kind {
-                        FileChangeKind::Added => p.green,
-                        FileChangeKind::Deleted => p.red,
-                        FileChangeKind::Modified | FileChangeKind::Renamed => p.amber,
-                    };
-                    row.child(
-                        div()
-                            .w(px(6.))
-                            .h(px(6.))
-                            .mr(px(3.))
-                            .rounded_full()
-                            .flex_none()
-                            .bg(dot_color),
-                    )
-                })
-            }))
+        // Floating Warm-Paper right-click context menu inside Files rail
+        .when_some(context_menu, |wrap, (target, pos)| {
+            wrap.child(render_files_context_menu(wb, target, pos, window, p, cx))
         })
 }
 
@@ -1498,135 +1618,227 @@ fn render_recent_list(
         )
 }
 
-fn tree_action_btn(
+fn render_files_context_menu(
+    wb: &OveWorkbench,
+    target: FilesContextMenuTarget,
+    pos: Point<Pixels>,
+    window: &Window,
+    p: OvePalette,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    let item_count = match &target {
+        FilesContextMenuTarget::Root => 3,
+        FilesContextMenuTarget::Dir(_) => 4,
+        FilesContextMenuTarget::File(_) => 2,
+    };
+    let menu_w = 148.0_f32;
+    let menu_h = (item_count as f32) * 26.0 + 10.0;
+    let sidebar_w = wb.layout_state.sidebar_width.max(190.0);
+    let avail_h = (f32::from(window.viewport_size().height) - 34.0 - 32.0 - 26.0).max(120.0);
+    let left_px = f32::from(pos.x).clamp(6.0, (sidebar_w - menu_w - 6.0).max(6.0));
+    let top_px = (f32::from(pos.y) - 66.0).clamp(4.0, (avail_h - menu_h - 4.0).max(4.0));
+
+    let mut menu = div()
+        .id("files-context-menu")
+        .absolute()
+        .left(px(left_px))
+        .top(px(top_px))
+        .w(px(menu_w))
+        .py(px(4.))
+        .px(px(4.))
+        .rounded(px(6.))
+        .bg(p.bg)
+        .border_1()
+        .border_color(p.border2)
+        .shadow(vec![BoxShadow {
+            color: rgba(0x1F1D1A1E).into(),
+            offset: point(px(0.), px(4.)),
+            blur_radius: px(10.),
+            spread_radius: px(0.),
+            inset: false,
+        }])
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        });
+
+    match target {
+        FilesContextMenuTarget::Root => {
+            menu = menu
+                .child(
+                    ctx_menu_row("ctx-root-new-file", IconName::FilePlus, "新建文件", p.text, p)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.begin_new_file_in(None, window, cx);
+                        })),
+                )
+                .child(
+                    ctx_menu_row(
+                        "ctx-root-new-dir",
+                        IconName::FolderPlus,
+                        "新建文件夹",
+                        p.text,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.begin_new_folder_in(None, window, cx);
+                    })),
+                )
+                .child(
+                    ctx_menu_row("ctx-root-refresh", IconName::RefreshCw, "刷新", p.text, p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_files_context_menu(cx);
+                            this.refresh_workspace_index(cx);
+                        })),
+                );
+        }
+        FilesContextMenuTarget::Dir(dir) => {
+            let dir_file = dir.clone();
+            let dir_sub = dir.clone();
+            let dir_ren = dir.clone();
+            let dir_del = dir;
+            menu = menu
+                .child(
+                    ctx_menu_row("ctx-dir-new-file", IconName::FilePlus, "新建文件", p.text, p)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.begin_new_file_in(Some(dir_file.clone()), window, cx);
+                        })),
+                )
+                .child(
+                    ctx_menu_row(
+                        "ctx-dir-new-dir",
+                        IconName::FolderPlus,
+                        "新建文件夹",
+                        p.text,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.begin_new_folder_in(Some(dir_sub.clone()), window, cx);
+                    })),
+                )
+                .child(
+                    ctx_menu_row("ctx-dir-rename", IconName::Pencil, "重命名", p.text, p).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.begin_rename_target(dir_ren.clone(), window, cx);
+                        }),
+                    ),
+                )
+                .child(
+                    ctx_menu_row("ctx-dir-delete", IconName::X, "删除", p.red, p).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.begin_delete_target(dir_del.clone(), cx);
+                        }),
+                    ),
+                );
+        }
+        FilesContextMenuTarget::File(file) => {
+            let file_ren = file.clone();
+            let file_del = file;
+            menu = menu
+                .child(
+                    ctx_menu_row("ctx-file-rename", IconName::Pencil, "重命名", p.text, p)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.begin_rename_target(file_ren.clone(), window, cx);
+                        })),
+                )
+                .child(
+                    ctx_menu_row("ctx-file-delete", IconName::X, "删除", p.red, p).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.begin_delete_target(file_del.clone(), cx);
+                        }),
+                    ),
+                );
+        }
+    }
+
+    menu
+}
+
+fn ctx_menu_row(
     id: &'static str,
     icon: IconName,
+    label: &'static str,
     color: Hsla,
     p: OvePalette,
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .w(px(19.))
-        .h(px(19.))
+        .w_full()
+        .h(px(24.))
+        .px(px(8.))
         .rounded(px(4.))
         .cursor_pointer()
         .flex()
         .items_center()
-        .justify_center()
-        .hover(move |s| s.bg(p.sel))
-        .child(ove_icon(icon, 11.5, color))
+        .gap(px(7.))
+        .text_size(px(12.))
+        .text_color(color)
+        .hover(move |s| s.bg(p.hover))
+        .child(ove_icon(icon, 12.5, color))
+        .child(label)
 }
 
-fn render_file_action_bar(
+fn render_inline_tree_input(
     wb: &OveWorkbench,
-    action: FileTreeAction,
+    depth: usize,
+    is_dir: bool,
     focused: bool,
+    error: Option<&str>,
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
-    match action {
-        FileTreeAction::ConfirmDelete { target } => div()
-            .mx(px(8.))
-            .my(px(4.))
-            .px(px(8.))
-            .py(px(6.))
-            .rounded(px(6.))
-            .bg(rgb(0xF8EFE0))
-            .border_1()
-            .border_color(p.red)
-            .flex()
-            .flex_col()
-            .gap(px(5.))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(p.text)
-                    .truncate()
-                    .child(format!("Delete {target}?")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .id("file-del-confirm")
-                            .px(px(8.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .bg(p.red)
-                            .text_size(px(11.5))
-                            .text_color(rgb(0xFFFFFF))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_delete_entry(window, cx);
-                            }))
-                            .child("Delete"),
-                    )
-                    .child(
-                        div()
-                            .id("file-del-cancel")
-                            .px(px(8.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .bg(p.bg)
-                            .border_1()
-                            .border_color(p.border2)
-                            .text_size(px(11.5))
-                            .text_color(p.muted)
-                            .hover(|s| s.bg(p.hover))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_file_tree_action(cx);
-                            }))
-                            .child("Cancel"),
-                    ),
-            )
-            .into_any_element(),
-        FileTreeAction::NewFile | FileTreeAction::NewFolder | FileTreeAction::Rename { .. } => {
-            let label = match action {
-                FileTreeAction::NewFile => "New file",
-                FileTreeAction::NewFolder => "New folder",
-                FileTreeAction::Rename { .. } => "Rename",
-                FileTreeAction::ConfirmDelete { .. } => "",
-            };
+    let icon_asset = if is_dir {
+        "ove-icons/folder.svg"
+    } else {
+        "ove-icons/file.svg"
+    };
+    let has_err = error.is_some();
+    let error_text = error.map(ToString::to_string);
+
+    div()
+        .id("tree-inline-input-wrap")
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(
             div()
-                .mx(px(8.))
-                .my(px(4.))
-                .px(px(7.))
-                .py(px(4.))
-                .rounded(px(6.))
-                .bg(p.bg)
-                .border_1()
-                .border_color(if focused { p.accent_ring } else { p.border2 })
+                .h(px(24.))
+                .pl(px(6.))
+                .pr(px(8.))
                 .flex()
-                .flex_col()
-                .gap(px(3.))
-                .child(
+                .items_center()
+                .children((0..depth).map(|_| {
                     div()
+                        .w(px(14.))
+                        .h(px(24.))
+                        .flex_none()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(10.5))
-                        .text_color(p.muted)
-                        .child(label)
-                        .child(
-                            div()
-                                .id("file-act-cancel")
-                                .cursor_pointer()
-                                .px(px(4.))
-                                .rounded(px(3.))
-                                .hover(|s| s.bg(p.hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_file_tree_action(cx);
-                                }))
-                                .child("Cancel"),
-                        ),
-                )
+                        .items_stretch()
+                        .pl(px(8.))
+                        .child(div().w(px(1.)).h_full().bg(p.guide))
+                }))
+                .child(div().w(px(16.)).flex_none())
+                .child(div().mr(px(5.)).flex_none().child(ove_color_icon(icon_asset)))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .h(px(22.))
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(if has_err {
+                            p.red
+                        } else if focused {
+                            p.accent_ring
+                        } else {
+                            p.border2
+                        })
                         .flex()
                         .items_center()
                         .child(
@@ -1636,9 +1848,212 @@ fn render_file_action_bar(
                                 .child(Input::new(&wb.file_action_input).appearance(false).bordered(false)),
                         ),
                 )
-                .into_any_element()
-        }
-    }
+                .child(
+                    div()
+                        .id("tree-inline-cancel")
+                        .ml(px(3.))
+                        .w(px(18.))
+                        .h(px(18.))
+                        .flex_none()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(move |s| s.bg(p.hover))
+                        .tooltip(|window, cx| Tooltip::new("取消 (Esc)").build(window, cx))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_file_tree_action(cx);
+                        }))
+                        .child(ove_icon(IconName::X, 11., p.dim)),
+                ),
+        )
+        .when_some(error_text, |col, msg| {
+            let err_left = 6.0 + (depth as f32) * 14.0 + 16.0;
+            col.child(
+                div()
+                    .ml(px(err_left))
+                    .mr(px(8.))
+                    .mt(px(2.))
+                    .mb(px(3.))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .bg(rgb(0xF8E6E1))
+                    .border_1()
+                    .border_color(p.red)
+                    .text_size(px(11.))
+                    .text_color(p.red)
+                    .whitespace_normal()
+                    .child(msg),
+            )
+        })
+}
+
+fn render_delete_confirm_card(
+    wb: &OveWorkbench,
+    target: &str,
+    p: OvePalette,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    let dirty_tabs = wb.dirty_tabs_for_delete_target(target);
+    let has_dirty = !dirty_tabs.is_empty();
+    let target_label = target.to_string();
+
+    div()
+        .id("file-delete-confirm-card")
+        .mx(px(8.))
+        .my(px(5.))
+        .px(px(8.))
+        .py(px(7.))
+        .rounded(px(6.))
+        .bg(rgb(0xF8EFE0))
+        .border_1()
+        .border_color(if has_dirty { p.amber } else { p.red })
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text)
+                .whitespace_normal()
+                .child(format!("确认删除 {target_label}？")),
+        )
+        .when(has_dirty, |card| {
+            card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.red)
+                            .whitespace_normal()
+                            .child("以下文件有未保存的编辑，请先处理这些缓冲区后再删除："),
+                    )
+                    .children(dirty_tabs.into_iter().map(|(tab_id, rel)| {
+                        div()
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id(("del-dirty-open", tab_id))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .hover(|s| s.text_color(p.accent2))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.activate_tab(tab_id, window, cx);
+                                    }))
+                                    .child(rel),
+                            )
+                            .child(
+                                div()
+                                    .id(("del-dirty-save", tab_id))
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .cursor_pointer()
+                                    .bg(p.accent_soft)
+                                    .text_size(px(10.5))
+                                    .text_color(p.accent2)
+                                    .hover(|s| s.bg(p.hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.save_code_tab(tab_id, cx);
+                                    }))
+                                    .child("保存"),
+                            )
+                            .child(
+                                div()
+                                    .id(("del-dirty-discard", tab_id))
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .cursor_pointer()
+                                    .bg(p.hover)
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted)
+                                    .hover(|s| s.text_color(p.text))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.reload_code_tab_from_disk(tab_id, window, cx);
+                                    }))
+                                    .child("放弃"),
+                            )
+                    })),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(if has_dirty {
+                    div()
+                        .id("file-del-confirm-disabled")
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .cursor_default()
+                        .bg(p.hover)
+                        .border_1()
+                        .border_color(p.border)
+                        .text_size(px(11.5))
+                        .text_color(p.dim)
+                        .tooltip(|window, cx| {
+                            Tooltip::new("请先处理上方未保存的缓冲区").build(window, cx)
+                        })
+                        .child("确认删除")
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("file-del-confirm")
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .bg(p.red)
+                        .text_size(px(11.5))
+                        .text_color(rgb(0xFFFFFF))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_delete_entry(window, cx);
+                        }))
+                        .child("确认删除")
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .id("file-del-cancel")
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(p.border2)
+                        .text_size(px(11.5))
+                        .text_color(p.muted)
+                        .hover(|s| s.bg(p.hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_file_tree_action(cx);
+                        }))
+                        .child("取消"),
+                ),
+        )
 }
 
 fn has_collapsed_ancestor(rel_path: &str, collapsed: &HashSet<String>) -> bool {

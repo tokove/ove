@@ -105,9 +105,16 @@ pub enum RecentItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilesContextMenuTarget {
+    Root,
+    Dir(String),
+    File(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileTreeAction {
-    NewFile,
-    NewFolder,
+    NewFile { parent_dir: Option<String> },
+    NewFolder { parent_dir: Option<String> },
     Rename { target: String },
     ConfirmDelete { target: String },
 }
@@ -143,7 +150,9 @@ pub struct OveWorkbench {
     pub root_collapsed: bool,
     pub collapsed_dirs: HashSet<String>,
     pub selected_tree_path: Option<String>,
+    pub files_context_menu: Option<(FilesContextMenuTarget, Point<Pixels>)>,
     pub file_action: Option<FileTreeAction>,
+    pub file_action_error: Option<String>,
     pub file_action_input: Entity<InputState>,
     pub recent_items: Vec<RecentItem>,
 
@@ -275,12 +284,17 @@ impl OveWorkbench {
         }
 
         let file_action_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Path relative to workspace…")
+            InputState::new(window, cx).placeholder("输入名称，Enter 确认，Esc 取消")
         });
         subscriptions.push(cx.subscribe_in(
             &file_action_input,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if this.file_action_error.take().is_some() {
+                        cx.notify();
+                    }
+                }
                 InputEvent::PressEnter { .. } => {
                     this.submit_file_tree_action(window, cx);
                 }
@@ -340,7 +354,9 @@ impl OveWorkbench {
             root_collapsed: false,
             collapsed_dirs: HashSet::new(),
             selected_tree_path: None,
+            files_context_menu: None,
             file_action: None,
+            file_action_error: None,
             file_action_input,
             recent_items,
             git_summary: GitDiffSummary::default(),
@@ -1375,7 +1391,9 @@ impl OveWorkbench {
         self.root_collapsed = false;
         self.collapsed_dirs.clear();
         self.selected_tree_path = None;
+        self.files_context_menu = None;
         self.file_action = None;
+        self.file_action_error = None;
         self.search_intent = SearchIntent::Empty;
         self.search_matches.clear();
         self.text_search_matches.clear();
@@ -1427,85 +1445,107 @@ impl OveWorkbench {
         cx.notify();
     }
 
-    fn selected_parent_dir_prefix(&self) -> String {
-        let Some(sel) = self.selected_tree_path.as_deref() else {
-            return String::new();
+    pub fn open_files_context_menu(
+        &mut self,
+        target: FilesContextMenuTarget,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_tree_path = match &target {
+            FilesContextMenuTarget::Root => None,
+            FilesContextMenuTarget::Dir(rel) | FilesContextMenuTarget::File(rel) => {
+                Some(rel.clone())
+            }
         };
-        let is_dir = self
-            .project_index
-            .tree
-            .iter()
-            .find(|e| e.relative_path == sel)
-            .is_some_and(|e| e.is_dir);
-        if is_dir {
-            format!("{sel}/")
-        } else if let Some((parent, _)) = sel.rsplit_once('/') {
-            format!("{parent}/")
-        } else {
-            String::new()
+        self.files_context_menu = Some((target, pos));
+        cx.notify();
+    }
+
+    pub fn dismiss_files_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.files_context_menu.take().is_some() {
+            cx.notify();
         }
     }
 
-    pub fn begin_new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn begin_new_file_in(
+        &mut self,
+        parent_dir: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_context_menu = None;
+        self.file_action_error = None;
         self.set_sidebar_visible(true);
         self.left_tab = LeftTab::Files;
         self.root_collapsed = false;
-        let prefill = self.selected_parent_dir_prefix();
-        self.file_action = Some(FileTreeAction::NewFile);
+        if let Some(dir) = parent_dir.as_deref() {
+            expand_dir_and_ancestors(&mut self.collapsed_dirs, dir);
+        }
+        self.file_action = Some(FileTreeAction::NewFile { parent_dir });
         self.file_action_input.update(cx, |s, cx| {
-            s.set_value(prefill, window, cx);
+            s.set_value(String::new(), window, cx);
             s.focus(window, cx);
         });
         cx.notify();
     }
 
-    pub fn begin_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn begin_new_folder_in(
+        &mut self,
+        parent_dir: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_context_menu = None;
+        self.file_action_error = None;
         self.set_sidebar_visible(true);
         self.left_tab = LeftTab::Files;
         self.root_collapsed = false;
-        let prefill = self.selected_parent_dir_prefix();
-        self.file_action = Some(FileTreeAction::NewFolder);
+        if let Some(dir) = parent_dir.as_deref() {
+            expand_dir_and_ancestors(&mut self.collapsed_dirs, dir);
+        }
+        self.file_action = Some(FileTreeAction::NewFolder { parent_dir });
         self.file_action_input.update(cx, |s, cx| {
-            s.set_value(prefill, window, cx);
+            s.set_value(String::new(), window, cx);
             s.focus(window, cx);
         });
         cx.notify();
     }
 
-    pub fn begin_rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = self
-            .selected_tree_path
-            .clone()
-            .or_else(|| self.active_code_rel_path())
-        else {
-            return;
-        };
+    pub fn begin_rename_target(
+        &mut self,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_context_menu = None;
+        self.file_action_error = None;
         self.set_sidebar_visible(true);
         self.left_tab = LeftTab::Files;
-        self.file_action = Some(FileTreeAction::Rename {
-            target: target.clone(),
-        });
+        self.selected_tree_path = Some(target.clone());
+        let current_name = target.rsplit('/').next().unwrap_or(&target).to_string();
+        self.file_action = Some(FileTreeAction::Rename { target });
         self.file_action_input.update(cx, |s, cx| {
-            s.set_value(target, window, cx);
+            s.set_value(current_name, window, cx);
             s.focus(window, cx);
         });
         cx.notify();
     }
 
-    pub fn begin_delete_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(target) = self
-            .selected_tree_path
-            .clone()
-            .or_else(|| self.active_code_rel_path())
-        else {
-            return;
-        };
+    pub fn begin_delete_target(&mut self, target: String, cx: &mut Context<Self>) {
+        self.files_context_menu = None;
+        self.file_action_error = None;
+        self.selected_tree_path = Some(target.clone());
         self.file_action = Some(FileTreeAction::ConfirmDelete { target });
         cx.notify();
     }
 
+    pub fn dirty_tabs_for_delete_target(&self, target: &str) -> Vec<(TabId, String)> {
+        collect_dirty_tabs_under_target(self.tabs.tabs(), target)
+    }
+
     pub fn cancel_file_tree_action(&mut self, cx: &mut Context<Self>) {
         self.file_action = None;
+        self.file_action_error = None;
         cx.notify();
     }
 
@@ -1515,36 +1555,73 @@ impl OveWorkbench {
         };
         let raw_val = self.file_action_input.read(cx).value().to_string();
         match action {
-            FileTreeAction::NewFile => match create_file_in_workspace(&self.workspace_root, &raw_val) {
-                Ok(rel) => {
-                    self.file_action = None;
-                    self.selected_tree_path = Some(rel.clone());
-                    self.spawn_background_index();
-                    self.trigger_git_refresh(cx);
-                    self.open_file_by_rel_path(&rel, window, cx);
-                    self.set_status_notice(format!("Created {rel}"));
-                }
-                Err(err) => {
-                    self.set_status_notice(format!("Create file failed: {err}"));
-                }
-            },
-            FileTreeAction::NewFolder => {
-                match create_dir_in_workspace(&self.workspace_root, &raw_val) {
+            FileTreeAction::NewFile { parent_dir } => {
+                let target_rel = match join_create_path(parent_dir.as_deref(), &raw_val) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        self.file_action_error = Some(msg.to_string());
+                        cx.notify();
+                        return;
+                    }
+                };
+                match create_file_in_workspace(&self.workspace_root, &target_rel) {
                     Ok(rel) => {
                         self.file_action = None;
+                        self.file_action_error = None;
+                        self.root_collapsed = false;
+                        expand_ancestors(&mut self.collapsed_dirs, &rel);
+                        self.selected_tree_path = Some(rel.clone());
+                        self.spawn_background_index();
+                        self.trigger_git_refresh(cx);
+                        self.open_file_by_rel_path(&rel, window, cx);
+                        self.set_status_notice(format!("Created {rel}"));
+                    }
+                    Err(err) => {
+                        self.file_action_error = Some(format_file_tree_error(&err));
+                        self.file_action_input.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                }
+            }
+            FileTreeAction::NewFolder { parent_dir } => {
+                let target_rel = match join_create_path(parent_dir.as_deref(), &raw_val) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        self.file_action_error = Some(msg.to_string());
+                        cx.notify();
+                        return;
+                    }
+                };
+                match create_dir_in_workspace(&self.workspace_root, &target_rel) {
+                    Ok(rel) => {
+                        self.file_action = None;
+                        self.file_action_error = None;
+                        self.root_collapsed = false;
+                        expand_ancestors(&mut self.collapsed_dirs, &rel);
                         self.selected_tree_path = Some(rel.clone());
                         self.spawn_background_index();
                         self.set_status_notice(format!("Created folder {rel}"));
                     }
                     Err(err) => {
-                        self.set_status_notice(format!("Create folder failed: {err}"));
+                        self.file_action_error = Some(format_file_tree_error(&err));
+                        self.file_action_input.update(cx, |s, cx| s.focus(window, cx));
                     }
                 }
             }
             FileTreeAction::Rename { target } => {
-                match rename_in_workspace(&self.workspace_root, &target, &raw_val) {
+                let dest_rel = match resolve_rename_path(&target, &raw_val) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        self.file_action_error = Some(msg.to_string());
+                        cx.notify();
+                        return;
+                    }
+                };
+                match rename_in_workspace(&self.workspace_root, &target, &dest_rel) {
                     Ok(new_rel) => {
                         self.file_action = None;
+                        self.file_action_error = None;
+                        self.root_collapsed = false;
+                        expand_ancestors(&mut self.collapsed_dirs, &new_rel);
                         self.selected_tree_path = Some(new_rel.clone());
                         // Update any open CodeTab referencing the renamed file or folder prefix.
                         let prefix = format!("{target}/");
@@ -1577,7 +1654,8 @@ impl OveWorkbench {
                         self.set_status_notice(format!("Renamed to {new_rel}"));
                     }
                     Err(err) => {
-                        self.set_status_notice(format!("Rename failed: {err}"));
+                        self.file_action_error = Some(format_file_tree_error(&err));
+                        self.file_action_input.update(cx, |s, cx| s.focus(window, cx));
                     }
                 }
             }
@@ -1590,9 +1668,16 @@ impl OveWorkbench {
     }
 
     pub fn confirm_delete_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(FileTreeAction::ConfirmDelete { target }) = self.file_action.take() else {
+        let Some(FileTreeAction::ConfirmDelete { target }) = self.file_action.clone() else {
             return;
         };
+        // Hard guard: never delete a file or folder while affected unsaved buffers remain.
+        if !self.dirty_tabs_for_delete_target(&target).is_empty() {
+            cx.notify();
+            return;
+        }
+        self.file_action = None;
+        self.file_action_error = None;
         match delete_in_workspace(&self.workspace_root, &target) {
             Ok(rel) => {
                 if self.selected_tree_path.as_deref() == Some(rel.as_str()) {
@@ -2391,6 +2476,11 @@ impl OveWorkbench {
         // Escape dismisses active inline overlays (Files CRUD, dirty-close prompt, branch picker)
         // regardless of focus zone; terminal panes consume Escape earlier via stop_propagation.
         if !ks.modifiers.control && !ks.modifiers.alt && ks.key.as_str() == "escape" {
+            if self.files_context_menu.take().is_some() {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.file_action.is_some() {
                 self.cancel_file_tree_action(cx);
                 cx.stop_propagation();
@@ -3018,6 +3108,14 @@ impl Render for OveWorkbench {
             .id("ove-root")
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(Self::handle_global_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.files_context_menu.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .size_full()
             .flex()
             .flex_col()
@@ -3097,6 +3195,79 @@ pub(crate) fn resolve_workbench_column_widths(
     (sb, tm, true)
 }
 
+pub(crate) fn join_create_path(parent_dir: Option<&str>, name: &str) -> Result<String, &'static str> {
+    let trimmed = name.trim().replace('\\', "/");
+    let trimmed = trimmed.trim_matches('/');
+    if trimmed.is_empty() {
+        return Err("名称不能为空");
+    }
+    if let Some(parent) = parent_dir.map(str::trim).filter(|p| !p.is_empty()) {
+        Ok(format!("{parent}/{trimmed}"))
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+pub(crate) fn resolve_rename_path(target: &str, new_name: &str) -> Result<String, &'static str> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err("名称不能为空");
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return Err("重命名时不能包含路径分隔符");
+    }
+    if let Some((parent, _)) = target.rsplit_once('/') {
+        Ok(format!("{parent}/{trimmed}"))
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+pub(crate) fn expand_ancestors(collapsed_dirs: &mut HashSet<String>, rel_path: &str) {
+    let mut cur = rel_path;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        collapsed_dirs.remove(parent);
+        cur = parent;
+    }
+}
+
+pub(crate) fn expand_dir_and_ancestors(collapsed_dirs: &mut HashSet<String>, dir_rel: &str) {
+    collapsed_dirs.remove(dir_rel);
+    expand_ancestors(collapsed_dirs, dir_rel);
+}
+
+pub(crate) fn collect_dirty_tabs_under_target(
+    tabs: &[ove_core::Tab],
+    target: &str,
+) -> Vec<(TabId, String)> {
+    let prefix = format!("{target}/");
+    tabs.iter()
+        .filter_map(|t| match &t.kind {
+            TabKind::Code(c)
+                if c.dirty && (c.relative_path == target || c.relative_path.starts_with(&prefix)) =>
+            {
+                Some((t.id, c.relative_path.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn format_file_tree_error(err: &anyhow::Error) -> String {
+    let msg = err.to_string();
+    if msg.contains("already exists") {
+        "目标名称已存在".to_string()
+    } else if msg.contains("invalid name") {
+        "名称包含无效字符".to_string()
+    } else if msg.contains("cannot be empty") {
+        "名称不能为空".to_string()
+    } else if msg.contains("stay inside workspace") || msg.contains(".git") {
+        "名称路径不合法".to_string()
+    } else {
+        msg
+    }
+}
+
 pub(crate) fn next_tab_index(current: usize, len: usize, forward: bool) -> usize {
     if len == 0 {
         return 0;
@@ -3139,10 +3310,74 @@ fn stable_hash(path: &std::path::Path) -> u64 {
 
 #[cfg(test)]
 mod web_focus_tests {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    use ove_core::{CodeTab, LineEnding, Tab, TabKind};
+
     use super::{
-        FocusZone, derive_web_tab_title, next_tab_index, resolve_workbench_column_widths,
+        FocusZone, collect_dirty_tabs_under_target, derive_web_tab_title, expand_ancestors,
+        join_create_path, next_tab_index, resolve_rename_path, resolve_workbench_column_widths,
         should_refocus_editor, should_sync_address_bar,
     };
+
+    #[::core::prelude::v1::test]
+    fn files_tree_helpers_join_paths_expand_ancestors_and_detect_dirty_tabs() {
+        assert_eq!(join_create_path(None, "foo.rs"), Ok("foo.rs".to_string()));
+        assert_eq!(
+            join_create_path(Some("src/sub"), "bar.rs"),
+            Ok("src/sub/bar.rs".to_string())
+        );
+        assert!(join_create_path(Some("src"), "   ").is_err());
+
+        assert_eq!(
+            resolve_rename_path("src/old.rs", "new.rs"),
+            Ok("src/new.rs".to_string())
+        );
+        assert_eq!(
+            resolve_rename_path("root.txt", "renamed.txt"),
+            Ok("renamed.txt".to_string())
+        );
+        assert!(resolve_rename_path("src/old.rs", "a/b.rs").is_err());
+
+        let mut collapsed = HashSet::from([
+            "a".to_string(),
+            "a/b".to_string(),
+            "other".to_string(),
+        ]);
+        expand_ancestors(&mut collapsed, "a/b/file.rs");
+        assert!(!collapsed.contains("a"));
+        assert!(!collapsed.contains("a/b"));
+        assert!(collapsed.contains("other"));
+
+        let make_code_tab = |id: u64, rel: &str, dirty: bool| Tab {
+            id,
+            title: rel.to_string(),
+            kind: TabKind::Code(CodeTab {
+                path: PathBuf::from(rel),
+                relative_path: rel.to_string(),
+                language: "rust".to_string(),
+                eol: LineEnding::Lf,
+                dirty,
+                disk_conflict: false,
+                disk_snapshot: String::new(),
+            }),
+        };
+        let tabs = vec![
+            make_code_tab(1, "src/a.rs", true),
+            make_code_tab(2, "src/b.rs", false),
+            make_code_tab(3, "src/nested/c.rs", true),
+            make_code_tab(4, "src_other/d.rs", true),
+        ];
+        let dirty = collect_dirty_tabs_under_target(&tabs, "src");
+        assert_eq!(
+            dirty,
+            vec![
+                (1, "src/a.rs".to_string()),
+                (3, "src/nested/c.rs".to_string()),
+            ]
+        );
+    }
 
     #[::core::prelude::v1::test]
     fn resolve_workbench_column_widths_preserves_saved_widths_and_clamps_in_narrow_windows() {

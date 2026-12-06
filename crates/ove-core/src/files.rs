@@ -247,6 +247,13 @@ pub fn resolve_workspace_rel_path(root: &Path, rel: &str) -> anyhow::Result<(Str
                 if text == ".git" {
                     bail!("modifying .git internals is not allowed");
                 }
+                if text.chars().any(|c| {
+                    c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+                }) || text.ends_with('.')
+                    || text.ends_with(' ')
+                {
+                    bail!("invalid name: {text}");
+                }
                 parts.push(text.into_owned());
             }
             Component::CurDir => {}
@@ -510,15 +517,20 @@ mod tests {
 
         assert!(create_file_in_workspace(&dir, "../escape.rs").is_err());
         assert!(create_file_in_workspace(&dir, ".git/config").is_err());
+        assert!(create_file_in_workspace(&dir, "bad:name.rs").is_err());
+        assert!(create_file_in_workspace(&dir, "bad?.rs").is_err());
+        assert!(create_file_in_workspace(&dir, "   ").is_err());
 
         assert_eq!(create_dir_in_workspace(&dir, "notes").unwrap(), "notes");
         assert!(dir.join("notes").is_dir());
+        assert!(create_dir_in_workspace(&dir, "notes").is_err());
 
         assert_eq!(
             create_file_in_workspace(&dir, "notes/todo.md").unwrap(),
             "notes/todo.md"
         );
         assert!(dir.join("notes/todo.md").is_file());
+        assert!(create_file_in_workspace(&dir, "notes/todo.md").is_err());
 
         assert_eq!(
             rename_in_workspace(&dir, "notes/todo.md", "notes/done.md").unwrap(),
