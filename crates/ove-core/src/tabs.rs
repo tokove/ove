@@ -15,11 +15,24 @@ pub struct CodeTab {
     pub disk_snapshot: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffSourceKind {
+    HeadVsWorkingTree,
+    BufferVsDisk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskSyncAction {
+    ReloadClean,
+    ConflictDirty,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffTab {
     pub relative_path: String,
     pub added: usize,
     pub removed: usize,
+    pub source: DiffSourceKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,9 +202,17 @@ impl TabManager {
         Some(removed)
     }
 
-    /// Checks whether a code tab's file on disk diverged from its last saved snapshot.
-    pub fn notify_disk_content(&mut self, relative_path: &str, disk_content: &str) -> bool {
-        let mut conflicted = false;
+    /// Checks whether open code tabs for `relative_path` diverged from their last saved snapshot.
+    ///
+    /// - Clean tabs (`dirty == false`) update their `disk_snapshot` + `eol` and emit `ReloadClean`
+    ///   so the editor view reloads fresh disk contents automatically.
+    /// - Dirty tabs (`dirty == true`) preserve the user's buffer and emit `ConflictDirty`.
+    pub fn notify_disk_content(
+        &mut self,
+        relative_path: &str,
+        disk_content: &str,
+    ) -> Vec<(TabId, DiskSyncAction)> {
+        let mut actions = Vec::new();
         for tab in &mut self.tabs {
             if let TabKind::Code(code) = &mut tab.kind
                 && code.relative_path == relative_path
@@ -199,13 +220,15 @@ impl TabManager {
             {
                 if code.dirty {
                     code.disk_conflict = true;
-                    conflicted = true;
+                    actions.push((tab.id, DiskSyncAction::ConflictDirty));
                 } else {
                     code.disk_snapshot = disk_content.to_string();
+                    code.eol = LineEnding::detect(disk_content);
+                    actions.push((tab.id, DiskSyncAction::ReloadClean));
                 }
             }
         }
-        conflicted
+        actions
     }
 
     fn alloc_id(&mut self) -> TabId {
@@ -256,9 +279,9 @@ mod tests {
     }
 
     #[test]
-    fn detects_external_disk_conflict_when_buffer_is_dirty() {
+    fn detects_external_disk_conflict_when_buffer_is_dirty_and_reloads_when_clean() {
         let mut mgr = TabManager::new();
-        let (id, _) = mgr.open_code_tab(CodeTab {
+        let (dirty_id, _) = mgr.open_code_tab(CodeTab {
             path: PathBuf::from("a.rs"),
             relative_path: "a.rs".into(),
             language: "rust".into(),
@@ -267,10 +290,35 @@ mod tests {
             disk_conflict: false,
             disk_snapshot: "v1".into(),
         });
-        assert!(mgr.notify_disk_content("a.rs", "v2-from-terminal"));
-        let TabKind::Code(code) = &mgr.tab_mut(id).unwrap().kind else {
+        let (clean_id, _) = mgr.open_code_tab(CodeTab {
+            path: PathBuf::from("b.rs"),
+            relative_path: "b.rs".into(),
+            language: "rust".into(),
+            eol: LineEnding::Lf,
+            dirty: false,
+            disk_conflict: false,
+            disk_snapshot: "v1".into(),
+        });
+
+        assert_eq!(
+            mgr.notify_disk_content("a.rs", "v2-from-terminal"),
+            vec![(dirty_id, DiskSyncAction::ConflictDirty)]
+        );
+        assert_eq!(
+            mgr.notify_disk_content("b.rs", "v2\r\nfrom-terminal"),
+            vec![(clean_id, DiskSyncAction::ReloadClean)]
+        );
+
+        let TabKind::Code(dirty_code) = &mgr.tab_mut(dirty_id).unwrap().kind else {
             panic!("expected code tab");
         };
-        assert!(code.disk_conflict);
+        assert!(dirty_code.disk_conflict);
+
+        let TabKind::Code(clean_code) = &mgr.tab_mut(clean_id).unwrap().kind else {
+            panic!("expected code tab");
+        };
+        assert!(!clean_code.disk_conflict);
+        assert_eq!(clean_code.disk_snapshot, "v2\r\nfrom-terminal");
+        assert_eq!(clean_code.eol, LineEnding::Crlf);
     }
 }

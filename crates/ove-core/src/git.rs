@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
+use anyhow::{Context, bail};
 use similar::{ChangeTag, TextDiff};
+
+use crate::files::{FileOpenResult, read_code_file};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileChangeKind {
@@ -27,6 +30,7 @@ impl FileChangeKind {
 pub struct GitFileStat {
     pub path: String,
     pub kind: FileChangeKind,
+    pub staged: bool,
     pub added: usize,
     pub removed: usize,
 }
@@ -35,6 +39,7 @@ pub struct GitFileStat {
 pub struct GitDiffSummary {
     pub is_git_repo: bool,
     pub branch: Option<String>,
+    pub branches: Vec<String>,
     pub files: Vec<GitFileStat>,
     pub total_added: usize,
     pub total_removed: usize,
@@ -42,6 +47,7 @@ pub struct GitDiffSummary {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffLineKind {
+    HunkHeader,
     Context,
     Added,
     Removed,
@@ -67,7 +73,21 @@ fn git_command(root: &Path) -> Command {
     cmd
 }
 
-/// Computes a Git status + per-file +/- line count snapshot for `root`.
+fn run_git_checked(root: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = git_command(root)
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to run git {:?}", args))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("{detail}");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Computes a Git status + per-file +/- line count + staged state + branch list snapshot for `root`.
 /// Intended to be invoked on a background worker thread.
 pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
     let check = git_command(root)
@@ -89,6 +109,8 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let branches = git_list_branches(root);
+
     // `-z` emits NUL-terminated raw UTF-8 paths without octal C-escaping (`core.quotepath`),
     // ensuring CJK/non-ASCII filenames, spaces, and renames parse unambiguously.
     let status_out = git_command(root)
@@ -99,6 +121,7 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
         return GitDiffSummary {
             is_git_repo: true,
             branch,
+            branches,
             ..Default::default()
         };
     };
@@ -123,6 +146,7 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
             let _orig_path = records.next();
         }
 
+        let staged = x != ' ' && x != '?';
         let kind = match (x, y) {
             ('?', '?') => FileChangeKind::Added,
             ('D', _) | (_, 'D') => FileChangeKind::Deleted,
@@ -136,6 +160,7 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
             GitFileStat {
                 path,
                 kind,
+                staged,
                 added: 0,
                 removed: 0,
             },
@@ -160,10 +185,12 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
         apply_numstat_z(&out.stdout, &mut entries);
     }
 
-    // Count lines for untracked / newly added files with 0 recorded numstat.
+    // Count lines for untracked / newly added text files with 0 recorded numstat.
     for entry in entries.values_mut() {
         if entry.kind == FileChangeKind::Added && entry.added == 0 && entry.removed == 0 {
-            if let Ok(content) = std::fs::read_to_string(root.join(&entry.path)) {
+            if let Ok(FileOpenResult::Text { content, .. }) =
+                read_code_file(&root.join(&entry.path))
+            {
                 entry.added = content.lines().count();
             }
         }
@@ -176,10 +203,68 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
     GitDiffSummary {
         is_git_repo: true,
         branch,
+        branches,
         files,
         total_added,
         total_removed,
     }
+}
+
+pub fn git_stage_file(root: &Path, rel_path: &str) -> anyhow::Result<()> {
+    let _ = run_git_checked(root, &["add", "--", rel_path])?;
+    Ok(())
+}
+
+pub fn git_unstage_file(root: &Path, rel_path: &str) -> anyhow::Result<()> {
+    if run_git_checked(root, &["reset", "HEAD", "--", rel_path]).is_ok() {
+        return Ok(());
+    }
+    let _ = run_git_checked(root, &["rm", "--cached", "--", rel_path])?;
+    Ok(())
+}
+
+pub fn git_stage_all(root: &Path) -> anyhow::Result<()> {
+    let _ = run_git_checked(root, &["add", "-A"])?;
+    Ok(())
+}
+
+pub fn git_unstage_all(root: &Path) -> anyhow::Result<()> {
+    if run_git_checked(root, &["reset", "HEAD"]).is_ok() {
+        return Ok(());
+    }
+    let _ = run_git_checked(root, &["rm", "--cached", "-r", "."])?;
+    Ok(())
+}
+
+pub fn git_commit(root: &Path, message: &str) -> anyhow::Result<String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        bail!("commit message cannot be empty");
+    }
+    let out = run_git_checked(root, &["commit", "-m", trimmed])?;
+    Ok(out.lines().next().unwrap_or("Committed").to_string())
+}
+
+pub fn git_list_branches(root: &Path) -> Vec<String> {
+    git_command(root)
+        .args(["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn git_checkout_branch(root: &Path, branch: &str) -> anyhow::Result<()> {
+    let _ = run_git_checked(root, &["checkout", branch])?;
+    Ok(())
 }
 
 fn apply_numstat_z(stdout: &[u8], entries: &mut BTreeMap<String, GitFileStat>) {
@@ -227,7 +312,7 @@ pub fn read_git_head_file(root: &Path, rel_path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Computes a clean line-by-line diff suitable for on-demand rendering in the center stage.
+/// Computes a full line-by-line diff (all lines).
 pub fn compute_line_diff(old_text: &str, new_text: &str) -> Vec<DiffLine> {
     let diff = TextDiff::from_lines(old_text, new_text);
     let mut lines = Vec::new();
@@ -245,6 +330,49 @@ pub fn compute_line_diff(old_text: &str, new_text: &str) -> Vec<DiffLine> {
             text,
         });
     }
+    lines
+}
+
+/// Computes a hunk-collapsed diff with `context_lines` surrounding each changed group,
+/// emitting `DiffLineKind::HunkHeader` (`@@ -old_start,old_len +new_start,new_len @@`).
+pub fn compute_hunk_diff(old_text: &str, new_text: &str, context_lines: usize) -> Vec<DiffLine> {
+    let diff = TextDiff::from_lines(old_text, new_text);
+    let groups = diff.grouped_ops(context_lines);
+    let mut lines = Vec::new();
+
+    for group in groups {
+        let old_start = group.first().map(|op| op.old_range().start + 1).unwrap_or(1);
+        let old_end = group.last().map(|op| op.old_range().end).unwrap_or(0);
+        let new_start = group.first().map(|op| op.new_range().start + 1).unwrap_or(1);
+        let new_end = group.last().map(|op| op.new_range().end).unwrap_or(0);
+        let old_len = old_end.saturating_sub(old_start.saturating_sub(1));
+        let new_len = new_end.saturating_sub(new_start.saturating_sub(1));
+
+        lines.push(DiffLine {
+            kind: DiffLineKind::HunkHeader,
+            old_line: None,
+            new_line: None,
+            text: format!("@@ -{old_start},{old_len} +{new_start},{new_len} @@"),
+        });
+
+        for op in group {
+            for change in diff.iter_changes(&op) {
+                let kind = match change.tag() {
+                    ChangeTag::Equal => DiffLineKind::Context,
+                    ChangeTag::Insert => DiffLineKind::Added,
+                    ChangeTag::Delete => DiffLineKind::Removed,
+                };
+                let text = change.value().trim_end_matches(['\r', '\n']).to_string();
+                lines.push(DiffLine {
+                    kind,
+                    old_line: change.old_index().map(|i| i + 1),
+                    new_line: change.new_index().map(|i| i + 1),
+                    text,
+                });
+            }
+        }
+    }
+
     lines
 }
 
@@ -300,6 +428,65 @@ mod tests {
         assert_eq!(diff[2].text, "beta2");
         assert_eq!(diff[4].kind, DiffLineKind::Added);
         assert_eq!(diff[4].text, "delta");
+    }
+
+    #[test]
+    fn computes_hunk_collapsed_diff_for_large_files() {
+        let old: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+        let new: String = (1..=40)
+            .map(|i| {
+                if i == 25 {
+                    "line 25 edited\n".to_string()
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect();
+
+        let hunks = compute_hunk_diff(&old, &new, 2);
+        assert_eq!(hunks[0].kind, DiffLineKind::HunkHeader);
+        assert!(hunks[0].text.starts_with("@@ -23,"));
+        assert!(hunks.len() < 10, "expected collapsed hunk, got {}", hunks.len());
+        assert!(hunks.iter().any(|l| l.kind == DiffLineKind::Removed && l.text == "line 25"));
+        assert!(hunks.iter().any(|l| l.kind == DiffLineKind::Added && l.text == "line 25 edited"));
+    }
+
+    #[test]
+    fn real_git_stage_unstage_commit_and_branch_switch() {
+        let dir = make_temp_git_repo("ops");
+        fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        git_stage_file(&dir, "a.txt").unwrap();
+        let s1 = collect_git_summary(&dir);
+        assert_eq!(s1.files.len(), 1);
+        assert!(s1.files[0].staged);
+
+        git_commit(&dir, "feat: add a").unwrap();
+        assert!(collect_git_summary(&dir).files.is_empty());
+
+        fs::write(dir.join("a.txt"), "hello\nworld\n").unwrap();
+        let s2 = collect_git_summary(&dir);
+        assert!(!s2.files[0].staged);
+
+        git_stage_all(&dir).unwrap();
+        assert!(collect_git_summary(&dir).files[0].staged);
+
+        git_unstage_file(&dir, "a.txt").unwrap();
+        assert!(!collect_git_summary(&dir).files[0].staged);
+
+        // Create and switch branch
+        let out = Command::new("git")
+            .args(["-C", dir.to_str().unwrap(), "branch", "feature-x"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let branches = git_list_branches(&dir);
+        assert!(branches.contains(&"main".to_string()));
+        assert!(branches.contains(&"feature-x".to_string()));
+
+        git_checkout_branch(&dir, "feature-x").unwrap();
+        assert_eq!(collect_git_summary(&dir).branch.as_deref(), Some("feature-x"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -381,6 +568,7 @@ mod tests {
         assert_eq!(renamed.kind, FileChangeKind::Renamed);
         assert_eq!(renamed.added, 1);
         assert_eq!(renamed.removed, 0);
+        assert!(renamed.staged);
 
         // Make sure old rename source did not leak as a bogus entry.
         assert!(!summary.files.iter().any(|f| f.path == "原名.txt"));

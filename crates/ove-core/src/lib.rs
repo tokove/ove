@@ -11,9 +11,15 @@ pub use files::{
     create_dir_in_workspace, create_file_in_workspace, delete_in_workspace, language_from_path,
     read_code_file, rename_in_workspace,
 };
-pub use git::{DiffLine, DiffLineKind, FileChangeKind, GitDiffSummary, GitFileStat, compute_line_diff};
+pub use git::{
+    DiffLine, DiffLineKind, FileChangeKind, GitDiffSummary, GitFileStat, compute_hunk_diff,
+    compute_line_diff, git_checkout_branch, git_commit, git_list_branches, git_stage_all,
+    git_stage_file, git_unstage_all, git_unstage_file,
+};
 pub use layout::{SplitAxis, TerminalLayoutNode, WorkspaceLayoutState};
 pub use search::{SearchIntent, SearchMatch, classify_search_input, fuzzy_search_files};
-pub use tabs::{CodeTab, DiffTab, Tab, TabId, TabKind, TabManager, WebTab};
+pub use tabs::{
+    CodeTab, DiffSourceKind, DiffTab, DiskSyncAction, Tab, TabId, TabKind, TabManager, WebTab,
+};
 pub use telemetry::{TelemetrySnapshot, TelemetryTracker};
 pub use watcher::{WatchImpact, WorkspaceWatcher, classify_watch_event};
