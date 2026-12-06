@@ -458,16 +458,24 @@ fn render_web_view(
 
     let can_back = nav_snap.as_ref().is_some_and(|s| s.can_go_back);
     let can_fwd = nav_snap.as_ref().is_some_and(|s| s.can_go_forward);
+    let is_loading = nav_snap.as_ref().is_some_and(|s| s.is_loading);
+    let zoom_percent = nav_snap.as_ref().map(|s| s.zoom_percent).unwrap_or(100);
     let current_url_for_ext = nav_snap
         .as_ref()
         .map(|s| s.current_url.clone())
         .unwrap_or_else(|| web.url.clone());
     let (status_dot, status_text) = match &nav_snap {
-        Some(s) if s.init_error.is_some() => (p.red, "Error"),
-        Some(s) if !s.initialized => (p.amber, "Starting…"),
-        Some(s) if s.is_loading => (p.amber, "Loading…"),
-        Some(_) => (p.ok_dot, "200 · WebView2"),
-        None => (p.ok_dot, "200"),
+        Some(s) if s.init_error.is_some() => (p.red, "Error".to_string()),
+        Some(s) if s.last_nav_error.is_some() => (
+            p.red,
+            s.last_nav_error
+                .clone()
+                .unwrap_or_else(|| "Failed".to_string()),
+        ),
+        Some(s) if !s.initialized => (p.amber, "Starting…".to_string()),
+        Some(s) if s.is_loading => (p.amber, "Loading…".to_string()),
+        Some(_) => (p.ok_dot, "WebView2".to_string()),
+        None => (p.dim, "Idle".to_string()),
     };
 
     div()
@@ -501,13 +509,19 @@ fn render_web_view(
                         }),
                     ),
                 )
-                .child(
-                    nav_btn(("web-reload", tab_id), IconName::RotateCw, true, p).on_click(
-                        cx.listener(move |this, _, window, cx| {
+                .child(if is_loading {
+                    nav_btn(("web-stop", tab_id), IconName::X, true, p)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.web_stop(tab_id, cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    nav_btn(("web-reload", tab_id), IconName::RotateCw, true, p)
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.web_reload(tab_id, window, cx);
-                        }),
-                    ),
-                )
+                        }))
+                        .into_any_element()
+                })
                 .child(
                     div()
                         .flex_1()
@@ -549,6 +563,46 @@ fn render_web_view(
                                 .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(status_dot))
                                 .child(status_text),
                         ),
+                )
+                .child(
+                    bar_icon_btn(("web-zoom-out", tab_id), IconName::ZoomOut, p).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.web_zoom_out(tab_id, cx);
+                        }),
+                    ),
+                )
+                .when(zoom_percent != 100, |bar| {
+                    bar.child(
+                        div()
+                            .id(("web-zoom-reset", tab_id))
+                            .h(px(22.))
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .text_color(p.muted)
+                            .hover(move |s| s.bg(p.hover).text_color(p.text))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.web_zoom_reset(tab_id, cx);
+                            }))
+                            .child(format!("{zoom_percent}%")),
+                    )
+                })
+                .child(
+                    bar_icon_btn(("web-zoom-in", tab_id), IconName::ZoomIn, p).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.web_zoom_in(tab_id, cx);
+                        }),
+                    ),
+                )
+                .child(
+                    bar_icon_btn(("web-devtools", tab_id), IconName::Bug, p).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.web_open_devtools(tab_id, cx);
+                        }),
+                    ),
                 )
                 .child(
                     bar_icon_btn(("web-focus-editor", tab_id), IconName::Code, p).on_click(

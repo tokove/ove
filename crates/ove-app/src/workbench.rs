@@ -730,6 +730,40 @@ impl OveWorkbench {
         }
     }
 
+    pub fn web_stop(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if let Some(host) = self.web_hosts.get(&tab_id) {
+            host.update(cx, |h, cx| h.stop_loading(cx));
+        }
+        cx.notify();
+    }
+
+    pub fn web_zoom_in(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if let Some(host) = self.web_hosts.get(&tab_id) {
+            host.update(cx, |h, cx| h.zoom_in(cx));
+        }
+        cx.notify();
+    }
+
+    pub fn web_zoom_out(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if let Some(host) = self.web_hosts.get(&tab_id) {
+            host.update(cx, |h, cx| h.zoom_out(cx));
+        }
+        cx.notify();
+    }
+
+    pub fn web_zoom_reset(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if let Some(host) = self.web_hosts.get(&tab_id) {
+            host.update(cx, |h, cx| h.zoom_reset(cx));
+        }
+        cx.notify();
+    }
+
+    pub fn web_open_devtools(&self, tab_id: TabId, cx: &mut Context<Self>) {
+        if let Some(host) = self.web_hosts.get(&tab_id) {
+            host.read(cx).open_devtools(cx);
+        }
+    }
+
     pub fn open_diff_tab(
         &mut self,
         relative_path: String,
@@ -1864,8 +1898,10 @@ impl OveWorkbench {
             })
             .collect();
 
+        let mut pending_new_tabs: Vec<String> = Vec::new();
         for (tab_id, host) in dirty_web_tabs {
             let snap = host.read(cx).snapshot();
+            pending_new_tabs.extend(host.read(cx).take_new_window_requests());
             let title = derive_web_tab_title(snap.document_title.as_deref(), &snap.current_url);
             if let Some(tab) = self.tabs.tab_mut(tab_id)
                 && let TabKind::Web(web) = &mut tab.kind
@@ -1883,6 +1919,14 @@ impl OveWorkbench {
                 }
             }
             any_dirty = true;
+        }
+
+        for raw_url in pending_new_tabs {
+            if let Some(url) = normalize_address_bar_url(&raw_url) {
+                let display_host = derive_web_tab_title(None, &url);
+                self.open_web_tab(url, display_host, window, cx);
+                any_dirty = true;
+            }
         }
 
         // 2. Consume completed background project index.
@@ -2418,17 +2462,25 @@ impl OveWorkbench {
                         .map(|h| {
                             let snap = h.read(cx).snapshot();
                             if snap.init_error.is_some() {
-                                "Error"
+                                "Error".to_string()
+                            } else if let Some(err) = snap.last_nav_error {
+                                err
                             } else if !snap.initialized {
-                                "Starting…"
+                                "Starting…".to_string()
                             } else if snap.is_loading {
-                                "Loading…"
+                                "Loading…".to_string()
+                            } else if snap.zoom_percent != 100 {
+                                format!("WebView2 · {}%", snap.zoom_percent)
                             } else {
-                                "WebView2"
+                                "WebView2".to_string()
                             }
                         })
-                        .unwrap_or("WebView2");
-                    (format!("{} · {state_label}", w.title), "Web".to_string(), None)
+                        .unwrap_or_else(|| "WebView2".to_string());
+                    (
+                        format!("{} · {state_label}", w.title),
+                        "Web".to_string(),
+                        None,
+                    )
                 }
                 TabKind::Code(c) => {
                     let pos = self
