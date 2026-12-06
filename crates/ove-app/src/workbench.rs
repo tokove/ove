@@ -2297,18 +2297,37 @@ impl OveWorkbench {
     ) {
         let ks = &event.keystroke;
 
-        // Keyboard navigation inside Search / inline Files action bar (`Up` / `Down` / `Escape`).
+        // Escape dismisses active inline overlays (Files CRUD, dirty-close prompt, branch picker)
+        // regardless of focus zone; terminal panes consume Escape earlier via stop_propagation.
+        if !ks.modifiers.control && !ks.modifiers.alt && ks.key.as_str() == "escape" {
+            if self.file_action.is_some() {
+                self.cancel_file_tree_action(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.pending_close_dirty_tab.is_some() || self.pending_close_window_dirty {
+                self.cancel_dirty_close(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.show_branch_picker {
+                self.show_branch_picker = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.focus_zone == FocusZone::Search {
+                if let Some(id) = self.tabs.active_id() {
+                    self.activate_tab(id, window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // Keyboard navigation inside Search (`Up` / `Down`).
         if !ks.modifiers.control && !ks.modifiers.alt && self.focus_zone == FocusZone::Search {
             match ks.key.as_str() {
-                "escape" => {
-                    if self.file_action.is_some() {
-                        self.cancel_file_tree_action(cx);
-                    } else if let Some(id) = self.tabs.active_id() {
-                        self.activate_tab(id, window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
                 "down" if self.left_tab == LeftTab::Search => {
                     let count = match self.search_mode {
                         SearchMode::FilesOrUrl => self.search_matches.len(),
