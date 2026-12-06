@@ -166,6 +166,7 @@ pub struct OveWorkbench {
     // Right integrated terminals
     pub layout_state: WorkspaceLayoutState,
     workspace_generation: u64,
+    terminal_layout_rev: u64,
     pub next_terminal_id: u64,
     pub terminal_panes: HashMap<u64, Entity<TerminalPaneView>>,
     terminal_subscriptions: HashMap<u64, Subscription>,
@@ -339,6 +340,7 @@ impl OveWorkbench {
             tab_subscriptions: HashMap::new(),
             layout_state,
             workspace_generation: 0,
+            terminal_layout_rev: 0,
             next_terminal_id,
             terminal_panes,
             terminal_subscriptions,
@@ -1317,6 +1319,7 @@ impl OveWorkbench {
             .join(format!("layout-v2-{:x}.json", stable_hash(&new_root)));
         self.layout_state = WorkspaceLayoutState::load_or_default(&self.layout_state_path);
         self.workspace_generation = self.workspace_generation.wrapping_add(1);
+        self.terminal_layout_rev = self.terminal_layout_rev.wrapping_add(1);
         self.next_terminal_id = self.layout_state.terminal_tree.max_pane_id() + 1;
 
         self.project_index = ProjectIndex::default();
@@ -1918,6 +1921,7 @@ impl OveWorkbench {
             self.terminal_subscriptions.insert(new_id, sub);
             self.terminal_panes.insert(new_id, pane);
             self.active_terminal_id = new_id;
+            self.terminal_layout_rev = self.terminal_layout_rev.wrapping_add(1);
             self.show_terminals = true;
             self.release_all_webview_focus(cx);
             window.focus(&focus, cx);
@@ -1972,6 +1976,7 @@ impl OveWorkbench {
                 self.active_terminal_id = fresh_id;
             }
         }
+        self.terminal_layout_rev = self.terminal_layout_rev.wrapping_add(1);
         if let Some(active) = self.terminal_panes.get(&self.active_terminal_id) {
             let focus = active.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
@@ -2584,7 +2589,7 @@ impl OveWorkbench {
         let pane_count = self.terminal_panes.len();
         let avail_w = self.layout_state.terminal_dock_width.max(260.0);
         let avail_h = (f32::from(window.viewport_size().height) - 34.0 - 26.0 - 32.0).max(200.0);
-        let ws_gen = self.workspace_generation;
+        let term_rev = self.terminal_layout_rev;
         let weak_wb = cx.entity().downgrade();
         let on_ratio_change: Arc<dyn Fn(&[bool], f32, &mut App)> = Arc::new(move |path, ratio, cx| {
             let _ = weak_wb.update(cx, |this, _| {
@@ -2670,7 +2675,7 @@ impl OveWorkbench {
                         Vec::new(),
                         avail_w,
                         avail_h,
-                        ws_gen,
+                        term_rev,
                         on_ratio_change,
                     )),
             )
