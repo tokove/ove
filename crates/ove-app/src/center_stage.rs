@@ -500,6 +500,9 @@ fn render_web_view(
         .as_ref()
         .map(|s| s.current_url.clone())
         .unwrap_or_else(|| web.url.clone());
+    let has_error = nav_snap
+        .as_ref()
+        .is_some_and(|s| s.init_error.is_some() || s.last_nav_error.is_some());
     let (status_dot, status_text) = match &nav_snap {
         Some(s) if s.init_error.is_some() => (p.red, "Error".to_string()),
         Some(s) if s.last_nav_error.is_some() => (
@@ -513,6 +516,21 @@ fn render_web_view(
         Some(_) => (p.ok_dot, "WebView2".to_string()),
         None => (p.dim, "Idle".to_string()),
     };
+
+    let sidebar_w = if wb.show_sidebar {
+        wb.layout_state.sidebar_width
+    } else {
+        0.0
+    };
+    let term_w = if wb.show_terminals {
+        wb.layout_state.terminal_dock_width
+    } else {
+        0.0
+    };
+    let center_w = (f32::from(window.viewport_size().width) - sidebar_w - term_w).max(260.0);
+    let show_status_label = center_w >= 580.0 || has_error;
+    let show_secondary_tools = center_w >= 520.0;
+    let addr_tooltip = format!("{current_url_for_ext} ({status_text})");
 
     div()
         .flex_1()
@@ -560,19 +578,30 @@ fn render_web_view(
                 })
                 .child(
                     div()
+                        .id(("web-addr-pill", tab_id))
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(120.))
                         .h(px(24.))
-                        .mx(px(6.))
-                        .px(px(8.))
+                        .mx(px(4.))
+                        .px(px(7.))
                         .rounded(px(6.))
                         .bg(p.panel)
                         .border_1()
                         .border_color(if addr_focused { p.accent_ring } else { p.border })
                         .flex()
                         .items_center()
-                        .gap(px(6.))
-                        .child(ove_icon(IconName::Info, 12., p.dim))
+                        .gap(px(5.))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(addr_tooltip.clone()).build(window, cx)
+                        })
+                        .child(
+                            div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(status_dot),
+                        )
                         .child(if let Some(input) = url_input {
                             div()
                                 .flex_1()
@@ -582,57 +611,60 @@ fn render_web_view(
                         } else {
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .text_size(px(12.))
                                 .text_color(p.text)
                                 .truncate()
                                 .child(web.url.clone())
                                 .into_any_element()
                         })
-                        .child(
+                        .when(show_status_label, |pill| {
+                            pill.child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(96.))
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(if has_error { p.red } else { p.dim })
+                                    .child(status_text),
+                            )
+                        }),
+                )
+                .when(show_secondary_tools, |bar| {
+                    bar.child(
+                        bar_icon_btn(("web-zoom-out", tab_id), IconName::ZoomOut, p).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.web_zoom_out(tab_id, cx);
+                            }),
+                        ),
+                    )
+                    .when(zoom_percent != 100, |bar| {
+                        bar.child(
                             div()
-                                .flex_none()
+                                .id(("web-zoom-reset", tab_id))
+                                .h(px(22.))
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.))
                                 .text_size(px(11.))
-                                .text_color(p.dim)
-                                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(status_dot))
-                                .child(status_text),
+                                .text_color(p.muted)
+                                .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.web_zoom_reset(tab_id, cx);
+                                }))
+                                .child(format!("{zoom_percent}%")),
+                        )
+                    })
+                    .child(
+                        bar_icon_btn(("web-zoom-in", tab_id), IconName::ZoomIn, p).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.web_zoom_in(tab_id, cx);
+                            }),
                         ),
-                )
-                .child(
-                    bar_icon_btn(("web-zoom-out", tab_id), IconName::ZoomOut, p).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.web_zoom_out(tab_id, cx);
-                        }),
-                    ),
-                )
-                .when(zoom_percent != 100, |bar| {
-                    bar.child(
-                        div()
-                            .id(("web-zoom-reset", tab_id))
-                            .h(px(22.))
-                            .px(px(5.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.))
-                            .text_color(p.muted)
-                            .hover(move |s| s.bg(p.hover).text_color(p.text))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.web_zoom_reset(tab_id, cx);
-                            }))
-                            .child(format!("{zoom_percent}%")),
                     )
                 })
-                .child(
-                    bar_icon_btn(("web-zoom-in", tab_id), IconName::ZoomIn, p).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.web_zoom_in(tab_id, cx);
-                        }),
-                    ),
-                )
                 .child(
                     bar_icon_btn(("web-devtools", tab_id), IconName::Bug, p).on_click(
                         cx.listener(move |this, _, _, cx| {
@@ -640,13 +672,15 @@ fn render_web_view(
                         }),
                     ),
                 )
-                .child(
-                    bar_icon_btn(("web-focus-editor", tab_id), IconName::Code, p).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.focus_first_code_tab(window, cx);
-                        }),
-                    ),
-                )
+                .when(show_secondary_tools, |bar| {
+                    bar.child(
+                        bar_icon_btn(("web-focus-editor", tab_id), IconName::Code, p).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.focus_first_code_tab(window, cx);
+                            }),
+                        ),
+                    )
+                })
                 .child(
                     bar_icon_btn(("web-open-ext", tab_id), IconName::ExternalLink, p).on_click(
                         cx.listener(move |_this, _, _, cx| {
