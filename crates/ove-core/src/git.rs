@@ -365,6 +365,32 @@ pub enum GitPatchResult {
     },
 }
 
+fn find_rename_source_in_head(root: &Path, git_path: &str) -> Option<String> {
+    let out = git_command(root)
+        .args(["diff", "HEAD", "-M", "--diff-filter=R", "--name-status", "-z"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let mut parts = out.stdout.split(|&b| b == 0).filter(|p| !p.is_empty());
+    while let Some(status) = parts.next() {
+        let status_str = String::from_utf8_lossy(status);
+        if status_str.starts_with('R') {
+            let old_path = parts
+                .next()
+                .map(|b| String::from_utf8_lossy(b).into_owned())?;
+            let new_path = parts
+                .next()
+                .map(|b| String::from_utf8_lossy(b).into_owned())?;
+            if new_path == git_path {
+                return Some(old_path);
+            }
+        } else {
+            let _ = parts.next();
+        }
+    }
+    None
+}
+
 /// Reads the line-by-line diff for `rel_path` using the exact same Git comparison range
 /// (`HEAD` vs working tree, or index/untracked when `HEAD` is unborn) and repository
 /// line-ending configuration (`core.autocrlf` / `.gitattributes`) as `collect_git_summary`.
@@ -375,18 +401,27 @@ pub fn read_git_working_diff(root: &Path, rel_path: &str) -> anyhow::Result<GitP
         .output()
         .is_ok_and(|o| o.status.success());
 
+    let rename_source = if has_head {
+        find_rename_source_in_head(root, &git_path)
+    } else {
+        None
+    };
+
     let diff_out = if has_head {
-        git_command(root)
-            .args([
-                "diff",
-                "HEAD",
-                "--unified=3",
-                "--no-color",
-                "--no-ext-diff",
-                "--",
-                &git_path,
-            ])
-            .output()
+        let mut cmd = git_command(root);
+        cmd.args([
+            "diff",
+            "HEAD",
+            "-M",
+            "--unified=3",
+            "--no-color",
+            "--no-ext-diff",
+            "--",
+        ]);
+        if let Some(old_path) = rename_source.as_deref() {
+            cmd.arg(old_path);
+        }
+        cmd.arg(&git_path).output()
     } else {
         git_command(root)
             .args([
@@ -404,7 +439,21 @@ pub fn read_git_working_diff(root: &Path, rel_path: &str) -> anyhow::Result<GitP
         && out.status.success()
         && !out.stdout.is_empty()
     {
-        return Ok(parse_git_patch_bytes(&out.stdout));
+        let mut parsed = parse_git_patch_bytes(&out.stdout);
+        if let Some(old_path) = rename_source
+            && let GitPatchResult::Lines { ref mut lines, .. } = parsed
+        {
+            lines.insert(
+                0,
+                DiffLine {
+                    kind: DiffLineKind::HunkHeader,
+                    old_line: None,
+                    new_line: None,
+                    text: format!("Renamed: {old_path} → {git_path}"),
+                },
+            );
+        }
+        return Ok(parsed);
     }
 
     // When HEAD is unborn, a newly staged file appears in `git diff --cached`.
@@ -1017,6 +1066,93 @@ mod tests {
         let plain = summary.files.iter().find(|f| f.path == "item1.txt").unwrap();
         assert!(bracket.staged);
         assert!(!plain.staged, "staging item[1].txt must not stage item1.txt");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renamed_file_with_edit_diffs_against_old_path_without_counting_old_lines_as_added() {
+        let dir = make_temp_git_repo("rename_diff");
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        let original: String = (1..=10).map(|i| format!("line {i}\n")).collect();
+        fs::write(dir.join("before.txt"), &original).unwrap();
+        run_git(&["add", "before.txt"]);
+        run_git(&["commit", "-m", "initial 10 lines"]);
+
+        // Rename the 10-line file and append 1 new line (sidebar reports +1, -0).
+        run_git(&["mv", "before.txt", "after.txt"]);
+        fs::write(dir.join("after.txt"), format!("{original}line 11\n")).unwrap();
+
+        let summary = collect_git_summary(&dir);
+        let stat = summary
+            .files
+            .iter()
+            .find(|f| f.path == "after.txt")
+            .unwrap_or_else(|| panic!("missing after.txt in {:?}", summary.files));
+        assert_eq!(stat.kind, FileChangeKind::Renamed);
+        assert_eq!(stat.added, 1);
+        assert_eq!(stat.removed, 0);
+
+        // Opening Diff for `after.txt` must match sidebar (+1, -0), NOT +11.
+        let patch = read_git_working_diff(&dir, "after.txt").unwrap();
+        match patch {
+            GitPatchResult::Lines {
+                lines,
+                added,
+                removed,
+            } => {
+                assert_eq!(added, 1, "renamed file diff should report +1, not +11: {lines:?}");
+                assert_eq!(removed, 0);
+                assert_eq!(
+                    lines
+                        .iter()
+                        .filter(|l| l.kind == DiffLineKind::Added)
+                        .count(),
+                    1
+                );
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.kind == DiffLineKind::Added && l.text == "line 11")
+                );
+            }
+            other => panic!("expected text lines, got {other:?}"),
+        }
+
+        // Pure rename without edits should report +0, -0.
+        fs::write(dir.join("after.txt"), &original).unwrap();
+        let pure_patch = read_git_working_diff(&dir, "after.txt").unwrap();
+        match pure_patch {
+            GitPatchResult::Lines {
+                lines,
+                added,
+                removed,
+            } => {
+                assert_eq!(added, 0);
+                assert_eq!(removed, 0);
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.kind == DiffLineKind::HunkHeader && l.text.contains("before.txt")),
+                    "pure rename should explain origin in header: {lines:?}"
+                );
+            }
+            other => panic!("expected text lines for pure rename, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
