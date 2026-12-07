@@ -1320,6 +1320,7 @@ impl OveWorkbench {
     }
 
     pub fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let was_active = self.tabs.active_id() == Some(id);
         if self.pending_close_dirty_tab == Some(id) {
             self.pending_close_dirty_tab = None;
         }
@@ -1337,8 +1338,12 @@ impl OveWorkbench {
         self.diff_load_seqs.remove(&id);
         self.tabs.close_tab(id);
         self.sync_webview_visibility(cx);
-        if let Some(next_id) = self.tabs.active_id() {
-            self.activate_tab(next_id, window, cx);
+        if was_active {
+            if let Some(next_id) = self.tabs.active_id() {
+                self.activate_tab(next_id, window, cx);
+            } else {
+                cx.notify();
+            }
         } else {
             cx.notify();
         }

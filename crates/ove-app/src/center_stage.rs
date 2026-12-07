@@ -253,13 +253,12 @@ fn render_unified_tab_bar(
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.activate_tab(id, window, cx);
                         }))
-                        .on_mouse_down(
-                            MouseButton::Middle,
-                            cx.listener(move |this, _, window, cx| {
+                        .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if event.is_middle_click() {
                                 cx.stop_propagation();
                                 this.request_close_tab(id, window, cx);
-                            }),
-                        )
+                            }
+                        }))
                         .child(ove_color_icon(icon_asset))
                         .child(div().max_w(px(170.)).truncate().child(label))
                         .when_some(suffix, |row, suf| {
