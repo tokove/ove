@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use url::Url;
 
 use crate::files::{FileOpenResult, read_code_file_with_limit};
@@ -800,23 +801,69 @@ pub fn fuzzy_search_files(paths: &[String], query: &str, limit: usize) -> Vec<Se
     index.search(paths, query, limit)
 }
 
-/// Searches indexed text files under `root` for case-insensitive substring matches of `query`.
+#[inline]
+fn contains_ascii_case_insensitive(haystack: &[u8], lower_needle: &[u8]) -> bool {
+    let n = lower_needle.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first_lower = lower_needle[0];
+    let first_upper = first_lower.to_ascii_uppercase();
+    let last_start = haystack.len() - n;
+    let mut i = 0;
+    while i <= last_start {
+        let b = haystack[i];
+        if b == first_lower || b == first_upper {
+            let mut j = 1;
+            while j < n && haystack[i + j].to_ascii_lowercase() == lower_needle[j] {
+                j += 1;
+            }
+            if j == n {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Searches indexed text files under `root` for case-insensitive substring matches of `query`,
+/// cooperatively stopping and returning `None` as soon as `cancel` becomes `true`.
 /// Skips binary files and files larger than 512 KiB to keep interactive queries fast.
-pub fn search_project_text(
+pub fn search_project_text_cancellable(
     root: &Path,
     file_paths: &[String],
     query: &str,
     limit: usize,
-) -> Vec<TextSearchMatch> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() || limit == 0 {
-        return Vec::new();
+    cancel: &AtomicBool,
+) -> Option<Vec<TextSearchMatch>> {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return None;
     }
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Some(Vec::new());
+    }
+
+    let ascii_needle: Option<Vec<u8>> = trimmed
+        .is_ascii()
+        .then(|| trimmed.bytes().map(|b| b.to_ascii_lowercase()).collect());
+    let unicode_needle = if ascii_needle.is_none() {
+        trimmed.to_lowercase()
+    } else {
+        String::new()
+    };
 
     const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
     let mut results = Vec::new();
 
     for rel in file_paths {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return None;
+        }
         if results.len() >= limit {
             break;
         }
@@ -825,9 +872,19 @@ pub fn search_project_text(
         else {
             continue;
         };
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return None;
+        }
 
         for (idx, line) in content.lines().enumerate() {
-            if line.to_lowercase().contains(&needle) {
+            if (idx & 0xff) == 0 && cancel.load(AtomicOrdering::Relaxed) {
+                return None;
+            }
+            let matched = match &ascii_needle {
+                Some(needle) => contains_ascii_case_insensitive(line.as_bytes(), needle),
+                None => line.to_lowercase().contains(&unicode_needle),
+            };
+            if matched {
                 let preview = line.trim();
                 let preview = if preview.chars().count() > 140 {
                     let clipped: String = preview.chars().take(140).collect();
@@ -847,7 +904,23 @@ pub fn search_project_text(
         }
     }
 
-    results
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return None;
+    }
+    Some(results)
+}
+
+/// Searches indexed text files under `root` for case-insensitive substring matches of `query`.
+/// Skips binary files and files larger than 512 KiB to keep interactive queries fast.
+pub fn search_project_text(
+    root: &Path,
+    file_paths: &[String],
+    query: &str,
+    limit: usize,
+) -> Vec<TextSearchMatch> {
+    let never_cancel = AtomicBool::new(false);
+    search_project_text_cancellable(root, file_paths, query, limit, &never_cancel)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1027,6 +1100,49 @@ mod tests {
         assert_eq!(text_hits[0].path, "a.rs");
         assert_eq!(text_hits[0].line_number, 2);
         assert!(text_hits[0].line_text.contains("FocusGuard"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellable_text_search_aborts_immediately_and_supports_ascii_and_unicode() {
+        let dir = std::env::temp_dir().join(format!(
+            "ove_text_search_cancel_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("notes.txt"),
+            "alpha\naaaaaB needle\nCafé Latte\n中文搜索测试\n",
+        )
+        .unwrap();
+
+        let files = vec!["notes.txt".to_string()];
+
+        // Pre-cancelled token immediately stops and returns None.
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            search_project_text_cancellable(&dir, &files, "alpha", 20, &cancelled).is_none()
+        );
+
+        // Active token finds overlapping ASCII case-insensitive prefix (`aaab` inside `aaaaaB`).
+        let active = AtomicBool::new(false);
+        let ascii_hits =
+            search_project_text_cancellable(&dir, &files, "AAAB", 20, &active).unwrap();
+        assert_eq!(ascii_hits.len(), 1);
+        assert_eq!(ascii_hits[0].line_number, 2);
+
+        // Unicode case-insensitive and CJK queries work accurately too.
+        let uni_hits =
+            search_project_text_cancellable(&dir, &files, "café", 20, &active).unwrap();
+        assert_eq!(uni_hits.len(), 1);
+        assert_eq!(uni_hits[0].line_number, 3);
+
+        let cjk_hits =
+            search_project_text_cancellable(&dir, &files, "搜索", 20, &active).unwrap();
+        assert_eq!(cjk_hits.len(), 1);
+        assert_eq!(cjk_hits[0].line_number, 4);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

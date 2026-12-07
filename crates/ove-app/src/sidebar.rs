@@ -990,6 +990,7 @@ fn render_search_panel(
     let intent = wb.search_intent.clone();
     let matches = wb.search_matches.clone();
     let text_matches = wb.text_search_matches.clone();
+    let text_search_busy = wb.is_text_search_busy();
     let selected_idx = wb.search_selected_idx;
     let search_ms = wb.telemetry.snapshot().last_search_ms;
 
@@ -1228,8 +1229,16 @@ fn render_search_panel(
             },
             SearchMode::TextInFiles => match intent {
                 SearchIntent::FindFiles { query } => {
-                    render_text_matches(&query, &text_matches, selected_idx, search_ms, p, cx)
-                        .into_any_element()
+                    render_text_matches(
+                        &query,
+                        &text_matches,
+                        selected_idx,
+                        search_ms,
+                        text_search_busy,
+                        p,
+                        cx,
+                    )
+                    .into_any_element()
                 }
                 _ => render_recent_list(&wb.recent_history, wb.layout_state.sidebar_width, p, cx)
                     .into_any_element(),
@@ -1514,12 +1523,17 @@ fn render_text_matches(
     matches: &[TextSearchMatch],
     selected_idx: usize,
     search_ms: Option<f64>,
+    is_searching: bool,
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
-    let latency = search_ms
-        .map(|ms| format!("{ms:.2} ms"))
-        .unwrap_or_else(|| "—".to_string());
+    let latency = if is_searching {
+        "Searching…".to_string()
+    } else {
+        search_ms
+            .map(|ms| format!("{ms:.2} ms"))
+            .unwrap_or_else(|| "—".to_string())
+    };
 
     div()
         .flex_1()
@@ -1557,13 +1571,18 @@ fn render_text_matches(
                 .flex()
                 .flex_col()
                 .when(matches.is_empty(), |col| {
+                    let empty_label = if is_searching {
+                        "Searching…".to_string()
+                    } else {
+                        format!("No text matching \"{query}\"")
+                    };
                     col.child(
                         div()
                             .px(px(12.))
                             .py(px(8.))
                             .text_size(px(12.))
                             .text_color(p.dim)
-                            .child(format!("No text matching \"{query}\"")),
+                            .child(empty_label),
                     )
                 })
                 .children(matches.iter().enumerate().map(|(idx, hit)| {
