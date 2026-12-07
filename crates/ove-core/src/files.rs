@@ -7,6 +7,8 @@ use std::time::Instant;
 use anyhow::{Context, bail};
 use ignore::WalkBuilder;
 
+use crate::search::{FileSearchIndex, SearchMatch};
+
 /// Default maximum editable text file size (5 MiB).
 pub const MAX_EDITABLE_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -113,6 +115,7 @@ pub struct ProjectIndex {
     pub root: PathBuf,
     pub tree: Vec<FileEntry>,
     pub file_paths: Vec<String>,
+    pub search_index: FileSearchIndex,
     pub build_duration_ms: f64,
 }
 
@@ -179,6 +182,7 @@ impl ProjectIndex {
         }
 
         file_paths.sort();
+        let search_index = FileSearchIndex::build(&file_paths);
         let mut tree = Vec::with_capacity(file_paths.len() + 32);
         flatten_dir(&tree_builder, "", 0, &mut tree);
 
@@ -186,8 +190,14 @@ impl ProjectIndex {
             root: root.to_path_buf(),
             tree,
             file_paths,
+            search_index,
             build_duration_ms: started.elapsed().as_secs_f64() * 1000.0,
         }
+    }
+
+    /// Runs a fast preprocessed fuzzy filename search returning up to `limit` top-scoring hits.
+    pub fn search_files(&self, query: &str, limit: usize) -> Vec<SearchMatch> {
+        self.search_index.search(&self.file_paths, query, limit)
     }
 }
 

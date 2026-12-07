@@ -20,9 +20,9 @@ pub use git::{
 };
 pub use layout::{SplitAxis, TerminalLayoutNode, WorkspaceLayoutState};
 pub use search::{
-    SearchIntent, SearchMatch, TextSearchMatch, WebSearchTarget, build_web_search_url,
-    classify_search_input, fuzzy_search_files, parse_file_line_query, resolve_web_search_input,
-    search_project_text,
+    FileSearchIndex, SearchIntent, SearchMatch, TextSearchMatch, WebSearchTarget,
+    build_web_search_url, classify_search_input, fuzzy_search_files, parse_file_line_query,
+    resolve_web_search_input, search_project_text,
 };
 pub use tabs::{
     CodeTab, DiffSourceKind, DiffTab, DiskSyncAction, Tab, TabId, TabKind, TabManager, WebTab,

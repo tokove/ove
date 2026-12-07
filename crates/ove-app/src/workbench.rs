@@ -18,9 +18,9 @@ use ove_core::{
     GitDiffSummary, LineEnding, ProjectIndex, SaveCheckOutcome, SearchIntent, SearchMatch,
     SplitAxis, TabId, TabKind, TabManager, TelemetryTracker, TextSearchMatch, WebSearchTarget,
     WorkspaceLayoutState, WorkspaceWatcher, canonicalize_workspace_path, classify_search_input,
-    create_dir_in_workspace, create_file_in_workspace, delete_in_workspace, fuzzy_search_files,
-    language_from_path, logical_line_end_col_and_indent, parse_file_line_query, read_code_file,
-    rename_in_workspace, resolve_web_search_input, save_code_file_checked, search_project_text,
+    create_dir_in_workspace, create_file_in_workspace, delete_in_workspace, language_from_path,
+    logical_line_end_col_and_indent, parse_file_line_query, read_code_file, rename_in_workspace,
+    resolve_web_search_input, save_code_file_checked, search_project_text,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -2467,8 +2467,7 @@ impl OveWorkbench {
         self.text_search_matches.clear();
         match &intent {
             SearchIntent::FindFiles { query } => {
-                self.search_matches =
-                    fuzzy_search_files(&self.project_index.file_paths, query, 50);
+                self.search_matches = self.project_index.search_files(query, 50);
                 self.telemetry
                     .record_search_duration(started.elapsed().as_secs_f64() * 1000.0);
             }
@@ -2883,8 +2882,7 @@ impl OveWorkbench {
             self.index_ready = true;
             self.rebuild_visible_tree_rows();
             if let SearchIntent::FindFiles { ref query } = self.search_intent {
-                self.search_matches =
-                    fuzzy_search_files(&self.project_index.file_paths, query, 50);
+                self.search_matches = self.project_index.search_files(query, 50);
             }
             any_dirty = true;
         }

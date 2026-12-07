@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::path::Path;
 use url::Url;
 
@@ -287,64 +288,469 @@ fn looks_like_ipv4_host(lower: &str) -> bool {
     count == 4
 }
 
-/// Fast, allocation-light fuzzy file path search over a prebuilt path index.
-/// Prefers basename matches, word-boundary hits, consecutive characters, and shorter paths.
-pub fn fuzzy_search_files(paths: &[String], query: &str, limit: usize) -> Vec<SearchMatch> {
-    let (file_query, _) = parse_file_line_query(query);
-    if file_query.is_empty() || limit == 0 {
-        return Vec::new();
-    }
-
-    let needle: Vec<char> = file_query.to_lowercase().chars().collect();
-    let mut matches: Vec<SearchMatch> = paths
-        .iter()
-        .filter_map(|path| score_path(path, &needle))
-        .collect();
-
-    matches.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| a.path.len().cmp(&b.path.len()))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    matches.truncate(limit);
-    matches
+#[derive(Debug, Clone)]
+enum PreprocessedChars {
+    Ascii {
+        lower: Box<[u8]>,
+    },
+    Unicode {
+        orig: Box<[char]>,
+        lower: Box<[char]>,
+        aligned: bool,
+        lower_str: Box<str>,
+    },
 }
 
-fn score_path(path: &str, needle: &[char]) -> Option<SearchMatch> {
-    let haystack: Vec<char> = path.chars().collect();
-    let lower: Vec<char> = haystack
-        .iter()
-        .flat_map(|c| c.to_lowercase())
-        .collect();
+#[derive(Debug, Clone)]
+struct PreprocessedPath {
+    path_idx: usize,
+    char_mask: u64,
+    basename_start: usize,
+    char_len: usize,
+    chars: PreprocessedChars,
+}
 
-    // If case-folding changed char count (rare Unicode), fall back to simple substring match.
-    if lower.len() != haystack.len() {
-        let q: String = needle.iter().collect();
-        if path.to_lowercase().contains(&q) {
-            return Some(SearchMatch {
-                path: path.to_string(),
-                score: 10,
-                matched_indices: Vec::new(),
-            });
+/// Preprocessed path index built once during background workspace indexing so interactive
+/// fuzzy filename queries scan zero-allocation lowercased buffers and retain only the top-K matches.
+#[derive(Debug, Clone, Default)]
+pub struct FileSearchIndex {
+    entries: Vec<PreprocessedPath>,
+}
+
+impl FileSearchIndex {
+    pub fn build(paths: &[String]) -> Self {
+        let mut entries = Vec::with_capacity(paths.len());
+        for (path_idx, path) in paths.iter().enumerate() {
+            entries.push(preprocess_path(path_idx, path));
         }
-        return None;
+        Self { entries }
     }
 
-    let basename_start = haystack
-        .iter()
-        .rposition(|&c| c == '/' || c == '\\')
-        .map(|idx| idx + 1)
-        .unwrap_or(0);
+    pub fn search(&self, paths: &[String], query: &str, limit: usize) -> Vec<SearchMatch> {
+        let (file_query, _) = parse_file_line_query(query);
+        if file_query.is_empty() || limit == 0 || self.entries.is_empty() {
+            return Vec::new();
+        }
 
-    // Try matching strictly inside basename first for higher ranking; if not found, match full path.
-    let indices = find_subsequence(&lower, needle, basename_start)
-        .or_else(|| find_subsequence(&lower, needle, 0))?;
+        let needle_is_ascii = file_query.is_ascii();
+        let needle_ascii: Vec<u8> = if needle_is_ascii {
+            file_query.bytes().map(|b| b.to_ascii_lowercase()).collect()
+        } else {
+            Vec::new()
+        };
+        let needle_chars: Vec<char> = if needle_is_ascii {
+            Vec::new()
+        } else {
+            file_query.to_lowercase().chars().collect()
+        };
+        let needle_mask = if needle_is_ascii {
+            ascii_bytes_mask(&needle_ascii)
+        } else {
+            chars_mask(&needle_chars)
+        };
+        let needle_str_lower = if needle_is_ascii {
+            String::new()
+        } else {
+            needle_chars.iter().collect()
+        };
 
+        let mut heap: BinaryHeap<HeapCandidate<'_>> = BinaryHeap::with_capacity(limit + 1);
+        let mut scratch_indices: Vec<usize> = Vec::with_capacity(file_query.len().max(16));
+
+        for (entry_idx, entry) in self.entries.iter().enumerate() {
+            if (entry.char_mask & needle_mask) != needle_mask {
+                continue;
+            }
+            let Some(path) = paths.get(entry.path_idx) else {
+                continue;
+            };
+            let score = score_preprocessed(
+                entry,
+                path,
+                needle_is_ascii,
+                &needle_ascii,
+                &needle_chars,
+                &needle_str_lower,
+                &mut scratch_indices,
+            );
+            let Some(score) = score else {
+                continue;
+            };
+            let cand = HeapCandidate {
+                score,
+                path_len: path.len(),
+                path: path.as_str(),
+                entry_idx,
+            };
+            if heap.len() < limit {
+                heap.push(cand);
+            } else if let Some(worst) = heap.peek()
+                && cand.is_better_than(worst)
+            {
+                heap.pop();
+                heap.push(cand);
+            }
+        }
+
+        let mut winners: Vec<HeapCandidate<'_>> = heap.into_vec();
+        winners.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.path_len.cmp(&b.path_len))
+                .then_with(|| a.path.cmp(b.path))
+        });
+
+        let mut out = Vec::with_capacity(winners.len());
+        for win in winners {
+            let entry = &self.entries[win.entry_idx];
+            scratch_indices.clear();
+            let _ = score_preprocessed(
+                entry,
+                win.path,
+                needle_is_ascii,
+                &needle_ascii,
+                &needle_chars,
+                &needle_str_lower,
+                &mut scratch_indices,
+            );
+            out.push(SearchMatch {
+                path: win.path.to_string(),
+                score: win.score,
+                matched_indices: scratch_indices.clone(),
+            });
+        }
+        out
+    }
+}
+
+/// Wrapper with inverted ordering so `BinaryHeap::peek()` always holds the *worst* entry
+/// among the currently retained top-K candidates.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct HeapCandidate<'a> {
+    score: i32,
+    path_len: usize,
+    path: &'a str,
+    entry_idx: usize,
+}
+
+impl<'a> HeapCandidate<'a> {
+    #[inline]
+    fn is_better_than(&self, other: &Self) -> bool {
+        self.score
+            .cmp(&other.score)
+            .then_with(|| other.path_len.cmp(&self.path_len))
+            .then_with(|| other.path.cmp(self.path))
+            == Ordering::Greater
+    }
+}
+
+impl Ord for HeapCandidate<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Min-heap by quality: worse candidate compares Greater so peek() returns worst.
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| self.path_len.cmp(&other.path_len))
+            .then_with(|| self.path.cmp(other.path))
+    }
+}
+
+impl PartialOrd for HeapCandidate<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[inline]
+fn ascii_byte_bit(b: u8) -> u64 {
+    match b {
+        b'a'..=b'z' => 1u64 << (b - b'a'),
+        b'A'..=b'Z' => 1u64 << (b - b'A'),
+        b'0'..=b'9' => 1u64 << (26 + (b - b'0')),
+        b'.' => 1u64 << 36,
+        b'_' => 1u64 << 37,
+        b'-' => 1u64 << 38,
+        b'/' | b'\\' => 1u64 << 39,
+        128..=255 => 1u64 << 63,
+        _ => 0,
+    }
+}
+
+#[inline]
+fn ascii_bytes_mask(bytes: &[u8]) -> u64 {
+    let mut mask = 0u64;
+    for &b in bytes {
+        mask |= ascii_byte_bit(b);
+    }
+    mask
+}
+
+#[inline]
+fn chars_mask(chars: &[char]) -> u64 {
+    let mut mask = 0u64;
+    for &ch in chars {
+        if ch.is_ascii() {
+            mask |= ascii_byte_bit(ch as u8);
+        } else {
+            mask |= 1u64 << 63;
+        }
+    }
+    mask
+}
+
+fn preprocess_path(path_idx: usize, path: &str) -> PreprocessedPath {
+    if path.is_ascii() {
+        let bytes = path.as_bytes();
+        let mut lower = Vec::with_capacity(bytes.len());
+        let mut mask = 0u64;
+        let mut basename_start = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            let lb = b.to_ascii_lowercase();
+            lower.push(lb);
+            mask |= ascii_byte_bit(lb);
+            if b == b'/' || b == b'\\' {
+                basename_start = i + 1;
+            }
+        }
+        PreprocessedPath {
+            path_idx,
+            char_mask: mask,
+            basename_start,
+            char_len: bytes.len(),
+            chars: PreprocessedChars::Ascii {
+                lower: lower.into_boxed_slice(),
+            },
+        }
+    } else {
+        let orig: Vec<char> = path.chars().collect();
+        let lower: Vec<char> = orig.iter().flat_map(|c| c.to_lowercase()).collect();
+        let aligned = lower.len() == orig.len();
+        let mask = chars_mask(&lower);
+        let basename_start = orig
+            .iter()
+            .rposition(|&c| c == '/' || c == '\\')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let lower_str: String = lower.iter().collect();
+        PreprocessedPath {
+            path_idx,
+            char_mask: mask,
+            basename_start,
+            char_len: orig.len(),
+            chars: PreprocessedChars::Unicode {
+                orig: orig.into_boxed_slice(),
+                lower: lower.into_boxed_slice(),
+                aligned,
+                lower_str: lower_str.into_boxed_str(),
+            },
+        }
+    }
+}
+
+fn score_preprocessed(
+    entry: &PreprocessedPath,
+    orig_path: &str,
+    needle_is_ascii: bool,
+    needle_ascii: &[u8],
+    needle_chars: &[char],
+    needle_str_lower: &str,
+    indices_buf: &mut Vec<usize>,
+) -> Option<i32> {
+    match &entry.chars {
+        PreprocessedChars::Ascii { lower } => {
+            if !needle_is_ascii {
+                return None;
+            }
+            let orig = orig_path.as_bytes();
+            if !find_subsequence_u8(lower, needle_ascii, entry.basename_start, indices_buf)
+                && !find_subsequence_u8(lower, needle_ascii, 0, indices_buf)
+            {
+                return None;
+            }
+            Some(score_ascii_indices(
+                orig,
+                entry.basename_start,
+                indices_buf,
+            ))
+        }
+        PreprocessedChars::Unicode {
+            orig,
+            lower,
+            aligned,
+            lower_str,
+        } => {
+            if !*aligned {
+                let matched = if needle_is_ascii {
+                    let q = std::str::from_utf8(needle_ascii).unwrap_or("");
+                    lower_str.contains(q)
+                } else {
+                    lower_str.contains(needle_str_lower)
+                };
+                indices_buf.clear();
+                return matched.then_some(10);
+            }
+            let found = if needle_is_ascii {
+                find_subsequence_char_ascii(lower, needle_ascii, entry.basename_start, indices_buf)
+                    || find_subsequence_char_ascii(lower, needle_ascii, 0, indices_buf)
+            } else {
+                find_subsequence_char(lower, needle_chars, entry.basename_start, indices_buf)
+                    || find_subsequence_char(lower, needle_chars, 0, indices_buf)
+            };
+            if !found {
+                return None;
+            }
+            Some(score_char_indices(
+                orig,
+                entry.basename_start,
+                entry.char_len,
+                indices_buf,
+            ))
+        }
+    }
+}
+
+#[inline]
+fn find_subsequence_u8(
+    lower: &[u8],
+    needle: &[u8],
+    start: usize,
+    out: &mut Vec<usize>,
+) -> bool {
+    out.clear();
+    let mut cursor = start;
+    for &b in needle {
+        let mut found = None;
+        while cursor < lower.len() {
+            if lower[cursor] == b {
+                found = Some(cursor);
+                cursor += 1;
+                break;
+            }
+            cursor += 1;
+        }
+        let Some(idx) = found else {
+            return false;
+        };
+        out.push(idx);
+    }
+    true
+}
+
+#[inline]
+fn find_subsequence_char_ascii(
+    lower: &[char],
+    needle: &[u8],
+    start: usize,
+    out: &mut Vec<usize>,
+) -> bool {
+    out.clear();
+    let mut cursor = start;
+    for &b in needle {
+        let target = b as char;
+        let mut found = None;
+        while cursor < lower.len() {
+            if lower[cursor] == target {
+                found = Some(cursor);
+                cursor += 1;
+                break;
+            }
+            cursor += 1;
+        }
+        let Some(idx) = found else {
+            return false;
+        };
+        out.push(idx);
+    }
+    true
+}
+
+#[inline]
+fn find_subsequence_char(
+    lower: &[char],
+    needle: &[char],
+    start: usize,
+    out: &mut Vec<usize>,
+) -> bool {
+    out.clear();
+    let mut cursor = start;
+    for &ch in needle {
+        let mut found = None;
+        while cursor < lower.len() {
+            if lower[cursor] == ch {
+                found = Some(cursor);
+                cursor += 1;
+                break;
+            }
+            cursor += 1;
+        }
+        let Some(idx) = found else {
+            return false;
+        };
+        out.push(idx);
+    }
+    true
+}
+
+#[inline]
+fn score_ascii_indices(orig: &[u8], basename_start: usize, indices: &[usize]) -> i32 {
     let mut score: i32 = 100;
     let mut prev: Option<usize> = None;
 
-    for &idx in &indices {
+    for &idx in indices {
+        if idx >= basename_start {
+            score += 18;
+        } else {
+            score += 6;
+        }
+
+        if idx == basename_start {
+            score += 32;
+        } else if idx == 0 {
+            score += 16;
+        } else {
+            let prev_b = orig[idx - 1];
+            if matches!(prev_b, b'/' | b'\\' | b'_' | b'-' | b'.') {
+                score += 20;
+            } else if prev_b.is_ascii_lowercase() && orig[idx].is_ascii_uppercase() {
+                score += 16;
+            }
+        }
+
+        if let Some(p) = prev {
+            match idx.cmp(&(p + 1)) {
+                Ordering::Equal => score += 24,
+                Ordering::Greater => score -= ((idx - p - 1) as i32).min(12),
+                Ordering::Less => {}
+            }
+        }
+        prev = Some(idx);
+    }
+
+    let basename_len = orig.len().saturating_sub(basename_start);
+    if indices.first().copied() == Some(basename_start) {
+        score += 25;
+        if indices.len() == basename_len {
+            score += 40;
+        }
+    }
+
+    score -= (orig.len() as i32) / 3;
+    score
+}
+
+#[inline]
+fn score_char_indices(
+    haystack: &[char],
+    basename_start: usize,
+    char_len: usize,
+    indices: &[usize],
+) -> i32 {
+    let mut score: i32 = 100;
+    let mut prev: Option<usize> = None;
+
+    for &idx in indices {
         if idx >= basename_start {
             score += 18;
         } else {
@@ -374,8 +780,7 @@ fn score_path(path: &str, needle: &[char]) -> Option<SearchMatch> {
         prev = Some(idx);
     }
 
-    // Bonus for exact basename match or prefix match.
-    let basename_len = haystack.len().saturating_sub(basename_start);
+    let basename_len = char_len.saturating_sub(basename_start);
     if indices.first().copied() == Some(basename_start) {
         score += 25;
         if indices.len() == basename_len {
@@ -383,32 +788,16 @@ fn score_path(path: &str, needle: &[char]) -> Option<SearchMatch> {
         }
     }
 
-    // Mild preference for shallower / shorter paths.
-    score -= (haystack.len() as i32) / 3;
-
-    Some(SearchMatch {
-        path: path.to_string(),
-        score,
-        matched_indices: indices,
-    })
+    score -= (char_len as i32) / 3;
+    score
 }
 
-fn find_subsequence(lower: &[char], needle: &[char], start: usize) -> Option<Vec<usize>> {
-    let mut indices = Vec::with_capacity(needle.len());
-    let mut cursor = start;
-    for &ch in needle {
-        let mut found = None;
-        while cursor < lower.len() {
-            if lower[cursor] == ch {
-                found = Some(cursor);
-                cursor += 1;
-                break;
-            }
-            cursor += 1;
-        }
-        indices.push(found?);
-    }
-    Some(indices)
+/// Fast fuzzy file path search over a slice of paths.
+/// For repeated queries over large projects, prefer [`FileSearchIndex::search`] (or `ProjectIndex::search_files`)
+/// which reuses pre-lowercased paths and bitmasks built during workspace indexing.
+pub fn fuzzy_search_files(paths: &[String], query: &str, limit: usize) -> Vec<SearchMatch> {
+    let index = FileSearchIndex::build(paths);
+    index.search(paths, query, limit)
 }
 
 /// Searches indexed text files under `root` for case-insensitive substring matches of `query`.
@@ -498,6 +887,37 @@ mod tests {
                 engine_name: "Google",
             }
         );
+    }
+
+    #[test]
+    fn preindexed_file_search_retains_top_50_across_40k_paths_and_handles_unicode() {
+        let mut paths = Vec::with_capacity(40_005);
+        for i in 0..40_000 {
+            paths.push(format!("packages/mod_{:03}/src/component_{:05}.rs", i / 200, i));
+        }
+        paths.push("crates/ove-app/src/workbench.rs".into());
+        paths.push("docs/中文说明.md".into());
+        paths.sort();
+
+        let index = FileSearchIndex::build(&paths);
+        let hits = index.search(&paths, "workbench.rs", 50);
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].path, "crates/ove-app/src/workbench.rs");
+
+        // Broad query matching tens of thousands of files strictly retains only the best 50.
+        let broad = index.search(&paths, "comp", 50);
+        assert_eq!(broad.len(), 50);
+        for pair in broad.windows(2) {
+            assert!(
+                pair[0].score > pair[1].score
+                    || (pair[0].score == pair[1].score && pair[0].path.len() <= pair[1].path.len())
+            );
+        }
+
+        // Unicode / CJK query matches preprocessed Unicode paths accurately.
+        let cjk = index.search(&paths, "中文", 50);
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(cjk[0].path, "docs/中文说明.md");
     }
 
     #[test]
