@@ -14,6 +14,7 @@ use ove_core::{
 use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_icon};
 use crate::workbench::{
     FileTreeAction, FilesContextMenuTarget, LeftTab, OveWorkbench, RecentHistory, SearchMode,
+    resolve_workbench_column_widths,
 };
 
 pub fn render_left_sidebar(
@@ -308,7 +309,6 @@ fn render_files_panel(
                         action_focused,
                         action_error.as_deref(),
                         p,
-                        cx,
                     ))
                 })
                 .when(!wb.root_collapsed && !wb.index_ready && visible_entries.is_empty(), |col| {
@@ -347,7 +347,6 @@ fn render_files_panel(
                                     action_focused,
                                     action_error.as_deref(),
                                     p,
-                                    cx,
                                 )
                                 .into_any_element(),
                             );
@@ -525,7 +524,6 @@ fn render_files_panel(
                                     action_focused,
                                     action_error.as_deref(),
                                     p,
-                                    cx,
                                 )
                                 .into_any_element(),
                             );
@@ -1847,6 +1845,34 @@ fn render_recent_list(
         )
 }
 
+pub(crate) fn compute_context_menu_origin(
+    cursor_x: f32,
+    cursor_y: f32,
+    panel_w: f32,
+    panel_h: f32,
+    menu_w: f32,
+    menu_h: f32,
+) -> (f32, f32) {
+    const GAP: f32 = 6.0;
+    const EDGE_PAD: f32 = 6.0;
+
+    let right_x = cursor_x + GAP;
+    let left_px = if right_x + menu_w <= panel_w - EDGE_PAD {
+        right_x.max(EDGE_PAD)
+    } else {
+        (cursor_x - GAP - menu_w).max(EDGE_PAD)
+    };
+
+    let down_y = cursor_y + GAP;
+    let top_px = if down_y + menu_h <= panel_h - EDGE_PAD {
+        down_y.max(4.0)
+    } else {
+        (cursor_y - GAP - menu_h).max(4.0)
+    };
+
+    (left_px, top_px)
+}
+
 fn render_files_context_menu(
     wb: &OveWorkbench,
     target: FilesContextMenuTarget,
@@ -1860,12 +1886,26 @@ fn render_files_context_menu(
         FilesContextMenuTarget::Dir(_) => 4,
         FilesContextMenuTarget::File(_) => 2,
     };
-    let menu_w = 148.0_f32;
+    let menu_w = 136.0_f32;
     let menu_h = (item_count as f32) * 26.0 + 10.0;
-    let sidebar_w = wb.layout_state.sidebar_width.max(190.0);
-    let avail_h = (f32::from(window.viewport_size().height) - 34.0 - 32.0 - 26.0).max(120.0);
-    let left_px = f32::from(pos.x).clamp(6.0, (sidebar_w - menu_w - 6.0).max(6.0));
-    let top_px = (f32::from(pos.y) - 66.0).clamp(4.0, (avail_h - menu_h - 4.0).max(4.0));
+    let viewport = window.viewport_size();
+    let (effective_sidebar_w, _, _) = resolve_workbench_column_widths(
+        f32::from(viewport.width),
+        wb.show_sidebar,
+        wb.layout_state.sidebar_width,
+        wb.show_terminals,
+        wb.layout_state.terminal_dock_width,
+    );
+    let panel_w = effective_sidebar_w.max(190.0);
+    let panel_h = (f32::from(viewport.height) - 34.0 - 32.0 - 26.0).max(120.0);
+    let (left_px, top_px) = compute_context_menu_origin(
+        f32::from(pos.x),
+        f32::from(pos.y) - 66.0,
+        panel_w,
+        panel_h,
+        menu_w,
+        menu_h,
+    );
 
     let mut menu = div()
         .id("files-context-menu")
@@ -2018,7 +2058,6 @@ fn render_inline_tree_input(
     focused: bool,
     error: Option<&str>,
     p: OvePalette,
-    cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
     let icon_asset = if is_dir {
         "ove-icons/folder.svg"
@@ -2051,7 +2090,7 @@ fn render_inline_tree_input(
                         .child(div().w(px(1.)).h_full().bg(p.guide))
                 }))
                 .child(div().w(px(16.)).flex_none())
-                .child(div().mr(px(5.)).flex_none().child(ove_color_icon(icon_asset)))
+                .child(div().mr(px(6.)).flex_none().child(ove_color_icon(icon_asset)))
                 .child(
                     div()
                         .flex_1()
@@ -2076,25 +2115,6 @@ fn render_inline_tree_input(
                                 .min_w_0()
                                 .child(Input::new(&wb.file_action_input).appearance(false).bordered(false)),
                         ),
-                )
-                .child(
-                    div()
-                        .id("tree-inline-cancel")
-                        .ml(px(3.))
-                        .w(px(18.))
-                        .h(px(18.))
-                        .flex_none()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(move |s| s.bg(p.hover))
-                        .tooltip(|window, cx| Tooltip::new("Cancel (Esc)").build(window, cx))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_file_tree_action(cx);
-                        }))
-                        .child(ove_icon(IconName::X, 11., p.dim)),
                 ),
         )
         .when_some(error_text, |col, msg| {
@@ -2343,7 +2363,23 @@ pub(crate) fn middle_elide_with_indices(
 
 #[cfg(test)]
 mod tests {
-    use super::middle_elide_with_indices;
+    use super::{compute_context_menu_origin, middle_elide_with_indices};
+
+    #[::core::prelude::v1::test]
+    fn context_menu_prefers_bottom_right_with_gap_and_flips_left_when_tight() {
+        // Plenty of room on right and bottom -> opens at cursor + 6px gap.
+        let (x, y) = compute_context_menu_origin(40.0, 80.0, 260.0, 500.0, 136.0, 114.0);
+        assert_eq!((x, y), (46.0, 86.0));
+
+        // Near right edge (180 + 6 + 136 = 322 > 254) -> flips left of cursor with 6px gap.
+        let (x_left, y_down) = compute_context_menu_origin(180.0, 80.0, 260.0, 500.0, 136.0, 114.0);
+        assert_eq!((x_left, y_down), (38.0, 86.0));
+        assert!(x_left + 136.0 <= 180.0 - 6.0 + 0.01);
+
+        // Near bottom edge -> flips above cursor with 6px gap.
+        let (x_ok, y_up) = compute_context_menu_origin(40.0, 440.0, 260.0, 500.0, 136.0, 114.0);
+        assert_eq!((x_ok, y_up), (46.0, 320.0));
+    }
 
     #[::core::prelude::v1::test]
     fn middle_elide_keeps_distinguishing_suffix_for_shared_prefixes() {

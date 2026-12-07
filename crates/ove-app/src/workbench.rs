@@ -535,9 +535,7 @@ impl OveWorkbench {
 
         let recent_history = RecentHistory::default();
 
-        let file_action_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Enter name (Enter to confirm, Esc to cancel)")
-        });
+        let file_action_input = cx.new(|cx| InputState::new(window, cx));
         subscriptions.push(cx.subscribe_in(
             &file_action_input,
             window,
@@ -1812,6 +1810,26 @@ impl OveWorkbench {
         }
     }
 
+    fn focus_file_action_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_all_webview_focus(cx);
+        self.file_action_input.update(cx, |s, cx| s.focus(window, cx));
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if matches!(
+                    this.file_action,
+                    Some(
+                        FileTreeAction::NewFile { .. }
+                            | FileTreeAction::NewFolder { .. }
+                            | FileTreeAction::Rename { .. }
+                    )
+                ) {
+                    this.file_action_input.update(cx, |s, cx| s.focus(window, cx));
+                }
+            });
+        });
+    }
+
     pub fn begin_new_file_in(
         &mut self,
         parent_dir: Option<String>,
@@ -1829,8 +1847,8 @@ impl OveWorkbench {
         self.file_action = Some(FileTreeAction::NewFile { parent_dir });
         self.file_action_input.update(cx, |s, cx| {
             s.set_value(String::new(), window, cx);
-            s.focus(window, cx);
         });
+        self.focus_file_action_input(window, cx);
         cx.notify();
     }
 
@@ -1851,8 +1869,8 @@ impl OveWorkbench {
         self.file_action = Some(FileTreeAction::NewFolder { parent_dir });
         self.file_action_input.update(cx, |s, cx| {
             s.set_value(String::new(), window, cx);
-            s.focus(window, cx);
         });
+        self.focus_file_action_input(window, cx);
         cx.notify();
     }
 
@@ -1871,8 +1889,8 @@ impl OveWorkbench {
         self.file_action = Some(FileTreeAction::Rename { target });
         self.file_action_input.update(cx, |s, cx| {
             s.set_value(current_name, window, cx);
-            s.focus(window, cx);
         });
+        self.focus_file_action_input(window, cx);
         cx.notify();
     }
 
