@@ -154,6 +154,60 @@ pub(crate) enum DiffJobSpec {
     },
 }
 
+/// Single-lock state machine coordinating background `collect_git_summary` refreshes.
+/// Publishes completed results and transitions `inflight` / `rerun_needed` atomically under one
+/// mutex so a UI tick reading a result can never race with worker completion and lose a queued refresh.
+#[derive(Debug, Default)]
+pub(crate) struct BgGitSyncState {
+    inflight: bool,
+    rerun_needed: bool,
+    desired_root: PathBuf,
+    desired_gen: u64,
+    latest_summary: Option<(u64, GitDiffSummary)>,
+}
+
+impl BgGitSyncState {
+    pub fn request(&mut self, root: PathBuf, workspace_gen: u64) -> Option<(PathBuf, u64)> {
+        self.desired_root = root;
+        self.desired_gen = workspace_gen;
+        if self.inflight {
+            self.rerun_needed = true;
+            None
+        } else {
+            self.inflight = true;
+            self.rerun_needed = false;
+            Some((self.desired_root.clone(), self.desired_gen))
+        }
+    }
+
+    pub fn finish_and_next(
+        &mut self,
+        run_gen: u64,
+        summary: GitDiffSummary,
+    ) -> Option<(PathBuf, u64)> {
+        if run_gen == self.desired_gen {
+            self.latest_summary = Some((run_gen, summary));
+        }
+        if self.rerun_needed {
+            self.rerun_needed = false;
+            Some((self.desired_root.clone(), self.desired_gen))
+        } else {
+            self.inflight = false;
+            None
+        }
+    }
+
+    pub fn take_completed(&mut self, current_workspace_gen: u64) -> Option<GitDiffSummary> {
+        let (run_gen, summary) = self.latest_summary.take()?;
+        (run_gen == current_workspace_gen).then_some(summary)
+    }
+
+    pub fn on_spawn_failed(&mut self) {
+        self.inflight = false;
+        self.rerun_needed = false;
+    }
+}
+
 /// Per-tab single-flight scheduler for background Diff jobs.
 /// Ensures at most one Diff worker runs per tab at any time; overlapping refresh requests
 /// coalesce into a single trailing rerun so rapid saves never spawn concurrent `git diff` storms.
@@ -297,9 +351,7 @@ pub struct OveWorkbench {
     workspace_watcher: Option<WorkspaceWatcher>,
     bg_index_slot: Arc<Mutex<Option<ProjectIndex>>>,
     bg_index_inflight: Arc<std::sync::atomic::AtomicBool>,
-    bg_git_slot: Arc<Mutex<Option<GitDiffSummary>>>,
-    bg_git_inflight: Arc<std::sync::atomic::AtomicBool>,
-    bg_git_rerun_needed: Arc<std::sync::atomic::AtomicBool>,
+    bg_git_state: Arc<Mutex<BgGitSyncState>>,
     pending_diff_tabs_refresh: bool,
     bg_text_search_slot: Arc<Mutex<Option<(u64, Vec<TextSearchMatch>, f64)>>>,
     text_search_seq: u64,
@@ -499,9 +551,7 @@ impl OveWorkbench {
             workspace_watcher,
             bg_index_slot: Arc::new(Mutex::new(None)),
             bg_index_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            bg_git_slot: Arc::new(Mutex::new(None)),
-            bg_git_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            bg_git_rerun_needed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bg_git_state: Arc::new(Mutex::new(BgGitSyncState::default())),
             pending_diff_tabs_refresh: false,
             bg_text_search_slot: Arc::new(Mutex::new(None)),
             text_search_seq: 0,
@@ -2374,25 +2424,31 @@ impl OveWorkbench {
     }
 
     pub fn trigger_git_refresh(&self, _cx: &mut Context<Self>) {
-        if self
-            .bg_git_inflight
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            self.bg_git_rerun_needed
-                .store(true, std::sync::atomic::Ordering::Release);
+        let Some((initial_root, initial_gen)) = self
+            .bg_git_state
+            .lock()
+            .request(self.workspace_root.clone(), self.workspace_generation)
+        else {
             return;
-        }
-        let root = self.workspace_root.clone();
-        let slot = self.bg_git_slot.clone();
-        let inflight = self.bg_git_inflight.clone();
-        std::thread::Builder::new()
+        };
+        let state = self.bg_git_state.clone();
+        let spawn_res = std::thread::Builder::new()
             .name("ove-git-diff".to_string())
             .spawn(move || {
-                let summary = collect_git_summary(&root);
-                *slot.lock() = Some(summary);
-                inflight.store(false, std::sync::atomic::Ordering::Release);
-            })
-            .ok();
+                let mut current = (initial_root, initial_gen);
+                loop {
+                    let (root, run_gen) = current;
+                    let summary = collect_git_summary(&root);
+                    let next = state.lock().finish_and_next(run_gen, summary);
+                    match next {
+                        Some(next_job) => current = next_job,
+                        None => break,
+                    }
+                }
+            });
+        if spawn_res.is_err() {
+            self.bg_git_state.lock().on_spawn_failed();
+        }
     }
 
     fn start_coalesced_sync_loop(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2528,7 +2584,10 @@ impl OveWorkbench {
         }
 
         // 3. Consume completed background Git diff snapshot (single coalesced refresh pass).
-        let next_summary = self.bg_git_slot.lock().take();
+        let next_summary = self
+            .bg_git_state
+            .lock()
+            .take_completed(self.workspace_generation);
         if let Some(summary) = next_summary {
             let summary_changed = summary != self.git_summary;
             let force_diff_refresh = std::mem::take(&mut self.pending_diff_tabs_refresh);
@@ -2539,12 +2598,6 @@ impl OveWorkbench {
             if summary_changed || force_diff_refresh {
                 self.refresh_open_diff_tabs();
                 any_dirty = true;
-            }
-            if self
-                .bg_git_rerun_needed
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-            {
-                self.trigger_git_refresh(cx);
             }
         }
 
@@ -3656,11 +3709,91 @@ mod web_focus_tests {
     use ove_core::{CodeTab, LineEnding, Tab, TabKind};
 
     use super::{
-        AddressBarSyncAction, DiffJobSpec, DiffTaskScheduler, FocusZone,
+        AddressBarSyncAction, BgGitSyncState, DiffJobSpec, DiffTaskScheduler, FocusZone,
         collect_dirty_tabs_under_target, derive_web_tab_title, expand_ancestors, join_create_path,
         next_tab_index, plan_address_bar_sync, resolve_rename_path,
         resolve_workbench_column_widths, should_refocus_editor,
     };
+
+    #[::core::prelude::v1::test]
+    fn bg_git_sync_state_never_loses_queued_refresh_across_thread_interleavings() {
+        use std::sync::{Arc, Barrier};
+        use ove_core::GitDiffSummary;
+
+        let state = Arc::new(parking_lot::Mutex::new(BgGitSyncState::default()));
+        let root = PathBuf::from("/repo");
+        let make_summary = |branch: &str| GitDiffSummary {
+            is_git_repo: true,
+            branch: Some(branch.to_string()),
+            ..Default::default()
+        };
+
+        // Controlled thread interleaving reproducing the publish/clear race:
+        // Worker finishes run 1, UI immediately reads run 1 while a rerun was queued;
+        // the worker MUST continue into run 2 instead of leaving rerun stranded.
+        let entered_run1 = Arc::new(Barrier::new(2));
+        let proceed_run1 = Arc::new(Barrier::new(2));
+        let finished_run1_publish = Arc::new(Barrier::new(2));
+        let proceed_run2 = Arc::new(Barrier::new(2));
+
+        let initial = state.lock().request(root.clone(), 1).expect("spawns worker");
+        let state_bg = state.clone();
+        let b_enter = entered_run1.clone();
+        let b_proc1 = proceed_run1.clone();
+        let b_pub1 = finished_run1_publish.clone();
+        let b_proc2 = proceed_run2.clone();
+
+        let handle = std::thread::spawn(move || {
+            let mut cur = initial;
+            let mut pass = 0usize;
+            loop {
+                pass += 1;
+                if pass == 1 {
+                    b_enter.wait();
+                    b_proc1.wait();
+                } else if pass == 2 {
+                    b_proc2.wait();
+                }
+                let summary = if pass == 1 {
+                    make_summary("pass-1")
+                } else {
+                    make_summary("pass-2")
+                };
+                let next = state_bg.lock().finish_and_next(cur.1, summary);
+                if pass == 1 {
+                    b_pub1.wait();
+                }
+                match next {
+                    Some(job) => cur = job,
+                    None => break,
+                }
+            }
+            pass
+        });
+
+        // Wait until run 1 is in flight, then queue a refresh while run 1 is still active.
+        entered_run1.wait();
+        assert!(state.lock().request(root.clone(), 1).is_none());
+        proceed_run1.wait();
+
+        // UI consumes pass-1 result right as pass 1 finishes; worker must STILL execute pass 2.
+        finished_run1_publish.wait();
+        let first = state.lock().take_completed(1).expect("pass-1 published");
+        assert_eq!(first.branch.as_deref(), Some("pass-1"));
+
+        proceed_run2.wait();
+        let total_passes = handle.join().unwrap();
+        assert_eq!(total_passes, 2);
+
+        let second = state
+            .lock()
+            .take_completed(1)
+            .expect("queued pass-2 must never be lost");
+        assert_eq!(second.branch.as_deref(), Some("pass-2"));
+
+        // After worker exits, a subsequent refresh immediately starts a fresh worker.
+        assert!(state.lock().request(root, 1).is_some());
+    }
 
     #[::core::prelude::v1::test]
     fn diff_task_scheduler_enforces_single_flight_and_coalesces_rapid_refreshes() {
