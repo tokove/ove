@@ -172,6 +172,129 @@ pub enum FileTreeAction {
     ConfirmDelete { target: String },
 }
 
+/// Flattened, cacheable row descriptor for the virtualized `Files` tree.
+/// Stores only a lightweight index into `ProjectIndex::tree` instead of duplicating paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisibleTreeRow {
+    Root,
+    Entry { tree_idx: usize },
+    InlineInput { depth: usize, is_dir: bool },
+    InlineError { depth: usize },
+    IndexingPlaceholder,
+}
+
+/// Builds the flattened visible row list for the `Files` tree in a single O(N) pass using
+/// preorder directory prefix skipping (zero per-entry path allocations).
+pub(crate) fn build_visible_tree_rows(
+    tree: &[ove_core::FileEntry],
+    root_collapsed: bool,
+    collapsed_dirs: &HashSet<String>,
+    index_ready: bool,
+    file_action: Option<&FileTreeAction>,
+    has_action_error: bool,
+) -> Vec<VisibleTreeRow> {
+    let mut rows = Vec::with_capacity(if root_collapsed { 4 } else { tree.len().min(512) + 4 });
+    rows.push(VisibleTreeRow::Root);
+
+    if let Some(action) = file_action
+        && let FileTreeAction::NewFile { parent_dir: None }
+            | FileTreeAction::NewFolder { parent_dir: None } = action
+    {
+        let is_dir = matches!(action, FileTreeAction::NewFolder { .. });
+        rows.push(VisibleTreeRow::InlineInput { depth: 1, is_dir });
+        if has_action_error {
+            rows.push(VisibleTreeRow::InlineError { depth: 1 });
+        }
+    }
+
+    if root_collapsed {
+        return rows;
+    }
+
+    if !index_ready && tree.is_empty() {
+        rows.push(VisibleTreeRow::IndexingPlaceholder);
+        return rows;
+    }
+
+    let mut skipped_prefix: Option<&str> = None;
+
+    for (tree_idx, entry) in tree.iter().enumerate() {
+        if let Some(prefix) = skipped_prefix {
+            let rel = entry.relative_path.as_str();
+            if rel.len() > prefix.len()
+                && rel.starts_with(prefix)
+                && rel.as_bytes()[prefix.len()] == b'/'
+            {
+                continue;
+            }
+            skipped_prefix = None;
+        }
+
+        let depth = entry.depth + 1;
+        if let Some(FileTreeAction::Rename { target }) = file_action
+            && target == &entry.relative_path
+        {
+            rows.push(VisibleTreeRow::InlineInput {
+                depth,
+                is_dir: entry.is_dir,
+            });
+            if has_action_error {
+                rows.push(VisibleTreeRow::InlineError { depth });
+            }
+            if entry.is_dir && collapsed_dirs.contains(&entry.relative_path) {
+                skipped_prefix = Some(entry.relative_path.as_str());
+            }
+            continue;
+        }
+
+        rows.push(VisibleTreeRow::Entry { tree_idx });
+
+        let child_create = match file_action {
+            Some(FileTreeAction::NewFile {
+                parent_dir: Some(dir),
+            }) if dir == &entry.relative_path => Some(false),
+            Some(FileTreeAction::NewFolder {
+                parent_dir: Some(dir),
+            }) if dir == &entry.relative_path => Some(true),
+            _ => None,
+        };
+        if let Some(is_dir) = child_create {
+            rows.push(VisibleTreeRow::InlineInput {
+                depth: depth + 1,
+                is_dir,
+            });
+            if has_action_error {
+                rows.push(VisibleTreeRow::InlineError { depth: depth + 1 });
+            }
+        }
+
+        if entry.is_dir && collapsed_dirs.contains(&entry.relative_path) {
+            skipped_prefix = Some(entry.relative_path.as_str());
+        }
+    }
+
+    rows
+}
+
+pub(crate) fn compute_git_status_caches(
+    diff: &GitDiffSummary,
+) -> (
+    HashMap<String, ove_core::FileChangeKind>,
+    HashMap<String, ove_core::FileChangeKind>,
+) {
+    let mut file_map = HashMap::with_capacity(diff.files.len());
+    let mut dir_dots = HashMap::new();
+    for stat in &diff.files {
+        file_map.insert(stat.path.clone(), stat.kind);
+        let mut cur = stat.path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            dir_dots.entry(parent.to_string()).or_insert(stat.kind);
+            cur = parent;
+        }
+    }
+    (file_map, dir_dots)
+}
+
 struct BgDiffResult {
     tab_id: TabId,
     seq: u64,
@@ -403,6 +526,8 @@ pub struct OveWorkbench {
     pub index_ready: bool,
     pub root_collapsed: bool,
     pub collapsed_dirs: HashSet<String>,
+    pub visible_tree_rows: Vec<VisibleTreeRow>,
+    pub files_tree_scroll_handle: UniformListScrollHandle,
     pub selected_tree_path: Option<String>,
     pub files_context_menu: Option<(FilesContextMenuTarget, Point<Pixels>)>,
     pub file_action: Option<FileTreeAction>,
@@ -412,6 +537,8 @@ pub struct OveWorkbench {
 
     // Git diff
     pub git_summary: GitDiffSummary,
+    pub git_file_status_map: HashMap<String, ove_core::FileChangeKind>,
+    pub git_dir_status_dots: HashMap<String, ove_core::FileChangeKind>,
     pub commit_input: Entity<TextareaState>,
     pub show_branch_picker: bool,
 
@@ -542,6 +669,7 @@ impl OveWorkbench {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     if this.file_action_error.take().is_some() {
+                        this.rebuild_visible_tree_rows();
                         cx.notify();
                     }
                 }
@@ -604,6 +732,8 @@ impl OveWorkbench {
             index_ready: false,
             root_collapsed: false,
             collapsed_dirs: HashSet::new(),
+            visible_tree_rows: vec![VisibleTreeRow::Root, VisibleTreeRow::IndexingPlaceholder],
+            files_tree_scroll_handle: UniformListScrollHandle::new(),
             selected_tree_path: None,
             files_context_menu: None,
             file_action: None,
@@ -611,6 +741,8 @@ impl OveWorkbench {
             file_action_input,
             recent_history,
             git_summary: GitDiffSummary::default(),
+            git_file_status_map: HashMap::new(),
+            git_dir_status_dots: HashMap::new(),
             commit_input,
             show_branch_picker: false,
             tabs: TabManager::new(),
@@ -1630,8 +1762,31 @@ impl OveWorkbench {
         cx.notify();
     }
 
+    pub fn rebuild_visible_tree_rows(&mut self) {
+        self.visible_tree_rows = build_visible_tree_rows(
+            &self.project_index.tree,
+            self.root_collapsed,
+            &self.collapsed_dirs,
+            self.index_ready,
+            self.file_action.as_ref(),
+            self.file_action_error.is_some(),
+        );
+    }
+
+    fn scroll_inline_tree_input_into_view(&self) {
+        if let Some(idx) = self
+            .visible_tree_rows
+            .iter()
+            .position(|row| matches!(row, VisibleTreeRow::InlineInput { .. }))
+        {
+            self.files_tree_scroll_handle
+                .scroll_to_item(idx, ScrollStrategy::Center);
+        }
+    }
+
     pub fn toggle_root_dir(&mut self, cx: &mut Context<Self>) {
         self.root_collapsed = !self.root_collapsed;
+        self.rebuild_visible_tree_rows();
         cx.notify();
     }
 
@@ -1640,6 +1795,7 @@ impl OveWorkbench {
         if !self.collapsed_dirs.remove(rel) {
             self.collapsed_dirs.insert(rel.to_string());
         }
+        self.rebuild_visible_tree_rows();
         cx.notify();
     }
 
@@ -1743,6 +1899,7 @@ impl OveWorkbench {
         self.files_context_menu = None;
         self.file_action = None;
         self.file_action_error = None;
+        self.rebuild_visible_tree_rows();
         self.search_intent = SearchIntent::Empty;
         self.web_search_target = WebSearchTarget::Empty;
         self.search_matches.clear();
@@ -1751,6 +1908,8 @@ impl OveWorkbench {
         self.search_input
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.git_summary = GitDiffSummary::default();
+        self.git_file_status_map.clear();
+        self.git_dir_status_dots.clear();
         self.show_branch_picker = false;
         self.commit_input
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -1845,6 +2004,8 @@ impl OveWorkbench {
             expand_dir_and_ancestors(&mut self.collapsed_dirs, dir);
         }
         self.file_action = Some(FileTreeAction::NewFile { parent_dir });
+        self.rebuild_visible_tree_rows();
+        self.scroll_inline_tree_input_into_view();
         self.file_action_input.update(cx, |s, cx| {
             s.set_value(String::new(), window, cx);
         });
@@ -1867,6 +2028,8 @@ impl OveWorkbench {
             expand_dir_and_ancestors(&mut self.collapsed_dirs, dir);
         }
         self.file_action = Some(FileTreeAction::NewFolder { parent_dir });
+        self.rebuild_visible_tree_rows();
+        self.scroll_inline_tree_input_into_view();
         self.file_action_input.update(cx, |s, cx| {
             s.set_value(String::new(), window, cx);
         });
@@ -1887,6 +2050,8 @@ impl OveWorkbench {
         self.selected_tree_path = Some(target.clone());
         let current_name = target.rsplit('/').next().unwrap_or(&target).to_string();
         self.file_action = Some(FileTreeAction::Rename { target });
+        self.rebuild_visible_tree_rows();
+        self.scroll_inline_tree_input_into_view();
         self.file_action_input.update(cx, |s, cx| {
             s.set_value(current_name, window, cx);
         });
@@ -1899,6 +2064,7 @@ impl OveWorkbench {
         self.file_action_error = None;
         self.selected_tree_path = Some(target.clone());
         self.file_action = Some(FileTreeAction::ConfirmDelete { target });
+        self.rebuild_visible_tree_rows();
         cx.notify();
     }
 
@@ -1909,6 +2075,7 @@ impl OveWorkbench {
     pub fn cancel_file_tree_action(&mut self, cx: &mut Context<Self>) {
         self.file_action = None;
         self.file_action_error = None;
+        self.rebuild_visible_tree_rows();
         cx.notify();
     }
 
@@ -1923,6 +2090,7 @@ impl OveWorkbench {
                     Ok(p) => p,
                     Err(msg) => {
                         self.file_action_error = Some(msg.to_string());
+                        self.rebuild_visible_tree_rows();
                         cx.notify();
                         return;
                     }
@@ -1934,6 +2102,7 @@ impl OveWorkbench {
                         self.root_collapsed = false;
                         expand_ancestors(&mut self.collapsed_dirs, &rel);
                         self.selected_tree_path = Some(rel.clone());
+                        self.rebuild_visible_tree_rows();
                         self.spawn_background_index();
                         self.trigger_git_refresh(cx);
                         self.open_file_by_rel_path(&rel, window, cx);
@@ -1941,6 +2110,7 @@ impl OveWorkbench {
                     }
                     Err(err) => {
                         self.file_action_error = Some(format_file_tree_error(&err));
+                        self.rebuild_visible_tree_rows();
                         self.file_action_input.update(cx, |s, cx| s.focus(window, cx));
                     }
                 }
@@ -1950,6 +2120,7 @@ impl OveWorkbench {
                     Ok(p) => p,
                     Err(msg) => {
                         self.file_action_error = Some(msg.to_string());
+                        self.rebuild_visible_tree_rows();
                         cx.notify();
                         return;
                     }
@@ -1961,11 +2132,13 @@ impl OveWorkbench {
                         self.root_collapsed = false;
                         expand_ancestors(&mut self.collapsed_dirs, &rel);
                         self.selected_tree_path = Some(rel.clone());
+                        self.rebuild_visible_tree_rows();
                         self.spawn_background_index();
                         self.set_status_notice(format!("Created folder {rel}"));
                     }
                     Err(err) => {
                         self.file_action_error = Some(format_file_tree_error(&err));
+                        self.rebuild_visible_tree_rows();
                         self.file_action_input.update(cx, |s, cx| s.focus(window, cx));
                     }
                 }
@@ -1975,6 +2148,7 @@ impl OveWorkbench {
                     Ok(p) => p,
                     Err(msg) => {
                         self.file_action_error = Some(msg.to_string());
+                        self.rebuild_visible_tree_rows();
                         cx.notify();
                         return;
                     }
@@ -1986,6 +2160,7 @@ impl OveWorkbench {
                         self.root_collapsed = false;
                         expand_ancestors(&mut self.collapsed_dirs, &new_rel);
                         self.selected_tree_path = Some(new_rel.clone());
+                        self.rebuild_visible_tree_rows();
                         // Update any open CodeTab referencing the renamed file or folder prefix.
                         let prefix = format!("{target}/");
                         let ids: Vec<TabId> = self.tabs.tabs().iter().map(|t| t.id).collect();
@@ -2018,6 +2193,7 @@ impl OveWorkbench {
                     }
                     Err(err) => {
                         self.file_action_error = Some(format_file_tree_error(&err));
+                        self.rebuild_visible_tree_rows();
                         self.file_action_input.update(cx, |s, cx| s.focus(window, cx));
                     }
                 }
@@ -2041,6 +2217,7 @@ impl OveWorkbench {
         }
         self.file_action = None;
         self.file_action_error = None;
+        self.rebuild_visible_tree_rows();
         match delete_in_workspace(&self.workspace_root, &target) {
             Ok(rel) => {
                 if self.selected_tree_path.as_deref() == Some(rel.as_str()) {
@@ -2698,11 +2875,13 @@ impl OveWorkbench {
         }
 
         // 2. Consume completed background project index.
-        if let Some(index) = self.bg_index_slot.lock().take() {
+        let next_index = self.bg_index_slot.lock().take();
+        if let Some(index) = next_index {
             self.telemetry
                 .record_project_index(index.build_duration_ms, index.file_paths.len());
             self.project_index = index;
             self.index_ready = true;
+            self.rebuild_visible_tree_rows();
             if let SearchIntent::FindFiles { ref query } = self.search_intent {
                 self.search_matches =
                     fuzzy_search_files(&self.project_index.file_paths, query, 50);
@@ -2730,7 +2909,10 @@ impl OveWorkbench {
             let summary_changed = summary != self.git_summary;
             let force_diff_refresh = std::mem::take(&mut self.pending_diff_tabs_refresh);
             if summary_changed {
+                let (file_map, dir_dots) = compute_git_status_caches(&summary);
                 self.git_summary = summary;
+                self.git_file_status_map = file_map;
+                self.git_dir_status_dots = dir_dots;
                 any_dirty = true;
             }
             if summary_changed || force_diff_refresh {
@@ -4175,5 +4357,93 @@ mod web_focus_tests {
         assert!(hist.remove_web("http://localhost:3000/"));
         assert_eq!(hist.webs.len(), 1);
         assert_eq!(hist.webs[0].url, "https://docs.rs/gpui");
+    }
+
+    #[::core::prelude::v1::test]
+    fn visible_tree_rows_virtualizes_40k_entries_and_skips_collapsed_subtrees() {
+        use ove_core::FileEntry;
+
+        let mut tree = Vec::with_capacity(40_010);
+        tree.push(FileEntry {
+            relative_path: "src".into(),
+            name: "src".into(),
+            depth: 0,
+            is_dir: true,
+            extension: None,
+        });
+        tree.push(FileEntry {
+            relative_path: "src/main.rs".into(),
+            name: "main.rs".into(),
+            depth: 1,
+            is_dir: false,
+            extension: Some("rs".into()),
+        });
+        tree.push(FileEntry {
+            relative_path: "src/nested".into(),
+            name: "nested".into(),
+            depth: 1,
+            is_dir: true,
+            extension: None,
+        });
+        tree.push(FileEntry {
+            relative_path: "src/nested/deep.rs".into(),
+            name: "deep.rs".into(),
+            depth: 2,
+            is_dir: false,
+            extension: Some("rs".into()),
+        });
+        tree.push(FileEntry {
+            relative_path: "src_other".into(),
+            name: "src_other".into(),
+            depth: 0,
+            is_dir: true,
+            extension: None,
+        });
+        for i in 0..40_000 {
+            let name = format!("file_{i:05}.rs");
+            tree.push(FileEntry {
+                relative_path: format!("src_other/{name}"),
+                name,
+                depth: 1,
+                is_dir: false,
+                extension: Some("rs".into()),
+            });
+        }
+
+        // 1. Collapsing `src` must hide `src/*` without hiding `src_other/*`.
+        let collapsed = HashSet::from(["src".to_string()]);
+        let rows = super::build_visible_tree_rows(&tree, false, &collapsed, true, None, false);
+        assert_eq!(rows.len(), 1 + 1 + 1 + 40_000);
+        assert_eq!(rows[0], super::VisibleTreeRow::Root);
+        assert_eq!(rows[1], super::VisibleTreeRow::Entry { tree_idx: 0 }); // src
+        assert_eq!(rows[2], super::VisibleTreeRow::Entry { tree_idx: 4 }); // src_other
+
+        // 2. Creating a new file under `src` with an error inserts InlineInput + InlineError indented +1.
+        let action = super::FileTreeAction::NewFile {
+            parent_dir: Some("src".into()),
+        };
+        let rows_with_input = super::build_visible_tree_rows(
+            &tree,
+            false,
+            &HashSet::new(),
+            true,
+            Some(&action),
+            true,
+        );
+        assert_eq!(
+            rows_with_input[2],
+            super::VisibleTreeRow::InlineInput {
+                depth: 2,
+                is_dir: false,
+            }
+        );
+        assert_eq!(
+            rows_with_input[3],
+            super::VisibleTreeRow::InlineError { depth: 2 }
+        );
+
+        // 3. Collapsing root hides all 40,000+ entries immediately.
+        let root_closed = super::build_visible_tree_rows(&tree, true, &HashSet::new(), true, None, false);
+        assert_eq!(root_closed, vec![super::VisibleTreeRow::Root]);
     }
 }
