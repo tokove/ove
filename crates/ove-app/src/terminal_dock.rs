@@ -712,7 +712,6 @@ impl Render for TerminalPaneView {
         let alt_screen = self.snapshot.as_ref().is_some_and(|s| s.alt_screen);
         let exited = self.snapshot.as_ref().is_some_and(|s| s.exited);
         let display_offset = self.snapshot.as_ref().map(|s| s.display_offset).unwrap_or(0);
-        let rate = self.throughput.approx_lines_per_sec;
 
         let snapshot_for_paint = self.snapshot.clone();
         let selection_for_paint = self.selection;
@@ -725,9 +724,7 @@ impl Render for TerminalPaneView {
         let focus_for_ime = self.focus_handle.clone();
         let pane_entity = cx.entity();
 
-        let meta_text = if rate > 0 {
-            format!("{} · {rate}/s", self.cwd_label)
-        } else if alt_screen {
+        let meta_text = if alt_screen {
             format!("{} · TUI", self.cwd_label)
         } else if exited {
             format!("{} · exited", self.cwd_label)
