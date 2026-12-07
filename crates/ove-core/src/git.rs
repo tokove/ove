@@ -64,7 +64,9 @@ pub struct DiffLine {
 
 fn git_command(root: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.args(["-c", "core.quotepath=false"]).arg("-C").arg(root);
+    cmd.args(["--literal-pathspecs", "-c", "core.quotepath=false"])
+        .arg("-C")
+        .arg(root);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -960,6 +962,61 @@ mod tests {
             }
             other => panic!("expected text patch lines, got {other:?}"),
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_and_stage_treat_glob_metacharacters_as_literal_paths() {
+        let dir = make_temp_git_repo("literal_glob");
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        fs::write(dir.join("item[1].txt"), "base-bracket\n").unwrap();
+        fs::write(dir.join("item1.txt"), "base-plain\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        fs::write(dir.join("item[1].txt"), "base-bracket\nfrom-bracket\n").unwrap();
+        fs::write(dir.join("item1.txt"), "base-plain\nfrom-plain\n").unwrap();
+
+        let patch = read_git_working_diff(&dir, "item[1].txt").unwrap();
+        match patch {
+            GitPatchResult::Lines {
+                lines,
+                added,
+                removed,
+            } => {
+                assert_eq!(added, 1, "expected only item[1].txt addition, lines={lines:?}");
+                assert_eq!(removed, 0);
+                assert!(lines.iter().any(|l| l.text == "from-bracket"));
+                assert!(
+                    !lines.iter().any(|l| l.text == "from-plain"),
+                    "diff for item[1].txt leaked item1.txt changes: {lines:?}"
+                );
+            }
+            other => panic!("expected text lines, got {other:?}"),
+        }
+
+        // Staging item[1].txt must NOT stage item1.txt either.
+        git_stage_file(&dir, "item[1].txt").unwrap();
+        let summary = collect_git_summary(&dir);
+        let bracket = summary.files.iter().find(|f| f.path == "item[1].txt").unwrap();
+        let plain = summary.files.iter().find(|f| f.path == "item1.txt").unwrap();
+        assert!(bracket.staged);
+        assert!(!plain.staged, "staging item[1].txt must not stage item1.txt");
 
         let _ = fs::remove_dir_all(&dir);
     }
