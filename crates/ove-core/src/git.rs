@@ -64,9 +64,15 @@ pub struct DiffLine {
 
 fn git_command(root: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.args(["--literal-pathspecs", "-c", "core.quotepath=false"])
-        .arg("-C")
-        .arg(root);
+    cmd.args([
+        "--literal-pathspecs",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.suppressBlankEmpty=false",
+    ])
+    .arg("-C")
+    .arg(root);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -586,6 +592,8 @@ pub fn parse_git_patch_bytes(stdout: &[u8]) -> GitPatchResult {
     let mut in_hunk = false;
     let mut old_ln = 0usize;
     let mut new_ln = 0usize;
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
 
     for raw in text.lines() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -595,10 +603,12 @@ pub fn parse_git_patch_bytes(stdout: &[u8]) -> GitPatchResult {
             {
                 return GitPatchResult::Binary;
             }
-            if let Some((o_start, n_start)) = parse_hunk_header_starts(line) {
-                in_hunk = true;
+            if let Some((o_start, o_count, n_start, n_count)) = parse_hunk_header(line) {
+                in_hunk = o_count > 0 || n_count > 0;
                 old_ln = o_start;
                 new_ln = n_start;
+                old_rem = o_count;
+                new_rem = n_count;
                 lines.push(DiffLine {
                     kind: DiffLineKind::HunkHeader,
                     old_line: None,
@@ -609,9 +619,12 @@ pub fn parse_git_patch_bytes(stdout: &[u8]) -> GitPatchResult {
             continue;
         }
 
-        if let Some((o_start, n_start)) = parse_hunk_header_starts(line) {
+        if let Some((o_start, o_count, n_start, n_count)) = parse_hunk_header(line) {
+            in_hunk = o_count > 0 || n_count > 0;
             old_ln = o_start;
             new_ln = n_start;
+            old_rem = o_count;
+            new_rem = n_count;
             lines.push(DiffLine {
                 kind: DiffLineKind::HunkHeader,
                 old_line: None,
@@ -623,6 +636,8 @@ pub fn parse_git_patch_bytes(stdout: &[u8]) -> GitPatchResult {
 
         if line.starts_with("diff --git ") {
             in_hunk = false;
+            old_rem = 0;
+            new_rem = 0;
             continue;
         }
 
@@ -634,6 +649,7 @@ pub fn parse_git_patch_bytes(stdout: &[u8]) -> GitPatchResult {
                 text: rest.to_string(),
             });
             new_ln += 1;
+            new_rem = new_rem.saturating_sub(1);
             added += 1;
         } else if let Some(rest) = line.strip_prefix('-') {
             lines.push(DiffLine {
@@ -643,6 +659,7 @@ pub fn parse_git_patch_bytes(stdout: &[u8]) -> GitPatchResult {
                 text: rest.to_string(),
             });
             old_ln += 1;
+            old_rem = old_rem.saturating_sub(1);
             removed += 1;
         } else if let Some(rest) = line.strip_prefix(' ') {
             lines.push(DiffLine {
@@ -653,8 +670,27 @@ pub fn parse_git_patch_bytes(stdout: &[u8]) -> GitPatchResult {
             });
             old_ln += 1;
             new_ln += 1;
+            old_rem = old_rem.saturating_sub(1);
+            new_rem = new_rem.saturating_sub(1);
+        } else if line.is_empty() && old_rem > 0 && new_rem > 0 {
+            // Support patches generated with `diff.suppressBlankEmpty = true`, where blank
+            // context lines omit the leading space prefix.
+            lines.push(DiffLine {
+                kind: DiffLineKind::Context,
+                old_line: Some(old_ln),
+                new_line: Some(new_ln),
+                text: String::new(),
+            });
+            old_ln += 1;
+            new_ln += 1;
+            old_rem = old_rem.saturating_sub(1);
+            new_rem = new_rem.saturating_sub(1);
         }
         // Ignore `\ No newline at end of file` markers cleanly.
+
+        if old_rem == 0 && new_rem == 0 {
+            in_hunk = false;
+        }
     }
 
     GitPatchResult::Lines {
@@ -664,14 +700,21 @@ pub fn parse_git_patch_bytes(stdout: &[u8]) -> GitPatchResult {
     }
 }
 
-fn parse_hunk_header_starts(line: &str) -> Option<(usize, usize)> {
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
     let rest = line.strip_prefix("@@ -")?;
     let end_marker = rest.find(" @@")?;
     let header_body = &rest[..end_marker];
     let (old_part, new_part) = header_body.split_once(" +")?;
-    let old_start = old_part.split(',').next()?.parse::<usize>().ok()?;
-    let new_start = new_part.split(',').next()?.parse::<usize>().ok()?;
-    Some((old_start, new_start))
+    let parse_span = |part: &str| -> Option<(usize, usize)> {
+        if let Some((start_s, count_s)) = part.split_once(',') {
+            Some((start_s.parse().ok()?, count_s.parse().ok()?))
+        } else {
+            Some((part.parse().ok()?, 1))
+        }
+    };
+    let (old_start, old_count) = parse_span(old_part)?;
+    let (new_start, new_count) = parse_span(new_part)?;
+    Some((old_start, old_count, new_start, new_count))
 }
 
 /// Computes a full line-by-line diff (all lines).
@@ -1264,6 +1307,72 @@ mod tests {
             ),
             "expected TooLarge for deleted tracked >5 MiB file, got {del_res:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_preserves_blank_context_line_numbers_even_with_suppress_blank_empty() {
+        // 1. Direct parser check: suppressed blank context line (`""` instead of `" "`) must
+        // keep line 2 as Context and report line 3's change at line 3 (NOT line 2).
+        let suppressed_patch = b"diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n line1\n\n-old3\n+new3\n";
+        match parse_git_patch_bytes(suppressed_patch) {
+            GitPatchResult::Lines {
+                lines,
+                added,
+                removed,
+            } => {
+                assert_eq!((added, removed), (1, 1));
+                assert!(lines.iter().any(|l| {
+                    l.kind == DiffLineKind::Context
+                        && l.old_line == Some(2)
+                        && l.new_line == Some(2)
+                        && l.text.is_empty()
+                }));
+                let rem = lines.iter().find(|l| l.kind == DiffLineKind::Removed).unwrap();
+                let add = lines.iter().find(|l| l.kind == DiffLineKind::Added).unwrap();
+                assert_eq!(rem.old_line, Some(3));
+                assert_eq!(add.new_line, Some(3));
+            }
+            other => panic!("expected lines, got {other:?}"),
+        }
+
+        // 2. Real Git repo with `diff.suppressBlankEmpty=true` enabled.
+        let dir = make_temp_git_repo("suppress_blank_empty");
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["config", "diff.suppressBlankEmpty", "true"]);
+        fs::write(dir.join("notes.txt"), "line1\n\nold3\n").unwrap();
+        run_git(&["add", "notes.txt"]);
+        run_git(&["commit", "-m", "init"]);
+
+        fs::write(dir.join("notes.txt"), "line1\n\nnew3\n").unwrap();
+        match read_git_working_diff(&dir, "notes.txt").unwrap() {
+            GitPatchResult::Lines {
+                lines,
+                added,
+                removed,
+            } => {
+                assert_eq!((added, removed), (1, 1));
+                let rem = lines.iter().find(|l| l.kind == DiffLineKind::Removed).unwrap();
+                let add = lines.iter().find(|l| l.kind == DiffLineKind::Added).unwrap();
+                assert_eq!(rem.old_line, Some(3), "expected line 3 removed: {lines:?}");
+                assert_eq!(add.new_line, Some(3), "expected line 3 added: {lines:?}");
+            }
+            other => panic!("expected lines, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
