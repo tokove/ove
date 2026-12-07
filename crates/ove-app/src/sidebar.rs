@@ -738,7 +738,7 @@ fn render_diff_panel(
                             .py(px(10.))
                             .text_size(px(12.))
                             .text_color(p.muted)
-                            .child("当前文件夹不是 Git 仓库，打开 Git 仓库后可查看实时差异、暂存与提交。"),
+                            .child("This folder is not a Git repository. Open a Git repository to view diffs, stage changes, and commit."),
                     )
                 })
                 .when(diff.is_git_repo && diff.files.is_empty(), |col| {
@@ -884,9 +884,9 @@ fn render_diff_panel(
         // Editable Commit box (only rendered inside a Git repository)
         .when(diff.is_git_repo, |col| {
             let disabled_tip = if staged_count == 0 {
-                "请先暂存变更后再提交"
+                "Stage changes before committing"
             } else {
-                "请输入提交消息后再提交"
+                "Enter a commit message before committing"
             };
             col.child(
                 div()
@@ -1671,7 +1671,7 @@ fn render_files_context_menu(
         FilesContextMenuTarget::Root => {
             menu = menu
                 .child(
-                    ctx_menu_row("ctx-root-new-file", IconName::FilePlus, "新建文件", p.text, p)
+                    ctx_menu_row("ctx-root-new-file", IconName::FilePlus, "New File", p.text, p)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.begin_new_file_in(None, window, cx);
                         })),
@@ -1680,7 +1680,7 @@ fn render_files_context_menu(
                     ctx_menu_row(
                         "ctx-root-new-dir",
                         IconName::FolderPlus,
-                        "新建文件夹",
+                        "New Folder",
                         p.text,
                         p,
                     )
@@ -1689,7 +1689,7 @@ fn render_files_context_menu(
                     })),
                 )
                 .child(
-                    ctx_menu_row("ctx-root-refresh", IconName::RefreshCw, "刷新", p.text, p)
+                    ctx_menu_row("ctx-root-refresh", IconName::RefreshCw, "Refresh", p.text, p)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dismiss_files_context_menu(cx);
                             this.refresh_workspace_index(cx);
@@ -1703,7 +1703,7 @@ fn render_files_context_menu(
             let dir_del = dir;
             menu = menu
                 .child(
-                    ctx_menu_row("ctx-dir-new-file", IconName::FilePlus, "新建文件", p.text, p)
+                    ctx_menu_row("ctx-dir-new-file", IconName::FilePlus, "New File", p.text, p)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.begin_new_file_in(Some(dir_file.clone()), window, cx);
                         })),
@@ -1712,7 +1712,7 @@ fn render_files_context_menu(
                     ctx_menu_row(
                         "ctx-dir-new-dir",
                         IconName::FolderPlus,
-                        "新建文件夹",
+                        "New Folder",
                         p.text,
                         p,
                     )
@@ -1721,14 +1721,14 @@ fn render_files_context_menu(
                     })),
                 )
                 .child(
-                    ctx_menu_row("ctx-dir-rename", IconName::Pencil, "重命名", p.text, p).on_click(
+                    ctx_menu_row("ctx-dir-rename", IconName::Pencil, "Rename", p.text, p).on_click(
                         cx.listener(move |this, _, window, cx| {
                             this.begin_rename_target(dir_ren.clone(), window, cx);
                         }),
                     ),
                 )
                 .child(
-                    ctx_menu_row("ctx-dir-delete", IconName::X, "删除", p.red, p).on_click(
+                    ctx_menu_row("ctx-dir-delete", IconName::X, "Delete", p.red, p).on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.begin_delete_target(dir_del.clone(), cx);
                         }),
@@ -1740,13 +1740,13 @@ fn render_files_context_menu(
             let file_del = file;
             menu = menu
                 .child(
-                    ctx_menu_row("ctx-file-rename", IconName::Pencil, "重命名", p.text, p)
+                    ctx_menu_row("ctx-file-rename", IconName::Pencil, "Rename", p.text, p)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.begin_rename_target(file_ren.clone(), window, cx);
                         })),
                 )
                 .child(
-                    ctx_menu_row("ctx-file-delete", IconName::X, "删除", p.red, p).on_click(
+                    ctx_menu_row("ctx-file-delete", IconName::X, "Delete", p.red, p).on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.begin_delete_target(file_del.clone(), cx);
                         }),
@@ -1861,7 +1861,7 @@ fn render_inline_tree_input(
                         .items_center()
                         .justify_center()
                         .hover(move |s| s.bg(p.hover))
-                        .tooltip(|window, cx| Tooltip::new("取消 (Esc)").build(window, cx))
+                        .tooltip(|window, cx| Tooltip::new("Cancel (Esc)").build(window, cx))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.cancel_file_tree_action(cx);
                         }))
@@ -1919,7 +1919,7 @@ fn render_delete_confirm_card(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text)
                 .whitespace_normal()
-                .child(format!("确认删除 {target_label}？")),
+                .child(format!("Delete {target_label}?")),
         )
         .when(has_dirty, |card| {
             card.child(
@@ -1932,7 +1932,7 @@ fn render_delete_confirm_card(
                             .text_size(px(11.))
                             .text_color(p.red)
                             .whitespace_normal()
-                            .child("以下文件有未保存的编辑，请先处理这些缓冲区后再删除："),
+                            .child("The following files have unsaved changes. Save or discard them before deleting:"),
                     )
                     .children(dirty_tabs.into_iter().map(|(tab_id, rel)| {
                         div()
@@ -1975,7 +1975,7 @@ fn render_delete_confirm_card(
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.save_code_tab(tab_id, cx);
                                     }))
-                                    .child("保存"),
+                                    .child("Save"),
                             )
                             .child(
                                 div()
@@ -1992,7 +1992,7 @@ fn render_delete_confirm_card(
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.reload_code_tab_from_disk(tab_id, window, cx);
                                     }))
-                                    .child("放弃"),
+                                    .child("Discard"),
                             )
                     })),
             )
@@ -2015,9 +2015,9 @@ fn render_delete_confirm_card(
                         .text_size(px(11.5))
                         .text_color(p.dim)
                         .tooltip(|window, cx| {
-                            Tooltip::new("请先处理上方未保存的缓冲区").build(window, cx)
+                            Tooltip::new("Resolve the unsaved buffers above first").build(window, cx)
                         })
-                        .child("确认删除")
+                        .child("Delete")
                         .into_any_element()
                 } else {
                     div()
@@ -2032,7 +2032,7 @@ fn render_delete_confirm_card(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.confirm_delete_entry(window, cx);
                         }))
-                        .child("确认删除")
+                        .child("Delete")
                         .into_any_element()
                 })
                 .child(
@@ -2051,7 +2051,7 @@ fn render_delete_confirm_card(
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.cancel_file_tree_action(cx);
                         }))
-                        .child("取消"),
+                        .child("Cancel"),
                 ),
         )
 }

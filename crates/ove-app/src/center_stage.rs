@@ -392,7 +392,7 @@ fn render_code_view(
                                     rgba(0x00000000).into()
                                 })
                                 .hover(move |s| s.bg(p.hover))
-                                .tooltip(|window, cx| Tooltip::new("编辑器选项").build(window, cx))
+                                .tooltip(|window, cx| Tooltip::new("Editor options").build(window, cx))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_editor_menu(cx);
                                 }))
@@ -438,9 +438,9 @@ fn render_code_view(
                                 btn.child(ove_icon(IconName::Check, 11., p.accent2))
                             })
                             .child(if wrap_on {
-                                "自动换行：开"
+                                "Word Wrap: On"
                             } else {
-                                "自动换行：关"
+                                "Word Wrap: Off"
                             }),
                     ),
             )
@@ -577,9 +577,9 @@ fn render_web_view(
     let addr_tooltip = format!("{current_url_for_ext} ({status_text})");
     let web_menu_open = wb.show_web_menu;
     let web_menu_tip = if zoom_percent != 100 {
-        format!("页面菜单（当前缩放 {zoom_percent}%）")
+        format!("Page menu (Zoom {zoom_percent}%)")
     } else {
-        "页面菜单".to_string()
+        "Page menu".to_string()
     };
 
     div()
@@ -738,6 +738,7 @@ fn render_web_view(
                         div()
                             .w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap(px(6.))
@@ -748,7 +749,7 @@ fn render_web_view(
                                     .gap(px(6.))
                                     .text_size(px(11.5))
                                     .text_color(p.muted)
-                                    .child("缩放")
+                                    .child("Zoom")
                                     .child(
                                         div()
                                             .font_family("monospace")
@@ -767,21 +768,19 @@ fn render_web_view(
                                     .items_center()
                                     .gap(px(4.))
                                     .child(
-                                        web_menu_chip(("web-zoom-out", tab_id), "缩小", p).on_click(
-                                            cx.listener(move |this, _, _, cx| {
+                                        web_menu_chip(("web-zoom-out", tab_id), "Zoom Out", p)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.web_zoom_out(tab_id, cx);
-                                            }),
-                                        ),
+                                            })),
                                     )
                                     .child(
-                                        web_menu_chip(("web-zoom-in", tab_id), "放大", p).on_click(
-                                            cx.listener(move |this, _, _, cx| {
+                                        web_menu_chip(("web-zoom-in", tab_id), "Zoom In", p)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.web_zoom_in(tab_id, cx);
-                                            }),
-                                        ),
+                                            })),
                                     )
                                     .child(
-                                        web_menu_chip(("web-zoom-reset", tab_id), "恢复 100%", p)
+                                        web_menu_chip(("web-zoom-reset", tab_id), "Reset 100%", p)
                                             .when(zoom_percent != 100, |btn| {
                                                 btn.bg(p.accent_soft)
                                                     .border_color(p.accent_border)
@@ -798,13 +797,14 @@ fn render_web_view(
                         div()
                             .w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.))
                             .child(
                                 web_menu_action(
                                     ("web-devtools", tab_id),
                                     IconName::Bug,
-                                    "开发者工具",
+                                    "DevTools",
                                     p,
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -816,7 +816,7 @@ fn render_web_view(
                                 web_menu_action(
                                     ("web-open-ext", tab_id),
                                     IconName::ExternalLink,
-                                    "在外部浏览器打开",
+                                    "Open in Browser",
                                     p,
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -886,7 +886,7 @@ fn render_diff_view(
                         div()
                             .text_size(px(11.5))
                             .text_color(p.dim)
-                            .child("刷新中…"),
+                            .child("Refreshing…"),
                     )
                 })
                 .child(
@@ -936,7 +936,7 @@ fn render_diff_view(
                             .py(px(12.))
                             .text_size(px(12.))
                             .text_color(p.muted)
-                            .child("正在后台计算差异…"),
+                            .child("Computing diff…"),
                     )
                 })
                 .children(lines.into_iter().map(|line| {

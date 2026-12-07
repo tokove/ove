@@ -442,7 +442,7 @@ impl OveWorkbench {
         }
 
         let file_action_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入名称，Enter 确认，Esc 取消")
+            InputState::new(window, cx).placeholder("Enter name (Enter to confirm, Esc to cancel)")
         });
         subscriptions.push(cx.subscribe_in(
             &file_action_input,
@@ -2967,9 +2967,9 @@ impl OveWorkbench {
             .child({
                 let sidebar_visible = self.show_sidebar;
                 let tip = if sidebar_visible {
-                    "隐藏侧栏"
+                    "Hide Sidebar"
                 } else {
-                    "显示侧栏"
+                    "Show Sidebar"
                 };
                 div()
                     .id("title-sidebar-btn")
@@ -3202,7 +3202,7 @@ impl OveWorkbench {
                         div()
                             .text_size(px(12.))
                             .text_color(p.muted)
-                            .child("当前没有运行中的终端会话"),
+                            .child("No active terminal session"),
                     )
                     .child(
                         div()
@@ -3223,7 +3223,7 @@ impl OveWorkbench {
                                 this.open_fresh_terminal(window, cx);
                             }))
                             .child(ove_icon(IconName::Terminal, 13., rgb(0xFFFFFF).into()))
-                            .child("打开终端"),
+                            .child("Open Terminal"),
                     )
                     .into_any_element()
             })
@@ -3524,7 +3524,7 @@ pub(crate) fn join_create_path(parent_dir: Option<&str>, name: &str) -> Result<S
     let trimmed = name.trim().replace('\\', "/");
     let trimmed = trimmed.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("名称不能为空");
+        return Err("Name cannot be empty");
     }
     if let Some(parent) = parent_dir.map(str::trim).filter(|p| !p.is_empty()) {
         Ok(format!("{parent}/{trimmed}"))
@@ -3536,10 +3536,10 @@ pub(crate) fn join_create_path(parent_dir: Option<&str>, name: &str) -> Result<S
 pub(crate) fn resolve_rename_path(target: &str, new_name: &str) -> Result<String, &'static str> {
     let trimmed = new_name.trim();
     if trimmed.is_empty() {
-        return Err("名称不能为空");
+        return Err("Name cannot be empty");
     }
     if trimmed.contains('/') || trimmed.contains('\\') {
-        return Err("重命名时不能包含路径分隔符");
+        return Err("Name cannot contain path separators");
     }
     if let Some((parent, _)) = target.rsplit_once('/') {
         Ok(format!("{parent}/{trimmed}"))
@@ -3581,13 +3581,13 @@ pub(crate) fn collect_dirty_tabs_under_target(
 fn format_file_tree_error(err: &anyhow::Error) -> String {
     let msg = err.to_string();
     if msg.contains("already exists") {
-        "目标名称已存在".to_string()
+        "Target already exists".to_string()
     } else if msg.contains("invalid name") {
-        "名称包含无效字符".to_string()
+        "Name contains invalid characters".to_string()
     } else if msg.contains("cannot be empty") {
-        "名称不能为空".to_string()
+        "Name cannot be empty".to_string()
     } else if msg.contains("stay inside workspace") || msg.contains(".git") {
-        "名称路径不合法".to_string()
+        "Invalid path".to_string()
     } else {
         msg
     }

@@ -843,7 +843,7 @@ impl Render for TerminalPaneView {
                                 rgba(0x00000000).into()
                             })
                             .hover(move |s| s.bg(p.hover))
-                            .tooltip(|window, cx| Tooltip::new("窗格操作").build(window, cx))
+                            .tooltip(|window, cx| Tooltip::new("Pane actions").build(window, cx))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -877,7 +877,7 @@ impl Render for TerminalPaneView {
                             pane_menu_row(
                                 ("term-menu-split-h", pane_id),
                                 IconName::Columns2,
-                                "左右分屏",
+                                "Split Right",
                                 p.text,
                                 p,
                             )
@@ -894,7 +894,7 @@ impl Render for TerminalPaneView {
                             pane_menu_row(
                                 ("term-menu-split-v", pane_id),
                                 IconName::Rows2,
-                                "上下分屏",
+                                "Split Down",
                                 p.text,
                                 p,
                             )
@@ -912,7 +912,7 @@ impl Render for TerminalPaneView {
                                 pane_menu_row(
                                     ("term-menu-restart", pane_id),
                                     IconName::RefreshCw,
-                                    "重启终端",
+                                    "Restart Terminal",
                                     p.text,
                                     p,
                                 )
@@ -926,7 +926,7 @@ impl Render for TerminalPaneView {
                             pane_menu_row(
                                 ("term-menu-close", pane_id),
                                 IconName::X,
-                                "关闭窗格",
+                                "Close Pane",
                                 p.red,
                                 p,
                             )
