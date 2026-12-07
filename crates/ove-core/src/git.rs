@@ -199,9 +199,12 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
     // Count lines for untracked / newly added text files with 0 recorded numstat.
     for entry in entries.values_mut() {
         if entry.kind == FileChangeKind::Added && entry.added == 0 && entry.removed == 0 {
-            if let Ok(FileOpenResult::Text { content, .. }) =
-                read_code_file(&root.join(&entry.path))
-            {
+            let full_path = root.join(&entry.path);
+            if std::fs::symlink_metadata(&full_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                if let Ok(target) = std::fs::read_link(&full_path) {
+                    entry.added = target.to_string_lossy().lines().count();
+                }
+            } else if let Ok(FileOpenResult::Text { content, .. }) = read_code_file(&full_path) {
                 entry.added = content.lines().count();
             }
         }
@@ -412,8 +415,10 @@ fn git_object_size(root: &Path, spec: &str) -> Option<u64> {
 pub fn read_git_working_diff(root: &Path, rel_path: &str) -> anyhow::Result<GitPatchResult> {
     let git_path = rel_path.replace('\\', "/");
 
-    // Enforce the 5 MiB size guard for tracked and untracked working-tree files before spawning `git diff`.
-    if let Ok(meta) = std::fs::metadata(root.join(rel_path))
+    // Enforce the 5 MiB size guard for regular working-tree files before spawning `git diff`.
+    // Use `symlink_metadata` so symlinks are never judged by their target file's size.
+    if let Ok(meta) = std::fs::symlink_metadata(root.join(rel_path))
+        && !meta.file_type().is_symlink()
         && meta.is_file()
         && meta.len() > MAX_EDITABLE_FILE_BYTES
     {
@@ -538,6 +543,11 @@ pub fn read_git_working_diff(root: &Path, rel_path: &str) -> anyhow::Result<GitP
 
     if is_untracked {
         let full_path = root.join(rel_path);
+        if std::fs::symlink_metadata(&full_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            let target = std::fs::read_link(&full_path)?;
+            let target_text = target.to_string_lossy();
+            return Ok(added_text_patch(&target_text));
+        }
         return match read_code_file(&full_path)? {
             FileOpenResult::Binary { .. } => Ok(GitPatchResult::Binary),
             FileOpenResult::TooLarge {
@@ -547,32 +557,7 @@ pub fn read_git_working_diff(root: &Path, rel_path: &str) -> anyhow::Result<GitP
                 size_bytes,
                 limit_bytes,
             }),
-            FileOpenResult::Text { content, .. } => {
-                let raw_lines: Vec<&str> = content.lines().collect();
-                let count = raw_lines.len();
-                let mut lines = Vec::with_capacity(count + 1);
-                if count > 0 {
-                    lines.push(DiffLine {
-                        kind: DiffLineKind::HunkHeader,
-                        old_line: None,
-                        new_line: None,
-                        text: format!("@@ -0,0 +1,{count} @@"),
-                    });
-                    for (idx, text) in raw_lines.into_iter().enumerate() {
-                        lines.push(DiffLine {
-                            kind: DiffLineKind::Added,
-                            old_line: None,
-                            new_line: Some(idx + 1),
-                            text: text.to_string(),
-                        });
-                    }
-                }
-                Ok(GitPatchResult::Lines {
-                    lines,
-                    added: count,
-                    removed: 0,
-                })
-            }
+            FileOpenResult::Text { content, .. } => Ok(added_text_patch(&content)),
         };
     }
 
@@ -581,6 +566,33 @@ pub fn read_git_working_diff(root: &Path, rel_path: &str) -> anyhow::Result<GitP
         added: 0,
         removed: 0,
     })
+}
+
+fn added_text_patch(content: &str) -> GitPatchResult {
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let count = raw_lines.len();
+    let mut lines = Vec::with_capacity(count + 1);
+    if count > 0 {
+        lines.push(DiffLine {
+            kind: DiffLineKind::HunkHeader,
+            old_line: None,
+            new_line: None,
+            text: format!("@@ -0,0 +1,{count} @@"),
+        });
+        for (idx, text) in raw_lines.into_iter().enumerate() {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(idx + 1),
+                text: text.to_string(),
+            });
+        }
+    }
+    GitPatchResult::Lines {
+        lines,
+        added: count,
+        removed: 0,
+    }
 }
 
 /// Parses a `git diff --unified=N --no-color` stdout byte stream into `DiffLine` rows and counts.
@@ -1372,6 +1384,99 @@ mod tests {
                 assert_eq!(add.new_line, Some(3), "expected line 3 added: {lines:?}");
             }
             other => panic!("expected lines, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_pointing_to_large_target_is_not_blocked_by_5mib_diff_limit() {
+        use std::os::unix::fs::symlink;
+
+        let dir = make_temp_git_repo("symlink_large_target");
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // Create two >5 MiB target files outside Git tracking via .gitignore.
+        fs::write(dir.join(".gitignore"), "big*.bin\n").unwrap();
+        let payload = vec![b'A'; 5_500_000];
+        fs::write(dir.join("big1.bin"), &payload).unwrap();
+        fs::write(dir.join("big2.bin"), &payload).unwrap();
+
+        // 1. Tracked symlink whose target is >5 MiB: changing link target must diff cleanly.
+        let link_path = dir.join("ptr_link");
+        symlink("big1.bin", &link_path).unwrap();
+        run_git(&["add", ".gitignore", "ptr_link"]);
+        run_git(&["commit", "-m", "add symlink to large target"]);
+
+        fs::remove_file(&link_path).unwrap();
+        symlink("big2.bin", &link_path).unwrap();
+
+        match read_git_working_diff(&dir, "ptr_link").unwrap() {
+            GitPatchResult::Lines {
+                lines,
+                added,
+                removed,
+            } => {
+                assert_eq!((added, removed), (1, 1));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.kind == DiffLineKind::Removed && l.text == "big1.bin"),
+                    "expected old symlink target in diff: {lines:?}"
+                );
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.kind == DiffLineKind::Added && l.text == "big2.bin"),
+                    "expected new symlink target in diff: {lines:?}"
+                );
+            }
+            other => panic!("expected symlink patch lines, got {other:?}"),
+        }
+
+        // 2. Untracked symlink pointing to a >5 MiB target must also report +1 target line,
+        // never TooLarge and never counting the target file's lines.
+        let untracked_link = dir.join("untracked_link");
+        symlink("big1.bin", &untracked_link).unwrap();
+
+        let summary = collect_git_summary(&dir);
+        let untracked_stat = summary
+            .files
+            .iter()
+            .find(|f| f.path == "untracked_link")
+            .expect("untracked_link should appear in Git summary");
+        assert_eq!(untracked_stat.added, 1);
+        assert_eq!(untracked_stat.removed, 0);
+
+        match read_git_working_diff(&dir, "untracked_link").unwrap() {
+            GitPatchResult::Lines {
+                lines,
+                added,
+                removed,
+            } => {
+                assert_eq!((added, removed), (1, 0));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.kind == DiffLineKind::Added && l.text == "big1.bin"),
+                    "expected untracked symlink target line: {lines:?}"
+                );
+            }
+            other => panic!("expected untracked symlink lines, got {other:?}"),
         }
 
         let _ = fs::remove_dir_all(&dir);
