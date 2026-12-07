@@ -17,11 +17,11 @@ use ove_core::{
     ChangedPathsBatch, CodeTab, DiffLine, DiffLineKind, DiffSourceKind, DiffTab, DiskSyncAction,
     EditSavepointTracker, FileOpenResult, GitDiffSummary, LineEnding, ProjectIndex,
     SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
-    TelemetryTracker, TextSearchMatch, WebSearchTarget, WorkspaceLayoutState, WorkspaceWatcher,
+    TelemetryTracker, WebSearchTarget, WorkspaceLayoutState, WorkspaceWatcher,
     canonicalize_workspace_path, chunks_match_disk_snapshot,
     create_dir_in_workspace, create_file_in_workspace, delete_in_workspace, language_from_path,
     logical_line_end_col_and_indent, parse_file_line_query, read_code_file, rename_in_workspace,
-    resolve_web_search_input, save_code_file_checked, search_project_text_cancellable,
+    resolve_web_search_input, save_code_file_checked,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -42,7 +42,6 @@ pub enum LeftTab {
 pub enum SearchMode {
     Files,
     Web,
-    TextInFiles,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -679,92 +678,6 @@ pub(crate) fn filter_open_code_tabs_for_changed_paths(
         .collect()
 }
 
-const TEXT_SEARCH_DEBOUNCE_TICKS: u64 = 10; // ~160 ms at 16 ms/tick
-
-/// Debounces interactive full-text search input and immediately cancels any superseded
-/// in-flight background scan when a newer query arrives, input clears, or mode/workspace changes.
-#[derive(Debug, Default)]
-pub(crate) struct TextSearchScheduler {
-    seq: u64,
-    active_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-    pending: Option<(u64, String, u64)>,
-    in_flight_seq: Option<u64>,
-}
-
-impl TextSearchScheduler {
-    /// Schedules a debounced search (or cancels and clears when `query` is blank).
-    /// Returns `true` if `query` was blank and results should be cleared immediately.
-    pub fn schedule(&mut self, query: &str, now_tick: u64) -> bool {
-        if let Some(cancel) = self.active_cancel.take() {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.in_flight_seq = None;
-        self.seq = self.seq.wrapping_add(1);
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            self.pending = None;
-            return true;
-        }
-        self.pending = Some((
-            self.seq,
-            trimmed.to_string(),
-            now_tick.saturating_add(TEXT_SEARCH_DEBOUNCE_TICKS),
-        ));
-        false
-    }
-
-    pub fn cancel(&mut self) {
-        if let Some(cancel) = self.active_cancel.take() {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.pending = None;
-        self.in_flight_seq = None;
-        self.seq = self.seq.wrapping_add(1);
-    }
-
-    pub fn take_due(
-        &mut self,
-        now_tick: u64,
-    ) -> Option<(u64, String, Arc<std::sync::atomic::AtomicBool>)> {
-        let due_ready = self
-            .pending
-            .as_ref()
-            .is_some_and(|(_, _, due_tick)| now_tick >= *due_tick);
-        if !due_ready {
-            return None;
-        }
-        let (seq, query, _) = self.pending.take()?;
-        if let Some(prev) = self.active_cancel.take() {
-            prev.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.active_cancel = Some(cancel.clone());
-        self.in_flight_seq = Some(seq);
-        Some((seq, query, cancel))
-    }
-
-    pub fn accept_result(&mut self, seq: u64) -> bool {
-        if seq == self.seq && self.in_flight_seq == Some(seq) {
-            self.in_flight_seq = None;
-            self.active_cancel = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn on_spawn_failed(&mut self, seq: u64) {
-        if self.in_flight_seq == Some(seq) {
-            self.in_flight_seq = None;
-            self.active_cancel = None;
-        }
-    }
-
-    pub fn is_busy(&self) -> bool {
-        self.pending.is_some() || self.in_flight_seq.is_some()
-    }
-}
-
 pub(crate) fn files_mode_search_intent(query: &str) -> SearchIntent {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -801,10 +714,8 @@ pub struct OveWorkbench {
     pub search_intent: SearchIntent,
     pub web_search_target: WebSearchTarget,
     pub search_matches: Vec<SearchMatch>,
-    pub text_search_matches: Vec<TextSearchMatch>,
     pub search_selected_idx: usize,
     pub project_index: ProjectIndex,
-    project_file_paths_arc: Arc<Vec<String>>,
     pub index_ready: bool,
     pub root_collapsed: bool,
     pub collapsed_dirs: HashSet<String>,
@@ -862,13 +773,11 @@ pub struct OveWorkbench {
     status_notice_tick: u64,
     current_tick: u64,
     workspace_watcher: Option<WorkspaceWatcher>,
-    bg_index_slot: Arc<Mutex<Option<(ProjectIndex, Arc<Vec<String>>)>>>,
+    bg_index_slot: Arc<Mutex<Option<ProjectIndex>>>,
     bg_index_inflight: Arc<std::sync::atomic::AtomicBool>,
     bg_git_state: Arc<Mutex<BgGitSyncState>>,
     bg_disk_sync_state: Arc<Mutex<BgDiskSyncState>>,
     pending_diff_tabs_refresh: bool,
-    bg_text_search_slot: Arc<Mutex<Option<(u64, Vec<TextSearchMatch>, f64)>>>,
-    text_search_scheduler: TextSearchScheduler,
     pending_tree_refresh: bool,
     pending_content_refresh: bool,
     pending_changed_paths: HashSet<String>,
@@ -1014,10 +923,8 @@ impl OveWorkbench {
             search_intent: SearchIntent::Empty,
             web_search_target: WebSearchTarget::Empty,
             search_matches: Vec::new(),
-            text_search_matches: Vec::new(),
             search_selected_idx: 0,
             project_index: ProjectIndex::default(),
-            project_file_paths_arc: Arc::new(Vec::new()),
             index_ready: false,
             root_collapsed: false,
             collapsed_dirs: HashSet::new(),
@@ -1072,8 +979,6 @@ impl OveWorkbench {
             bg_git_state: Arc::new(Mutex::new(BgGitSyncState::default())),
             bg_disk_sync_state: Arc::new(Mutex::new(BgDiskSyncState::default())),
             pending_diff_tabs_refresh: false,
-            bg_text_search_slot: Arc::new(Mutex::new(None)),
-            text_search_scheduler: TextSearchScheduler::default(),
             pending_tree_refresh: false,
             pending_content_refresh: false,
             pending_changed_paths: HashSet::new(),
@@ -2084,11 +1989,9 @@ impl OveWorkbench {
     pub fn clear_search_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_input
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        self.cancel_text_search();
         self.search_intent = SearchIntent::Empty;
         self.web_search_target = WebSearchTarget::Empty;
         self.search_matches.clear();
-        self.text_search_matches.clear();
         self.search_selected_idx = 0;
     }
 
@@ -2110,9 +2013,7 @@ impl OveWorkbench {
         self.set_sidebar_visible(true);
         self.left_tab = LeftTab::Search;
         self.release_all_webview_focus(cx);
-        if matches!(self.search_mode, SearchMode::Files | SearchMode::Web) {
-            self.clear_search_query(window, cx);
-        }
+        self.clear_search_query(window, cx);
         self.search_input.update(cx, |s, cx| s.focus(window, cx));
         self.set_focus_zone(FocusZone::Search);
         cx.notify();
@@ -2257,7 +2158,6 @@ impl OveWorkbench {
             + 1;
 
         self.project_index = ProjectIndex::default();
-        self.project_file_paths_arc = Arc::new(Vec::new());
         self.index_ready = false;
         self.root_collapsed = false;
         self.collapsed_dirs.clear();
@@ -2266,11 +2166,9 @@ impl OveWorkbench {
         self.file_action = None;
         self.file_action_error = None;
         self.rebuild_visible_tree_rows();
-        self.cancel_text_search();
         self.search_intent = SearchIntent::Empty;
         self.web_search_target = WebSearchTarget::Empty;
         self.search_matches.clear();
-        self.text_search_matches.clear();
         self.search_selected_idx = 0;
         self.search_input
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -2789,65 +2687,12 @@ impl OveWorkbench {
         cx.notify();
     }
 
-    pub fn is_text_search_busy(&self) -> bool {
-        self.text_search_scheduler.is_busy()
-    }
-
-    fn cancel_text_search(&mut self) {
-        self.text_search_scheduler.cancel();
-        self.bg_text_search_slot.lock().take();
-    }
-
-    fn schedule_text_search(&mut self, query: &str) {
-        if self.text_search_scheduler.schedule(query, self.current_tick) {
-            self.text_search_matches.clear();
-            self.bg_text_search_slot.lock().take();
-        }
-    }
-
-    fn spawn_text_search_worker(
-        &mut self,
-        seq: u64,
-        query: String,
-        cancel: Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        let root = self.workspace_root.clone();
-        let paths = self.project_file_paths_arc.clone();
-        let slot = self.bg_text_search_slot.clone();
-        let res = std::thread::Builder::new()
-            .name("ove-text-search".to_string())
-            .spawn(move || {
-                let t0 = Instant::now();
-                let Some(hits) =
-                    search_project_text_cancellable(&root, &paths, &query, 80, &cancel)
-                else {
-                    return;
-                };
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                let mut guard = slot.lock();
-                if guard
-                    .as_ref()
-                    .is_none_or(|(prev_seq, _, _)| seq.wrapping_sub(*prev_seq) < u64::MAX / 2)
-                {
-                    *guard = Some((seq, hits, ms));
-                }
-            });
-        if res.is_err() {
-            self.text_search_scheduler.on_spawn_failed(seq);
-        }
-    }
-
     fn on_search_changed(&mut self, query: &str, cx: &mut Context<Self>) {
         self.search_selected_idx = 0;
         let started = Instant::now();
 
         if self.search_mode == SearchMode::Web {
-            self.cancel_text_search();
             self.search_matches.clear();
-            self.text_search_matches.clear();
             self.web_search_target = resolve_web_search_input(query);
             self.search_intent = SearchIntent::Empty;
             cx.notify();
@@ -2855,16 +2700,6 @@ impl OveWorkbench {
         }
 
         self.web_search_target = WebSearchTarget::Empty;
-        if self.search_mode == SearchMode::TextInFiles {
-            self.search_matches.clear();
-            self.schedule_text_search(query);
-            self.search_intent = files_mode_search_intent(query);
-            cx.notify();
-            return;
-        }
-
-        self.cancel_text_search();
-        self.text_search_matches.clear();
         let intent = files_mode_search_intent(query);
         match &intent {
             SearchIntent::FindFiles { query } => {
@@ -2896,18 +2731,6 @@ impl OveWorkbench {
                     self.clear_search_query(window, cx);
                 }
                 WebSearchTarget::Empty => {}
-            }
-            return;
-        }
-
-        if self.search_mode == SearchMode::TextInFiles {
-            if let Some(hit) = self
-                .text_search_matches
-                .get(self.search_selected_idx)
-                .or_else(|| self.text_search_matches.first())
-                .cloned()
-            {
-                self.open_file_at_line(&hit.path, Some(hit.line_number), window, cx);
             }
             return;
         }
@@ -3116,8 +2939,7 @@ impl OveWorkbench {
             .name("ove-indexer".to_string())
             .spawn(move || {
                 let index = ProjectIndex::build(&root, 40_000);
-                let file_paths_arc = Arc::new(index.file_paths.clone());
-                *slot.lock() = Some((index, file_paths_arc));
+                *slot.lock() = Some(index);
                 inflight.store(false, std::sync::atomic::Ordering::Release);
             })
             .ok();
@@ -3266,38 +3088,17 @@ impl OveWorkbench {
 
         // 2. Consume completed background project index.
         let next_index = self.bg_index_slot.lock().take();
-        if let Some((index, file_paths_arc)) = next_index {
+        if let Some(index) = next_index {
             self.telemetry
                 .record_project_index(index.build_duration_ms, index.file_paths.len());
             self.project_index = index;
-            self.project_file_paths_arc = file_paths_arc;
             self.index_ready = true;
             self.rebuild_visible_tree_rows();
             if self.search_mode == SearchMode::Files
                 && let SearchIntent::FindFiles { ref query } = self.search_intent
             {
                 self.search_matches = self.project_index.search_files(query, 50);
-            } else if self.search_mode == SearchMode::TextInFiles
-                && let SearchIntent::FindFiles { query } = self.search_intent.clone()
-                && !query.trim().is_empty()
-            {
-                self.schedule_text_search(&query);
             }
-            any_dirty = true;
-        }
-
-        // 2b. Launch due debounced full-text search & consume completed background results.
-        if let Some((seq, query, cancel)) = self.text_search_scheduler.take_due(tick_count) {
-            self.spawn_text_search_worker(seq, query, cancel);
-            any_dirty = true;
-        }
-        let next_text_hits = self.bg_text_search_slot.lock().take();
-        if let Some((seq, hits, ms)) = next_text_hits
-            && self.text_search_scheduler.accept_result(seq)
-        {
-            self.text_search_matches = hits;
-            self.search_selected_idx = 0;
-            self.telemetry.record_search_duration(ms);
             any_dirty = true;
         }
 
@@ -3470,12 +3271,6 @@ impl OveWorkbench {
                 self.pending_content_refresh = false;
                 self.pending_diff_tabs_refresh = true;
                 self.trigger_git_refresh(cx);
-                if self.search_mode == SearchMode::TextInFiles {
-                    let q = self.search_input.read(cx).value().to_string();
-                    if !q.trim().is_empty() {
-                        self.schedule_text_search(&q);
-                    }
-                }
                 any_dirty = true;
             }
         } else if tick_count % 625 == 0 {
@@ -3551,7 +3346,6 @@ impl OveWorkbench {
     }
 
     fn shutdown_all_and_persist(&mut self, cx: &mut Context<Self>) {
-        self.cancel_text_search();
         self.workspace_watcher = None;
         let _ = self.layout_state.save(&self.layout_state_path);
         if self.dump_telemetry_path.is_some() {
@@ -3660,7 +3454,6 @@ impl OveWorkbench {
                     let count = match self.search_mode {
                         SearchMode::Files => self.search_matches.len(),
                         SearchMode::Web => 0,
-                        SearchMode::TextInFiles => self.text_search_matches.len(),
                     };
                     if count > 0 {
                         self.search_selected_idx = (self.search_selected_idx + 1) % count;
@@ -3673,7 +3466,6 @@ impl OveWorkbench {
                     let count = match self.search_mode {
                         SearchMode::Files => self.search_matches.len(),
                         SearchMode::Web => 0,
-                        SearchMode::TextInFiles => self.text_search_matches.len(),
                     };
                     if count > 0 {
                         self.search_selected_idx = if self.search_selected_idx == 0 {
@@ -5105,46 +4897,6 @@ mod web_focus_tests {
         let delivered = sync.take_completed(1);
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].content, "external_v4");
-    }
-
-    #[::core::prelude::v1::test]
-    fn text_search_scheduler_debounces_input_and_cancels_superseded_scans() {
-        let mut sched = super::TextSearchScheduler::default();
-        assert!(!sched.is_busy());
-
-        // Rapid keystrokes coalesce into a single debounced search and do not fire early.
-        assert!(!sched.schedule("f", 10));
-        assert!(!sched.schedule("fo", 13));
-        assert!(!sched.schedule("foo", 15));
-        assert!(sched.is_busy());
-        assert!(sched.take_due(24).is_none());
-
-        // Once debounce ticks elapse, only the latest query ("foo") is launched.
-        let (seq1, q1, cancel1) = sched.take_due(25).expect("debounced search becomes due");
-        assert_eq!(q1, "foo");
-        assert!(!cancel1.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(sched.is_busy());
-
-        // Typing a newer query while scan #1 is in-flight immediately cancels scan #1.
-        assert!(!sched.schedule("foob", 27));
-        assert!(cancel1.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(!sched.accept_result(seq1));
-
-        // After debounce, scan #2 launches and accepts its matching result cleanly.
-        let (seq2, q2, cancel2) = sched.take_due(37).expect("second query becomes due");
-        assert_eq!(q2, "foob");
-        assert_ne!(seq1, seq2);
-        assert!(!cancel2.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(sched.accept_result(seq2));
-        assert!(!sched.is_busy());
-
-        // Clearing input cancels any active scan and returns true.
-        assert!(!sched.schedule("bar", 40));
-        let (seq3, _, cancel3) = sched.take_due(50).expect("third query becomes due");
-        assert!(sched.schedule("   ", 52));
-        assert!(cancel3.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(!sched.accept_result(seq3));
-        assert!(!sched.is_busy());
     }
 
     #[::core::prelude::v1::test]

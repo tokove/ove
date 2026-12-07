@@ -7,7 +7,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ove_core::{
-    FileChangeKind, GitDiffSummary, SearchIntent, SearchMatch, TextSearchMatch, WebSearchTarget,
+    FileChangeKind, GitDiffSummary, SearchIntent, SearchMatch, WebSearchTarget,
     parse_file_line_query,
 };
 
@@ -989,8 +989,6 @@ fn render_search_panel(
     let mode = wb.search_mode;
     let intent = wb.search_intent.clone();
     let matches = wb.search_matches.clone();
-    let text_matches = wb.text_search_matches.clone();
-    let text_search_busy = wb.is_text_search_busy();
     let selected_idx = wb.search_selected_idx;
     let search_ms = wb.telemetry.snapshot().last_search_ms;
 
@@ -1025,9 +1023,7 @@ fn render_search_panel(
                 .items_center()
                 .gap(px(6.))
                 .child(ove_icon(
-                    if mode == SearchMode::TextInFiles {
-                        IconName::FileText
-                    } else if mode == SearchMode::Web {
+                    if mode == SearchMode::Web {
                         IconName::Globe
                     } else {
                         IconName::Search
@@ -1059,7 +1055,7 @@ fn render_search_panel(
                         .child("Ctrl P"),
                 ),
         )
-        // Compact search mode switcher (`Files` | `Web` | `Text`)
+        // Compact search mode switcher (`Files` | `Web`)
         .child(
             div()
                 .mx(px(8.))
@@ -1085,15 +1081,6 @@ fn render_search_panel(
                     p,
                     cx.listener(|this, _, window, cx| {
                         this.set_search_mode(SearchMode::Web, window, cx);
-                    }),
-                ))
-                .child(search_mode_pill(
-                    "search-mode-text",
-                    "Text",
-                    mode == SearchMode::TextInFiles,
-                    p,
-                    cx.listener(|this, _, window, cx| {
-                        this.set_search_mode(SearchMode::TextInFiles, window, cx);
                     }),
                 )),
         )
@@ -1221,22 +1208,6 @@ fn render_search_panel(
                     render_recent_list(&wb.recent_history, wb.layout_state.sidebar_width, p, cx)
                         .into_any_element()
                 }
-            },
-            SearchMode::TextInFiles => match intent {
-                SearchIntent::FindFiles { query } => {
-                    render_text_matches(
-                        &query,
-                        &text_matches,
-                        selected_idx,
-                        search_ms,
-                        text_search_busy,
-                        p,
-                        cx,
-                    )
-                    .into_any_element()
-                }
-                _ => render_recent_list(&wb.recent_history, wb.layout_state.sidebar_width, p, cx)
-                    .into_any_element(),
             },
             SearchMode::Files => match intent {
                 SearchIntent::FindFiles { query } => render_fuzzy_matches(
@@ -1452,136 +1423,6 @@ fn render_highlighted_name(
     row
 }
 
-fn render_text_matches(
-    query: &str,
-    matches: &[TextSearchMatch],
-    selected_idx: usize,
-    search_ms: Option<f64>,
-    is_searching: bool,
-    p: OvePalette,
-    cx: &mut Context<OveWorkbench>,
-) -> impl IntoElement {
-    let latency = if is_searching {
-        "Searching…".to_string()
-    } else {
-        search_ms
-            .map(|ms| format!("{ms:.2} ms"))
-            .unwrap_or_else(|| "—".to_string())
-    };
-
-    div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .h(px(26.))
-                .mt(px(4.))
-                .px(px(10.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(11.))
-                .child(
-                    div()
-                        .text_color(p.muted)
-                        .child(format!("TEXT HITS · {}", matches.len())),
-                )
-                .child(
-                    div()
-                        .font_family("monospace")
-                        .text_color(p.dim)
-                        .child(latency),
-                ),
-        )
-        .child(
-            div()
-                .id("search-text-matches-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scrollbar()
-                .flex()
-                .flex_col()
-                .when(matches.is_empty(), |col| {
-                    let empty_label = if is_searching {
-                        "Searching…".to_string()
-                    } else {
-                        format!("No text matching \"{query}\"")
-                    };
-                    col.child(
-                        div()
-                            .px(px(12.))
-                            .py(px(8.))
-                            .text_size(px(12.))
-                            .text_color(p.dim)
-                            .child(empty_label),
-                    )
-                })
-                .children(matches.iter().enumerate().map(|(idx, hit)| {
-                    let path = hit.path.clone();
-                    let line_num = hit.line_number;
-                    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-                    let ext = std::path::Path::new(&name)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|s| s.to_ascii_lowercase());
-                    let icon_asset = file_icon_asset(&name, ext.as_deref(), false, false);
-                    let is_selected = idx == selected_idx;
-
-                    div()
-                        .id(("text-hit", idx))
-                        .px(px(10.))
-                        .py(px(4.))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .bg(if is_selected {
-                            p.accent_soft
-                        } else {
-                            rgba(0x00000000).into()
-                        })
-                        .hover(move |s| if is_selected { s } else { s.bg(p.hover) })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_file_at_line(&path, Some(line_num), window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .child(ove_color_icon(icon_asset))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(12.))
-                                        .text_color(p.text)
-                                        .truncate()
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .font_family("monospace")
-                                        .text_size(px(11.))
-                                        .text_color(p.accent2)
-                                        .child(format!(":{line_num}")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .pl(px(19.))
-                                .font_family("monospace")
-                                .text_size(px(11.))
-                                .text_color(p.muted)
-                                .truncate()
-                                .child(hit.line_text.clone()),
-                        )
-                })),
-        )
-}
 
 fn render_recent_list(
     recent: &RecentHistory,
