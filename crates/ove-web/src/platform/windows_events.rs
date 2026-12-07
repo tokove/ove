@@ -42,8 +42,12 @@ impl NativeEventSubscriptions {
             let _ = unsafe { settings.SetIsZoomControlEnabled(true) };
         }
 
-        // Sync initial URL / history / title / zoom right away.
-        sync_initial_state(&wv, &controller, &nav);
+        // Ensure every newly created tab starts at its own desired zoom factor (1.0 / 100%)
+        // instead of inheriting another tab's host zoom from the shared WebView2 profile.
+        let _ = unsafe { controller.SetZoomFactor(nav.desired_zoom_factor()) };
+
+        // Sync initial URL / history / title right away.
+        sync_initial_state(&wv, &nav);
 
         let nav_start = nav.clone();
         let mut token: i64 = 0;
@@ -60,6 +64,7 @@ impl NativeEventSubscriptions {
         }
 
         let nav_done = nav.clone();
+        let ctrl_done = controller.clone();
         let mut token: i64 = 0;
         let done_handler = NavigationCompletedEventHandler::create(Box::new(move |webview, args| {
             let mut nav_id = None;
@@ -82,9 +87,12 @@ impl NativeEventSubscriptions {
                 }
             }
             let applied = nav_done.on_navigation_completed_with_id(nav_id, succeeded, err_label);
-            if applied && let Some(wv) = webview {
-                sync_source(&wv, &nav_done);
-                sync_history(&wv, &nav_done);
+            if applied {
+                reapply_tab_zoom_if_drifted(&ctrl_done, &nav_done);
+                if let Some(wv) = webview {
+                    sync_source(&wv, &nav_done);
+                    sync_history(&wv, &nav_done);
+                }
             }
             Ok(())
         }));
@@ -93,8 +101,10 @@ impl NativeEventSubscriptions {
         }
 
         let nav_src = nav.clone();
+        let ctrl_src = controller.clone();
         let mut token: i64 = 0;
         let src_handler = SourceChangedEventHandler::create(Box::new(move |webview, _| {
+            reapply_tab_zoom_if_drifted(&ctrl_src, &nav_src);
             if let Some(wv) = webview {
                 sync_source(&wv, &nav_src);
             }
@@ -220,13 +230,22 @@ pub fn reload(raw_webview: &wry::WebView) -> bool {
 
 fn sync_initial_state(
     wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
-    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
     nav: &SharedNavState,
 ) {
     sync_source(wv, nav);
     sync_history(wv, nav);
     sync_title(wv, nav);
-    sync_zoom_factor(controller, nav);
+}
+
+fn reapply_tab_zoom_if_drifted(
+    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+    nav: &SharedNavState,
+) {
+    let desired = nav.desired_zoom_factor();
+    let mut actual: f64 = 1.0;
+    if unsafe { controller.ZoomFactor(&mut actual) }.is_ok() && (actual - desired).abs() > 0.005 {
+        let _ = unsafe { controller.SetZoomFactor(desired) };
+    }
 }
 
 fn sync_zoom_factor(
@@ -234,8 +253,10 @@ fn sync_zoom_factor(
     nav: &SharedNavState,
 ) {
     let mut factor: f64 = 1.0;
-    if unsafe { controller.ZoomFactor(&mut factor) }.is_ok() {
-        nav.on_zoom_factor_changed(factor);
+    if unsafe { controller.ZoomFactor(&mut factor) }.is_ok()
+        && let Some(restore) = nav.on_zoom_factor_changed(factor)
+    {
+        let _ = unsafe { controller.SetZoomFactor(restore) };
     }
 }
 

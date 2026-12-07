@@ -540,7 +540,6 @@ fn render_web_view(
     let can_back = nav_snap.as_ref().is_some_and(|s| s.can_go_back);
     let can_fwd = nav_snap.as_ref().is_some_and(|s| s.can_go_forward);
     let is_loading = nav_snap.as_ref().is_some_and(|s| s.is_loading);
-    let zoom_percent = nav_snap.as_ref().map(|s| s.zoom_percent).unwrap_or(100);
     let current_url_for_ext = nav_snap
         .as_ref()
         .map(|s| s.current_url.clone())
@@ -548,11 +547,7 @@ fn render_web_view(
 
     let addr_tooltip = current_url_for_ext.clone();
     let web_menu_open = wb.show_web_menu;
-    let web_menu_tip = if zoom_percent != 100 {
-        format!("Page menu (Zoom {zoom_percent}%)")
-    } else {
-        "Page menu".to_string()
-    };
+    let zoom_toast_percent = wb.visible_web_zoom_toast(tab_id);
 
     div()
         .flex_1()
@@ -633,6 +628,35 @@ fn render_web_view(
                                 .into_any_element()
                         }),
                 )
+                .when_some(zoom_toast_percent, |bar, pct| {
+                    bar.child(
+                        div()
+                            .id(("web-zoom-pill", tab_id))
+                            .h(px(22.))
+                            .px(px(7.))
+                            .mr(px(2.))
+                            .flex_none()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(p.accent_soft)
+                            .border_1()
+                            .border_color(p.accent_border)
+                            .flex()
+                            .items_center()
+                            .font_family("monospace")
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.accent2)
+                            .hover(move |s| s.bg(p.hover))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Reset zoom to 100%").build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.web_zoom_reset(tab_id, cx);
+                            }))
+                            .child(format!("{pct}%")),
+                    )
+                })
                 .child(
                     div()
                         .id(("web-menu-btn", tab_id))
@@ -646,30 +670,18 @@ fn render_web_view(
                         .justify_center()
                         .bg(if web_menu_open {
                             p.hover
-                        } else if zoom_percent != 100 {
-                            p.accent_soft
                         } else {
                             rgba(0x00000000).into()
                         })
                         .hover(move |s| s.bg(p.hover))
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(web_menu_tip.clone()).build(window, cx)
-                        })
+                        .tooltip(|window, cx| Tooltip::new("Page menu").build(window, cx))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_web_menu(cx);
                         }))
-                        .child(ove_icon(
-                            IconName::Ellipsis,
-                            14.,
-                            if zoom_percent != 100 {
-                                p.accent2
-                            } else {
-                                p.muted
-                            },
-                        )),
+                        .child(ove_icon(IconName::Ellipsis, 14., p.muted)),
                 ),
         )
-        // Inline non-overlapping `⋯` menu strip (sits above WebView2 HWND so Windows never clips it)
+        // Inline non-overlapping `⋯` menu strip (only DevTools and Open in Browser)
         .when(web_menu_open, |col| {
             let ext_url = current_url_for_ext.clone();
             col.child(
@@ -683,100 +695,33 @@ fn render_web_view(
                     .border_b_1()
                     .border_color(p.border)
                     .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    // Row 1: Zoom controls (always accessible at any width)
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .text_size(px(11.5))
-                                    .text_color(p.muted)
-                                    .child("Zoom")
-                                    .child(
-                                        div()
-                                            .font_family("monospace")
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if zoom_percent != 100 {
-                                                p.accent2
-                                            } else {
-                                                p.text
-                                            })
-                                            .child(format!("{zoom_percent}%")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(
-                                        web_menu_chip(("web-zoom-out", tab_id), "Zoom Out", p)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.web_zoom_out(tab_id, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        web_menu_chip(("web-zoom-in", tab_id), "Zoom In", p)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.web_zoom_in(tab_id, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        web_menu_chip(("web-zoom-reset", tab_id), "Reset 100%", p)
-                                            .when(zoom_percent != 100, |btn| {
-                                                btn.bg(p.accent_soft)
-                                                    .border_color(p.accent_border)
-                                                    .text_color(p.accent2)
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.web_zoom_reset(tab_id, cx);
-                                            })),
-                                    ),
-                            ),
+                        web_menu_action(
+                            ("web-devtools", tab_id),
+                            IconName::Bug,
+                            "DevTools",
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_web_menu = false;
+                            this.web_open_devtools(tab_id, cx);
+                        })),
                     )
-                    // Row 2: DevTools & External Browser
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                web_menu_action(
-                                    ("web-devtools", tab_id),
-                                    IconName::Bug,
-                                    "DevTools",
-                                    p,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.show_web_menu = false;
-                                    this.web_open_devtools(tab_id, cx);
-                                })),
-                            )
-                            .child(
-                                web_menu_action(
-                                    ("web-open-ext", tab_id),
-                                    IconName::ExternalLink,
-                                    "Open in Browser",
-                                    p,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.show_web_menu = false;
-                                    cx.open_url(&ext_url);
-                                    cx.notify();
-                                })),
-                            ),
+                        web_menu_action(
+                            ("web-open-ext", tab_id),
+                            IconName::ExternalLink,
+                            "Open in Browser",
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_web_menu = false;
+                            cx.open_url(&ext_url);
+                            cx.notify();
+                        })),
                     ),
             )
         })
@@ -982,28 +927,6 @@ fn render_diff_view(
                         .into_any_element()
                 })),
         )
-}
-
-fn web_menu_chip(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    p: OvePalette,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(22.))
-        .px(px(8.))
-        .rounded(px(5.))
-        .cursor_pointer()
-        .bg(p.bg)
-        .border_1()
-        .border_color(p.border2)
-        .flex()
-        .items_center()
-        .text_size(px(11.5))
-        .text_color(p.text)
-        .hover(move |s| s.bg(p.hover))
-        .child(label)
 }
 
 fn web_menu_action(

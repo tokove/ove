@@ -88,6 +88,8 @@ struct SharedNavInner {
     snapshot: WebNavSnapshot,
     active_navigation_id: Option<u64>,
     superseded_up_to: Option<u64>,
+    tab_zoom_factor: f64,
+    preserve_zoom_during_nav: bool,
 }
 
 /// Thread-safe, dirty-flagged navigation state updated directly by native browser
@@ -124,6 +126,8 @@ impl SharedNavState {
                 },
                 active_navigation_id: None,
                 superseded_up_to: None,
+                tab_zoom_factor: 1.0,
+                preserve_zoom_during_nav: false,
             })),
             pending_new_windows: Arc::new(Mutex::new(Vec::new())),
             dirty: Arc::new(AtomicBool::new(false)),
@@ -163,6 +167,7 @@ impl SharedNavState {
                     .map_or(prev, |existing| existing.max(prev)),
             );
         }
+        guard.preserve_zoom_during_nav = true;
         guard.snapshot.is_loading = true;
         guard.snapshot.init_error = None;
         guard.snapshot.last_nav_error = None;
@@ -188,6 +193,7 @@ impl SharedNavState {
                 guard.superseded_up_to = None;
             }
         }
+        guard.preserve_zoom_during_nav = true;
         guard.snapshot.is_loading = true;
         guard.snapshot.init_error = None;
         guard.snapshot.last_nav_error = None;
@@ -233,6 +239,7 @@ impl SharedNavState {
 
         guard.active_navigation_id = None;
         guard.superseded_up_to = None;
+        guard.preserve_zoom_during_nav = false;
         let next_error = if success {
             None
         } else {
@@ -268,9 +275,16 @@ impl SharedNavState {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn desired_zoom_factor(&self) -> f64 {
+        self.inner.lock().tab_zoom_factor
+    }
+
     pub fn set_zoom_percent(&self, percent: u16) {
         let clamped = percent.clamp(ZOOM_MIN_PERCENT, ZOOM_MAX_PERCENT);
+        let factor = f64::from(clamped) / 100.0;
         let mut guard = self.inner.lock();
+        guard.tab_zoom_factor = factor;
         if guard.snapshot.zoom_percent != clamped {
             guard.snapshot.zoom_percent = clamped;
             drop(guard);
@@ -278,10 +292,30 @@ impl SharedNavState {
         }
     }
 
-    pub fn on_zoom_factor_changed(&self, factor: f64) {
-        if let Some(percent) = zoom_factor_to_percent(factor) {
-            self.set_zoom_percent(percent);
+    /// Handles native WebView2 `ZoomFactorChanged`.
+    ///
+    /// If Chromium auto-resets `ZoomFactor` back to `1.0` during a cross-origin navigation on an
+    /// already-zoomed tab, preserves the tab's zoom factor and returns `Some(desired_factor)` so the
+    /// native controller can re-apply it. Otherwise updates `SharedNavState` and returns `None`.
+    pub fn on_zoom_factor_changed(&self, factor: f64) -> Option<f64> {
+        let percent = zoom_factor_to_percent(factor)?;
+        let mut guard = self.inner.lock();
+        if guard.preserve_zoom_during_nav
+            && (guard.tab_zoom_factor - 1.0).abs() > 0.005
+            && (factor - 1.0).abs() <= 0.005
+        {
+            return Some(guard.tab_zoom_factor);
         }
+        guard.tab_zoom_factor = factor.clamp(
+            f64::from(ZOOM_MIN_PERCENT) / 100.0,
+            f64::from(ZOOM_MAX_PERCENT) / 100.0,
+        );
+        if guard.snapshot.zoom_percent != percent {
+            guard.snapshot.zoom_percent = percent;
+            drop(guard);
+            self.mark_dirty();
+        }
+        None
     }
 
     pub fn push_new_window(&self, url: String) {
@@ -911,9 +945,9 @@ impl WebSurfaceHost {
                                 view.hide();
                             }
                             let snap = host.nav.snapshot();
-                            if snap.zoom_percent != 100 {
-                                let _ = view.set_zoom(f64::from(snap.zoom_percent) / 100.0);
-                            }
+                            // Always enforce the tab's own zoom factor (1.0 / 100% for every fresh tab)
+                            // so WebView2's shared profile never leaks another tab's host zoom.
+                            let _ = view.set_zoom(f64::from(snap.zoom_percent) / 100.0);
                             if !snap.current_url.is_empty() {
                                 view.load_url(&snap.current_url);
                             }
@@ -1265,17 +1299,33 @@ mod tests {
         assert!(!state.take_dirty());
 
         // Native Ctrl+wheel zoom updates SharedNavState and flags UI refresh.
-        state.on_zoom_factor_changed(1.25);
+        assert_eq!(state.on_zoom_factor_changed(1.25), None);
         assert!(state.take_dirty());
+        assert_eq!(state.snapshot().zoom_percent, 125);
+        assert!((state.desired_zoom_factor() - 1.25).abs() < 0.001);
+
+        // Navigating within the same tab preserves the tab's zoom factor even if Chromium
+        // emits a host-zoom reset back to 1.0 during cross-origin navigation.
+        state.on_navigation_requested();
+        state.on_navigation_starting_with_id(Some(7));
+        let restore = state.on_zoom_factor_changed(1.0);
+        assert!(restore.is_some_and(|f| (f - 1.25).abs() < 0.001));
+        assert_eq!(state.snapshot().zoom_percent, 125);
+        assert!(state.on_navigation_completed_with_id(Some(7), true, None));
         assert_eq!(state.snapshot().zoom_percent, 125);
 
         // Next menu zoom-in steps cleanly from the live gesture zoom (125 -> 150).
         assert_eq!(next_zoom_percent(state.snapshot().zoom_percent, 1), 150);
 
         // Resetting to 1.0 returns to 100%.
-        state.on_zoom_factor_changed(1.0);
+        assert_eq!(state.on_zoom_factor_changed(1.0), None);
         assert!(state.take_dirty());
         assert_eq!(state.snapshot().zoom_percent, 100);
+
+        // A newly created tab always starts at 100% (1.0).
+        let fresh_tab = SharedNavState::new("http://localhost:3000/other".to_string());
+        assert_eq!(fresh_tab.snapshot().zoom_percent, 100);
+        assert!((fresh_tab.desired_zoom_factor() - 1.0).abs() < 0.001);
     }
 
     #[::core::prelude::v1::test]

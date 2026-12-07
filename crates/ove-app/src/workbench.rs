@@ -273,6 +273,65 @@ impl DiffTaskScheduler {
     }
 }
 
+const WEB_ZOOM_TOAST_TICKS: u64 = 188;
+
+/// Tracks transient per-tab web zoom percentage indicators shown briefly beside the toolbar
+/// whenever the user zooms with `Ctrl + wheel`, expiring automatically or upon reset to 100%.
+#[derive(Debug, Default)]
+pub(crate) struct WebZoomToastTracker {
+    last_zoom: HashMap<TabId, u16>,
+    visible_until: HashMap<TabId, u64>,
+}
+
+impl WebZoomToastTracker {
+    pub fn init_tab(&mut self, tab_id: TabId) {
+        self.last_zoom.insert(tab_id, 100);
+        self.visible_until.remove(&tab_id);
+    }
+
+    pub fn on_zoom_observed(&mut self, tab_id: TabId, zoom_percent: u16, now_tick: u64) -> bool {
+        let prev = self.last_zoom.get(&tab_id).copied().unwrap_or(100);
+        if zoom_percent != prev {
+            self.last_zoom.insert(tab_id, zoom_percent);
+            self.visible_until
+                .insert(tab_id, now_tick.saturating_add(WEB_ZOOM_TOAST_TICKS));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn on_reset(&mut self, tab_id: TabId) {
+        self.last_zoom.insert(tab_id, 100);
+        self.visible_until.remove(&tab_id);
+    }
+
+    pub fn expire(&mut self, now_tick: u64) -> bool {
+        let before = self.visible_until.len();
+        self.visible_until.retain(|_, &mut until| now_tick < until);
+        self.visible_until.len() != before
+    }
+
+    pub fn visible_percent(&self, tab_id: TabId, now_tick: u64) -> Option<u16> {
+        let &until = self.visible_until.get(&tab_id)?;
+        if now_tick < until {
+            self.last_zoom.get(&tab_id).copied()
+        } else {
+            None
+        }
+    }
+
+    pub fn remove_tab(&mut self, tab_id: TabId) {
+        self.last_zoom.remove(&tab_id);
+        self.visible_until.remove(&tab_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.last_zoom.clear();
+        self.visible_until.clear();
+    }
+}
+
 pub struct LaunchConfig {
     pub workspace_root: PathBuf,
     pub open_url: Option<String>,
@@ -326,6 +385,7 @@ pub struct OveWorkbench {
     pub web_hosts: HashMap<TabId, Entity<WebSurfaceHost>>,
     pub web_url_inputs: HashMap<TabId, Entity<InputState>>,
     web_url_pending_sync: HashSet<TabId>,
+    web_zoom_toasts: WebZoomToastTracker,
     pub diff_contents: HashMap<TabId, Vec<DiffLine>>,
     pub diff_loading: HashSet<TabId>,
     diff_scheduler: DiffTaskScheduler,
@@ -530,6 +590,7 @@ impl OveWorkbench {
             web_hosts: HashMap::new(),
             web_url_inputs: HashMap::new(),
             web_url_pending_sync: HashSet::new(),
+            web_zoom_toasts: WebZoomToastTracker::default(),
             diff_contents: HashMap::new(),
             diff_loading: HashSet::new(),
             diff_scheduler: DiffTaskScheduler::default(),
@@ -983,6 +1044,7 @@ impl OveWorkbench {
 
             self.web_hosts.insert(tab_id, host);
             self.web_url_inputs.insert(tab_id, url_input);
+            self.web_zoom_toasts.init_tab(tab_id);
         }
 
         self.record_recent_web(url, display_host);
@@ -1101,24 +1163,15 @@ impl OveWorkbench {
         cx.notify();
     }
 
-    pub fn web_zoom_in(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        if let Some(host) = self.web_hosts.get(&tab_id) {
-            host.update(cx, |h, cx| h.zoom_in(cx));
-        }
-        cx.notify();
-    }
-
-    pub fn web_zoom_out(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        if let Some(host) = self.web_hosts.get(&tab_id) {
-            host.update(cx, |h, cx| h.zoom_out(cx));
-        }
-        cx.notify();
+    pub fn visible_web_zoom_toast(&self, tab_id: TabId) -> Option<u16> {
+        self.web_zoom_toasts.visible_percent(tab_id, self.current_tick)
     }
 
     pub fn web_zoom_reset(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
         if let Some(host) = self.web_hosts.get(&tab_id) {
             host.update(cx, |h, cx| h.zoom_reset(cx));
         }
+        self.web_zoom_toasts.on_reset(tab_id);
         cx.notify();
     }
 
@@ -1483,6 +1536,7 @@ impl OveWorkbench {
         self.tab_subscriptions.remove(&id);
         self.web_url_inputs.remove(&id);
         self.web_url_pending_sync.remove(&id);
+        self.web_zoom_toasts.remove_tab(id);
         self.code_editors.remove(&id);
         self.diff_contents.remove(&id);
         self.diff_loading.remove(&id);
@@ -1621,6 +1675,7 @@ impl OveWorkbench {
         self.pending_close_window_dirty = false;
         self.web_url_inputs.clear();
         self.web_url_pending_sync.clear();
+        self.web_zoom_toasts.clear();
         self.code_editors.clear();
         self.diff_contents.clear();
         self.diff_loading.clear();
@@ -2532,7 +2587,12 @@ impl OveWorkbench {
                 web.title = title.clone();
                 tab.title = title;
             }
+            self.web_zoom_toasts
+                .on_zoom_observed(tab_id, snap.zoom_percent, tick_count);
             self.apply_or_defer_address_bar_sync(tab_id, &snap.current_url, window, cx);
+            any_dirty = true;
+        }
+        if self.web_zoom_toasts.expire(tick_count) {
             any_dirty = true;
         }
 
@@ -3985,5 +4045,33 @@ mod web_focus_tests {
             derive_web_tab_title(None, "http://localhost:3000/page2"),
             "localhost:3000"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn web_zoom_toast_appears_on_change_resets_immediately_and_expires() {
+        let mut tracker = super::WebZoomToastTracker::default();
+        tracker.init_tab(1);
+        assert_eq!(tracker.visible_percent(1, 10), None);
+
+        // Observing same 100% does not show toast.
+        assert!(!tracker.on_zoom_observed(1, 100, 10));
+        assert_eq!(tracker.visible_percent(1, 10), None);
+
+        // Zooming to 125% shows transient toast until expiry.
+        assert!(tracker.on_zoom_observed(1, 125, 10));
+        assert_eq!(tracker.visible_percent(1, 10), Some(125));
+        assert_eq!(tracker.visible_percent(1, 100), Some(125));
+        assert!(!tracker.expire(100));
+
+        // After ~3 seconds it expires automatically.
+        let after_expiry = 10 + super::WEB_ZOOM_TOAST_TICKS;
+        assert!(tracker.expire(after_expiry));
+        assert_eq!(tracker.visible_percent(1, after_expiry), None);
+
+        // Clicking reset clears the toast immediately and restores baseline to 100%.
+        assert!(tracker.on_zoom_observed(1, 110, 300));
+        assert_eq!(tracker.visible_percent(1, 305), Some(110));
+        tracker.on_reset(1);
+        assert_eq!(tracker.visible_percent(1, 305), None);
     }
 }
