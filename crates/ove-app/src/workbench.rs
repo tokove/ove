@@ -140,13 +140,83 @@ struct BgDiffResult {
     outcome: Result<(Vec<DiffLine>, usize, usize), String>,
 }
 
-pub(crate) fn should_apply_bg_diff(
-    result_workspace_gen: u64,
-    current_workspace_gen: u64,
-    result_seq: u64,
-    latest_seq_for_tab: Option<u64>,
-) -> bool {
-    result_workspace_gen == current_workspace_gen && latest_seq_for_tab == Some(result_seq)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DiffJobSpec {
+    HeadVsWorking {
+        relative_path: String,
+        notify_on_error: bool,
+    },
+    BufferVsDisk {
+        full_path: PathBuf,
+        relative_path: String,
+        buffer_text: String,
+        notify_on_error: bool,
+    },
+}
+
+/// Per-tab single-flight scheduler for background Diff jobs.
+/// Ensures at most one Diff worker runs per tab at any time; overlapping refresh requests
+/// coalesce into a single trailing rerun so rapid saves never spawn concurrent `git diff` storms.
+#[derive(Debug, Default)]
+pub(crate) struct DiffTaskScheduler {
+    next_seq: u64,
+    latest_seq: HashMap<TabId, u64>,
+    inflight: HashSet<TabId>,
+    pending: HashMap<TabId, DiffJobSpec>,
+}
+
+impl DiffTaskScheduler {
+    /// Enqueues a Diff job for `tab_id`.
+    /// Returns `Some(seq)` if a worker should spawn now, or `None` if a worker for `tab_id`
+    /// is already running (the latest request is queued to run once it completes).
+    pub fn schedule(&mut self, tab_id: TabId, job: DiffJobSpec) -> Option<u64> {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.latest_seq.insert(tab_id, seq);
+        if self.inflight.contains(&tab_id) {
+            self.pending.insert(tab_id, job);
+            None
+        } else {
+            self.inflight.insert(tab_id);
+            self.pending.remove(&tab_id);
+            Some(seq)
+        }
+    }
+
+    /// Completes an in-flight worker for `tab_id`.
+    /// Returns `(should_apply_result, next_trailing_job_to_spawn)`.
+    pub fn complete(
+        &mut self,
+        tab_id: TabId,
+        finished_seq: u64,
+        result_workspace_gen: u64,
+        current_workspace_gen: u64,
+    ) -> (bool, Option<(u64, DiffJobSpec)>) {
+        if result_workspace_gen != current_workspace_gen {
+            return (false, None);
+        }
+        self.inflight.remove(&tab_id);
+        let is_latest = self.latest_seq.get(&tab_id).copied() == Some(finished_seq);
+        if let Some(next_job) = self.pending.remove(&tab_id)
+            && let Some(&latest) = self.latest_seq.get(&tab_id)
+        {
+            self.inflight.insert(tab_id);
+            return (false, Some((latest, next_job)));
+        }
+        (is_latest, None)
+    }
+
+    pub fn cancel_tab(&mut self, tab_id: TabId) {
+        self.latest_seq.remove(&tab_id);
+        self.inflight.remove(&tab_id);
+        self.pending.remove(&tab_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.latest_seq.clear();
+        self.inflight.clear();
+        self.pending.clear();
+    }
 }
 
 pub struct LaunchConfig {
@@ -204,8 +274,7 @@ pub struct OveWorkbench {
     web_url_pending_sync: HashSet<TabId>,
     pub diff_contents: HashMap<TabId, Vec<DiffLine>>,
     pub diff_loading: HashSet<TabId>,
-    diff_load_seqs: HashMap<TabId, u64>,
-    diff_load_seq_counter: u64,
+    diff_scheduler: DiffTaskScheduler,
     bg_diff_results: Arc<Mutex<Vec<BgDiffResult>>>,
     pub pending_close_dirty_tab: Option<TabId>,
     pub pending_close_window_dirty: bool,
@@ -230,6 +299,8 @@ pub struct OveWorkbench {
     bg_index_inflight: Arc<std::sync::atomic::AtomicBool>,
     bg_git_slot: Arc<Mutex<Option<GitDiffSummary>>>,
     bg_git_inflight: Arc<std::sync::atomic::AtomicBool>,
+    bg_git_rerun_needed: Arc<std::sync::atomic::AtomicBool>,
+    pending_diff_tabs_refresh: bool,
     bg_text_search_slot: Arc<Mutex<Option<(u64, Vec<TextSearchMatch>, f64)>>>,
     text_search_seq: u64,
     pending_tree_refresh: bool,
@@ -409,8 +480,7 @@ impl OveWorkbench {
             web_url_pending_sync: HashSet::new(),
             diff_contents: HashMap::new(),
             diff_loading: HashSet::new(),
-            diff_load_seqs: HashMap::new(),
-            diff_load_seq_counter: 0,
+            diff_scheduler: DiffTaskScheduler::default(),
             bg_diff_results: Arc::new(Mutex::new(Vec::new())),
             pending_close_dirty_tab: None,
             pending_close_window_dirty: false,
@@ -431,6 +501,8 @@ impl OveWorkbench {
             bg_index_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bg_git_slot: Arc::new(Mutex::new(None)),
             bg_git_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bg_git_rerun_needed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending_diff_tabs_refresh: false,
             bg_text_search_slot: Arc::new(Mutex::new(None)),
             text_search_seq: 0,
             pending_tree_refresh: false,
@@ -785,6 +857,7 @@ impl OveWorkbench {
                     code.disk_snapshot = text;
                 }
                 self.set_status_notice(if force { "Overwrote disk" } else { "Saved" });
+                self.pending_diff_tabs_refresh = true;
                 self.trigger_git_refresh(cx);
             }
             Ok(SaveCheckOutcome::DiskConflict) => {
@@ -1005,24 +1078,35 @@ impl OveWorkbench {
         }
     }
 
-    fn schedule_head_vs_working_diff_load(
-        &mut self,
-        tab_id: TabId,
-        relative_path: String,
-        notify_on_error: bool,
-    ) {
-        self.diff_load_seq_counter = self.diff_load_seq_counter.wrapping_add(1);
-        let seq = self.diff_load_seq_counter;
-        self.diff_load_seqs.insert(tab_id, seq);
-        self.diff_loading.insert(tab_id);
-
+    fn spawn_diff_worker(&self, tab_id: TabId, seq: u64, job: DiffJobSpec) {
         let root = self.workspace_root.clone();
         let workspace_gen = self.workspace_generation;
         let results = self.bg_diff_results.clone();
+        let thread_name = match &job {
+            DiffJobSpec::HeadVsWorking { .. } => "ove-diff-loader",
+            DiffJobSpec::BufferVsDisk { .. } => "ove-conflict-diff",
+        };
         std::thread::Builder::new()
-            .name("ove-diff-loader".to_string())
+            .name(thread_name.to_string())
             .spawn(move || {
-                let outcome = compute_head_vs_working_diff_bg(&root, &relative_path);
+                let (notify_on_error, outcome) = match job {
+                    DiffJobSpec::HeadVsWorking {
+                        relative_path,
+                        notify_on_error,
+                    } => (
+                        notify_on_error,
+                        compute_head_vs_working_diff_bg(&root, &relative_path),
+                    ),
+                    DiffJobSpec::BufferVsDisk {
+                        full_path,
+                        relative_path,
+                        buffer_text,
+                        notify_on_error,
+                    } => (
+                        notify_on_error,
+                        compute_buffer_vs_disk_diff_bg(&full_path, &relative_path, &buffer_text),
+                    ),
+                };
                 results.lock().push(BgDiffResult {
                     tab_id,
                     seq,
@@ -1032,6 +1116,13 @@ impl OveWorkbench {
                 });
             })
             .ok();
+    }
+
+    fn schedule_diff_job(&mut self, tab_id: TabId, job: DiffJobSpec) {
+        self.diff_loading.insert(tab_id);
+        if let Some(seq) = self.diff_scheduler.schedule(tab_id, job.clone()) {
+            self.spawn_diff_worker(tab_id, seq, job);
+        }
     }
 
     pub fn open_diff_tab(
@@ -1050,7 +1141,13 @@ impl OveWorkbench {
             removed: sidebar_removed,
             source: DiffSourceKind::HeadVsWorkingTree,
         });
-        self.schedule_head_vs_working_diff_load(tab_id, relative_path, true);
+        self.schedule_diff_job(
+            tab_id,
+            DiffJobSpec::HeadVsWorking {
+                relative_path,
+                notify_on_error: true,
+            },
+        );
         self.scroll_active_tab_into_view();
         self.release_all_webview_focus(cx);
         self.sync_webview_visibility(cx);
@@ -1090,27 +1187,15 @@ impl OveWorkbench {
             removed: 0,
             source: DiffSourceKind::BufferVsDisk,
         });
-        self.diff_load_seq_counter = self.diff_load_seq_counter.wrapping_add(1);
-        let seq = self.diff_load_seq_counter;
-        self.diff_load_seqs.insert(diff_id, seq);
-        self.diff_loading.insert(diff_id);
-
-        let workspace_gen = self.workspace_generation;
-        let results = self.bg_diff_results.clone();
-        std::thread::Builder::new()
-            .name("ove-conflict-diff".to_string())
-            .spawn(move || {
-                let outcome =
-                    compute_buffer_vs_disk_diff_bg(&full_path, &relative_path, &buffer_text);
-                results.lock().push(BgDiffResult {
-                    tab_id: diff_id,
-                    seq,
-                    workspace_gen,
-                    notify_on_error: true,
-                    outcome,
-                });
-            })
-            .ok();
+        self.schedule_diff_job(
+            diff_id,
+            DiffJobSpec::BufferVsDisk {
+                full_path,
+                relative_path,
+                buffer_text,
+                notify_on_error: true,
+            },
+        );
 
         self.scroll_active_tab_into_view();
         self.release_all_webview_focus(cx);
@@ -1351,7 +1436,7 @@ impl OveWorkbench {
         self.code_editors.remove(&id);
         self.diff_contents.remove(&id);
         self.diff_loading.remove(&id);
-        self.diff_load_seqs.remove(&id);
+        self.diff_scheduler.cancel_tab(id);
         self.tabs.close_tab(id);
         self.sync_webview_visibility(cx);
         if was_active {
@@ -1489,7 +1574,8 @@ impl OveWorkbench {
         self.code_editors.clear();
         self.diff_contents.clear();
         self.diff_loading.clear();
-        self.diff_load_seqs.clear();
+        self.diff_scheduler.clear();
+        self.pending_diff_tabs_refresh = false;
         self.bg_diff_results.lock().clear();
         self.tabs = TabManager::new();
 
@@ -1893,8 +1979,8 @@ impl OveWorkbench {
                 self.commit_input
                     .update(cx, |s, cx| s.set_value(String::new(), window, cx));
                 self.set_status_notice(format!("Committed: {summary}"));
+                self.pending_diff_tabs_refresh = true;
                 self.trigger_git_refresh(cx);
-                self.refresh_open_diff_tabs();
             }
             Err(err) => {
                 self.set_status_notice(format!("Commit failed: {err}"));
@@ -1931,9 +2017,9 @@ impl OveWorkbench {
                 self.show_branch_picker = false;
                 self.set_status_notice(format!("Switched to {branch}"));
                 self.spawn_background_index();
+                self.pending_diff_tabs_refresh = true;
                 self.trigger_git_refresh(cx);
                 self.check_external_disk_changes(window, cx);
-                self.refresh_open_diff_tabs();
             }
             Err(err) => {
                 self.set_status_notice(format!("Switch branch failed: {err}"));
@@ -1956,7 +2042,13 @@ impl OveWorkbench {
             .collect();
 
         for (tab_id, rel_path) in open_diffs {
-            self.schedule_head_vs_working_diff_load(tab_id, rel_path, false);
+            self.schedule_diff_job(
+                tab_id,
+                DiffJobSpec::HeadVsWorking {
+                    relative_path: rel_path,
+                    notify_on_error: false,
+                },
+            );
         }
     }
 
@@ -2286,6 +2378,8 @@ impl OveWorkbench {
             .bg_git_inflight
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
+            self.bg_git_rerun_needed
+                .store(true, std::sync::atomic::Ordering::Release);
             return;
         }
         let root = self.workspace_root.clone();
@@ -2433,29 +2527,45 @@ impl OveWorkbench {
             any_dirty = true;
         }
 
-        // 3. Consume completed background Git diff snapshot.
+        // 3. Consume completed background Git diff snapshot (single coalesced refresh pass).
         let next_summary = self.bg_git_slot.lock().take();
         if let Some(summary) = next_summary {
-            if summary != self.git_summary {
+            let summary_changed = summary != self.git_summary;
+            let force_diff_refresh = std::mem::take(&mut self.pending_diff_tabs_refresh);
+            if summary_changed {
                 self.git_summary = summary;
+                any_dirty = true;
+            }
+            if summary_changed || force_diff_refresh {
                 self.refresh_open_diff_tabs();
                 any_dirty = true;
             }
+            if self
+                .bg_git_rerun_needed
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.trigger_git_refresh(cx);
+            }
         }
 
-        // 3b. Consume completed off-UI-thread per-file Diff calculations (discarding stale/closed results).
+        // 3b. Consume completed off-UI-thread per-file Diff calculations (single-flight per tab).
         let finished_diffs: Vec<BgDiffResult> = {
             let mut guard = self.bg_diff_results.lock();
             std::mem::take(&mut *guard)
         };
         for item in finished_diffs {
-            let latest_seq = self.diff_load_seqs.get(&item.tab_id).copied();
-            if !should_apply_bg_diff(
+            let (apply, next_job) = self.diff_scheduler.complete(
+                item.tab_id,
+                item.seq,
                 item.workspace_gen,
                 self.workspace_generation,
-                item.seq,
-                latest_seq,
-            ) {
+            );
+            if let Some((next_seq, job)) = next_job {
+                self.diff_loading.insert(item.tab_id);
+                self.spawn_diff_worker(item.tab_id, next_seq, job);
+                continue;
+            }
+            if !apply {
                 continue;
             }
             self.diff_loading.remove(&item.tab_id);
@@ -2518,9 +2628,9 @@ impl OveWorkbench {
             }
             if self.pending_content_refresh {
                 self.pending_content_refresh = false;
+                self.pending_diff_tabs_refresh = true;
                 self.trigger_git_refresh(cx);
                 self.check_external_disk_changes(window, cx);
-                self.refresh_open_diff_tabs();
                 if self.search_mode == SearchMode::TextInFiles {
                     let q = self.search_input.read(cx).value().to_string();
                     if !q.trim().is_empty() {
@@ -3546,21 +3656,49 @@ mod web_focus_tests {
     use ove_core::{CodeTab, LineEnding, Tab, TabKind};
 
     use super::{
-        AddressBarSyncAction, FocusZone, collect_dirty_tabs_under_target, derive_web_tab_title,
-        expand_ancestors, join_create_path, next_tab_index, plan_address_bar_sync,
-        resolve_rename_path, resolve_workbench_column_widths, should_apply_bg_diff,
-        should_refocus_editor,
+        AddressBarSyncAction, DiffJobSpec, DiffTaskScheduler, FocusZone,
+        collect_dirty_tabs_under_target, derive_web_tab_title, expand_ancestors, join_create_path,
+        next_tab_index, plan_address_bar_sync, resolve_rename_path,
+        resolve_workbench_column_widths, should_refocus_editor,
     };
 
     #[::core::prelude::v1::test]
-    fn bg_diff_guard_rejects_stale_sequences_closed_tabs_and_old_workspaces() {
-        assert!(should_apply_bg_diff(2, 2, 5, Some(5)));
-        // Superseded by a newer diff refresh for the same tab.
-        assert!(!should_apply_bg_diff(2, 2, 5, Some(6)));
-        // Tab was closed while diff was running in background.
-        assert!(!should_apply_bg_diff(2, 2, 5, None));
-        // User switched workspace before background diff finished.
-        assert!(!should_apply_bg_diff(1, 2, 5, Some(5)));
+    fn diff_task_scheduler_enforces_single_flight_and_coalesces_rapid_refreshes() {
+        let mut sched = DiffTaskScheduler::default();
+        let make_job = |path: &str| DiffJobSpec::HeadVsWorking {
+            relative_path: path.to_string(),
+            notify_on_error: false,
+        };
+
+        // First schedule launches immediately.
+        let seq1 = sched.schedule(7, make_job("a.rs"));
+        assert_eq!(seq1, Some(1));
+
+        // Rapid saves while seq1 is in flight do NOT spawn concurrent workers; only latest is queued.
+        assert_eq!(sched.schedule(7, make_job("a.rs")), None);
+        assert_eq!(sched.schedule(7, make_job("a.rs")), None);
+
+        // When seq1 finishes, stale result is NOT applied and exactly ONE trailing rerun spawns (seq=3).
+        let (apply1, rerun1) = sched.complete(7, 1, 2, 2);
+        assert!(!apply1);
+        let (seq3, job3) = rerun1.expect("expected single coalesced trailing job");
+        assert_eq!(seq3, 3);
+        assert_eq!(job3, make_job("a.rs"));
+
+        // Trailing job finishes cleanly with no newer pending request -> result applies.
+        let (apply3, rerun3) = sched.complete(7, 3, 2, 2);
+        assert!(apply3);
+        assert!(rerun3.is_none());
+
+        // Closing a tab cancels queued reruns and rejects late completions.
+        assert_eq!(sched.schedule(9, make_job("b.rs")), Some(4));
+        assert_eq!(sched.schedule(9, make_job("b.rs")), None);
+        sched.cancel_tab(9);
+        assert_eq!(sched.complete(9, 4, 2, 2), (false, None));
+
+        // Workspace switch rejects stale completions from previous generation.
+        assert_eq!(sched.schedule(10, make_job("c.rs")), Some(6));
+        assert_eq!(sched.complete(10, 6, 2, 3), (false, None));
     }
 
     #[::core::prelude::v1::test]
