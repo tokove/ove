@@ -199,32 +199,142 @@ pub fn build_web_search_url(query: &str) -> Option<String> {
 }
 
 /// Resolves input entered in Search `Web` mode:
-/// - URLs (`http(s)://...`, `localhost:3000`, `127.0.0.1:8080`, `example.com`) open directly.
+/// - URLs (`http(s)://...`, `localhost:3000`, `127.0.0.1:8080`, `www.example.ch`, `docs.rs`)
+///   open directly without relying on a hardcoded TLD allowlist.
 /// - Any other keywords are sent to the default search engine.
 pub fn resolve_web_search_input(input: &str) -> WebSearchTarget {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return WebSearchTarget::Empty;
     }
-    match classify_search_input(trimmed) {
-        SearchIntent::OpenUrl {
-            normalized,
-            display_host,
-            ..
-        } => WebSearchTarget::DirectUrl {
-            url: normalized,
-            display_host,
-        },
-        SearchIntent::FindFiles { query } => match build_web_search_url(&query) {
-            Some(url) => WebSearchTarget::SearchQuery {
-                query,
-                url,
-                engine_name: "Google",
-            },
-            None => WebSearchTarget::Empty,
-        },
-        SearchIntent::Empty => WebSearchTarget::Empty,
+    if let Some(parsed) = try_parse_web_mode_url(trimmed) {
+        return WebSearchTarget::DirectUrl {
+            display_host: format_display_host(&parsed),
+            url: parsed.to_string(),
+        };
     }
+    match build_web_search_url(trimmed) {
+        Some(url) => WebSearchTarget::SearchQuery {
+            query: trimmed.to_string(),
+            url,
+            engine_name: "Google",
+        },
+        None => WebSearchTarget::Empty,
+    }
+}
+
+fn try_parse_web_mode_url(trimmed: &str) -> Option<Url> {
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+
+    // 1. Explicit HTTP(S) scheme.
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Url::parse(trimmed).ok().filter(|u| u.host_str().is_some());
+    }
+
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed);
+    if authority.is_empty() || authority.contains('\\') || authority.contains('@') {
+        return None;
+    }
+
+    // 2. Bracketed IPv6 host (e.g., `[::1]`, `[::1]:8080/path`).
+    if authority.starts_with('[') {
+        return Url::parse(&format!("http://{trimmed}"))
+            .ok()
+            .filter(|u| u.host_str().is_some());
+    }
+
+    let lower_auth = authority.to_ascii_lowercase();
+
+    // 3. localhost or IPv4 address (with optional `:port`).
+    if lower_auth == "localhost"
+        || lower_auth.starts_with("localhost:")
+        || looks_like_ipv4_host(&lower_auth)
+    {
+        return Url::parse(&format!("http://{trimmed}"))
+            .ok()
+            .filter(|u| u.host_str().is_some());
+    }
+
+    // 4. Explicit `host:port` (e.g., `my-dev.local:3000`, `app:8080/health`, `example.ch:8443`).
+    if let Some((host, port_str)) = authority.split_once(':') {
+        if !port_str.is_empty()
+            && port_str.chars().all(|c| c.is_ascii_digit())
+            && let Ok(port) = port_str.parse::<u16>()
+            && (is_valid_dns_label(host) || is_valid_domain_host(host))
+        {
+            let scheme = if port == 443 { "https" } else { "http" };
+            return Url::parse(&format!("{scheme}://{trimmed}"))
+                .ok()
+                .filter(|u| u.host_str().is_some());
+        }
+        return None;
+    }
+
+    // 5. Bare domain name with any syntactically valid TLD (ccTLD, gTLD, punycode, or IDN).
+    if is_valid_domain_host(authority) {
+        return Url::parse(&format!("https://{trimmed}"))
+            .ok()
+            .filter(|u| u.host_str().is_some());
+    }
+
+    None
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    let char_count = label.chars().count();
+    if char_count == 0 || char_count > 63 {
+        return false;
+    }
+    let mut chars = label.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let last = label.chars().next_back().unwrap_or(first);
+    if !first.is_alphanumeric() || !last.is_alphanumeric() {
+        return false;
+    }
+    label.chars().all(|c| c.is_alphanumeric() || c == '-')
+}
+
+fn is_valid_tld_label(tld: &str) -> bool {
+    if tld.is_ascii() {
+        if tld.len() >= 2 && tld.len() <= 63 && tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return true;
+        }
+        let lower = tld.to_ascii_lowercase();
+        if lower.starts_with("xn--")
+            && lower.len() >= 6
+            && lower.len() <= 63
+            && lower[4..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && lower.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        {
+            return true;
+        }
+        false
+    } else {
+        let count = tld.chars().count();
+        (2..=63).contains(&count) && tld.chars().all(|c| !c.is_ascii() && c.is_alphabetic())
+    }
+}
+
+fn is_valid_domain_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let Some(&tld) = labels.last() else {
+        return false;
+    };
+    is_valid_tld_label(tld) && labels.iter().all(|label| is_valid_dns_label(label))
 }
 
 /// Normalizes a URL entered in the Web tab's own address bar.
@@ -944,6 +1054,58 @@ mod tests {
                 display_host: "docs.rs".into(),
             }
         );
+        // Arbitrary valid ccTLDs, gTLDs, and punycode TLDs open directly without a hardcoded list.
+        assert_eq!(
+            resolve_web_search_input("www.example.ch"),
+            WebSearchTarget::DirectUrl {
+                url: "https://www.example.ch/".into(),
+                display_host: "www.example.ch".into(),
+            }
+        );
+        assert_eq!(
+            resolve_web_search_input("example.ch/docs?page=2"),
+            WebSearchTarget::DirectUrl {
+                url: "https://example.ch/docs?page=2".into(),
+                display_host: "example.ch".into(),
+            }
+        );
+        assert_eq!(
+            resolve_web_search_input("docs.rs"),
+            WebSearchTarget::DirectUrl {
+                url: "https://docs.rs/".into(),
+                display_host: "docs.rs".into(),
+            }
+        );
+        assert_eq!(
+            resolve_web_search_input("example.xn--p1ai"),
+            WebSearchTarget::DirectUrl {
+                url: "https://example.xn--p1ai/".into(),
+                display_host: "example.xn--p1ai".into(),
+            }
+        );
+        assert_eq!(
+            resolve_web_search_input("192.168.1.10:8080/health"),
+            WebSearchTarget::DirectUrl {
+                url: "http://192.168.1.10:8080/health".into(),
+                display_host: "192.168.1.10:8080".into(),
+            }
+        );
+        // Keywords, versions, emails, paths, and identifiers go to the default search engine.
+        for kw in [
+            "rust",
+            "v1.2.3",
+            "0.11.0",
+            "foo_bar.rs",
+            "alice@example.ch",
+            "src/main.rs",
+            ".env",
+            "std::vec::Vec",
+        ] {
+            assert!(
+                matches!(resolve_web_search_input(kw), WebSearchTarget::SearchQuery { .. }),
+                "expected SearchQuery for {kw}"
+            );
+        }
         assert_eq!(
             resolve_web_search_input("rust gpui uniform_list"),
             WebSearchTarget::SearchQuery {
