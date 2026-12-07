@@ -47,8 +47,12 @@ impl NativeEventSubscriptions {
 
         let nav_start = nav.clone();
         let mut token: i64 = 0;
-        let start_handler = NavigationStartingEventHandler::create(Box::new(move |_, _| {
-            nav_start.on_navigation_starting();
+        let start_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            let nav_id = args.and_then(|a| {
+                let mut id: u64 = 0;
+                unsafe { a.NavigationId(&mut id) }.ok().map(|()| id)
+            });
+            nav_start.on_navigation_starting_with_id(nav_id);
             Ok(())
         }));
         if unsafe { wv.add_NavigationStarting(&start_handler, &mut token) }.is_ok() {
@@ -58,9 +62,14 @@ impl NativeEventSubscriptions {
         let nav_done = nav.clone();
         let mut token: i64 = 0;
         let done_handler = NavigationCompletedEventHandler::create(Box::new(move |webview, args| {
+            let mut nav_id = None;
             let mut succeeded = true;
             let mut err_label = None;
             if let Some(a) = args {
+                let mut id: u64 = 0;
+                if unsafe { a.NavigationId(&mut id) }.is_ok() {
+                    nav_id = Some(id);
+                }
                 let mut is_ok = BOOL(1);
                 if unsafe { a.IsSuccess(&mut is_ok) }.is_ok() && !is_ok.as_bool() {
                     succeeded = false;
@@ -72,8 +81,8 @@ impl NativeEventSubscriptions {
                     }
                 }
             }
-            nav_done.on_navigation_completed_with_result(succeeded, err_label);
-            if let Some(wv) = webview {
+            let applied = nav_done.on_navigation_completed_with_id(nav_id, succeeded, err_label);
+            if applied && let Some(wv) = webview {
                 sync_source(&wv, &nav_done);
                 sync_history(&wv, &nav_done);
             }

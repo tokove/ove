@@ -84,11 +84,17 @@ pub fn web_error_status_label(code: i32) -> Option<&'static str> {
     }
 }
 
+struct SharedNavInner {
+    snapshot: WebNavSnapshot,
+    active_navigation_id: Option<u64>,
+    superseded_up_to: Option<u64>,
+}
+
 /// Thread-safe, dirty-flagged navigation state updated directly by native browser
 /// callbacks without ever borrowing GPUI `App` or `Window`.
 #[derive(Clone)]
 pub(crate) struct SharedNavState {
-    inner: Arc<Mutex<WebNavSnapshot>>,
+    inner: Arc<Mutex<SharedNavInner>>,
     pending_new_windows: Arc<Mutex<Vec<String>>>,
     dirty: Arc<AtomicBool>,
 }
@@ -104,16 +110,20 @@ pub(crate) struct SharedNavState {
 impl SharedNavState {
     pub fn new(initial_url: String) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(WebNavSnapshot {
-                current_url: initial_url,
-                document_title: None,
-                initialized: false,
-                is_loading: false,
-                init_error: None,
-                last_nav_error: None,
-                zoom_percent: 100,
-                can_go_back: false,
-                can_go_forward: false,
+            inner: Arc::new(Mutex::new(SharedNavInner {
+                snapshot: WebNavSnapshot {
+                    current_url: initial_url,
+                    document_title: None,
+                    initialized: false,
+                    is_loading: false,
+                    init_error: None,
+                    last_nav_error: None,
+                    zoom_percent: 100,
+                    can_go_back: false,
+                    can_go_forward: false,
+                },
+                active_navigation_id: None,
+                superseded_up_to: None,
             })),
             pending_new_windows: Arc::new(Mutex::new(Vec::new())),
             dirty: Arc::new(AtomicBool::new(false)),
@@ -121,7 +131,7 @@ impl SharedNavState {
     }
 
     pub fn snapshot(&self) -> WebNavSnapshot {
-        self.inner.lock().clone()
+        self.inner.lock().snapshot.clone()
     }
 
     pub fn take_dirty(&self) -> bool {
@@ -134,39 +144,124 @@ impl SharedNavState {
 
     pub fn set_current_url(&self, url: String) {
         let mut guard = self.inner.lock();
-        if guard.current_url != url {
-            guard.current_url = url;
+        if guard.snapshot.current_url != url {
+            guard.snapshot.current_url = url;
             drop(guard);
             self.mark_dirty();
         }
     }
 
-    pub fn on_navigation_starting(&self) {
+    /// Marks an explicit navigation/reload request before WebView2 assigns the new `NavigationId`,
+    /// superseding any previous in-flight `NavigationId` so its canceled completion cannot
+    /// prematurely clear the new page's loading indicator.
+    pub fn on_navigation_requested(&self) {
         let mut guard = self.inner.lock();
-        guard.is_loading = true;
-        guard.init_error = None;
-        guard.last_nav_error = None;
+        if let Some(prev) = guard.active_navigation_id.take() {
+            guard.superseded_up_to = Some(
+                guard
+                    .superseded_up_to
+                    .map_or(prev, |existing| existing.max(prev)),
+            );
+        }
+        guard.snapshot.is_loading = true;
+        guard.snapshot.init_error = None;
+        guard.snapshot.last_nav_error = None;
+        drop(guard);
+        self.mark_dirty();
+    }
+
+    /// Records the native `NavigationStarting` callback and binds its `NavigationId` as active.
+    pub fn on_navigation_starting_with_id(&self, nav_id: Option<u64>) {
+        let mut guard = self.inner.lock();
+        if let Some(id) = nav_id {
+            if let Some(prev) = guard.active_navigation_id
+                && prev != id
+            {
+                guard.superseded_up_to = Some(
+                    guard
+                        .superseded_up_to
+                        .map_or(prev, |existing| existing.max(prev)),
+                );
+            }
+            guard.active_navigation_id = Some(id);
+            if guard.superseded_up_to.is_some_and(|old| id > old) {
+                guard.superseded_up_to = None;
+            }
+        }
+        guard.snapshot.is_loading = true;
+        guard.snapshot.init_error = None;
+        guard.snapshot.last_nav_error = None;
         drop(guard);
         self.mark_dirty();
     }
 
     #[cfg(test)]
-    pub fn on_navigation_completed(&self) {
-        self.on_navigation_completed_with_result(true, None);
+    pub fn on_navigation_starting(&self) {
+        self.on_navigation_starting_with_id(None);
     }
 
+    #[cfg(test)]
+    pub fn on_navigation_completed(&self) {
+        let _ = self.on_navigation_completed_with_id(None, true, None);
+    }
+
+    #[cfg(test)]
     pub fn on_navigation_completed_with_result(&self, success: bool, error_label: Option<&str>) {
+        let _ = self.on_navigation_completed_with_id(None, success, error_label);
+    }
+
+    /// Processes `NavigationCompleted`, ignoring stale completions from superseded navigations.
+    /// Returns `true` if this completion belonged to the active navigation and updated state.
+    pub fn on_navigation_completed_with_id(
+        &self,
+        nav_id: Option<u64>,
+        success: bool,
+        error_label: Option<&str>,
+    ) -> bool {
         let mut guard = self.inner.lock();
+        if let Some(finished_id) = nav_id {
+            if let Some(active_id) = guard.active_navigation_id {
+                if finished_id != active_id {
+                    return false;
+                }
+            } else if let Some(max_old) = guard.superseded_up_to
+                && finished_id <= max_old
+            {
+                return false;
+            }
+        }
+
+        guard.active_navigation_id = None;
+        guard.superseded_up_to = None;
         let next_error = if success {
             None
         } else {
             error_label.map(ToString::to_string)
         };
-        let changed = guard.is_loading || guard.last_nav_error != next_error;
-        guard.is_loading = false;
+        let changed = guard.snapshot.is_loading || guard.snapshot.last_nav_error != next_error;
+        guard.snapshot.is_loading = false;
         if success || error_label.is_some() {
-            guard.last_nav_error = next_error;
+            guard.snapshot.last_nav_error = next_error;
         }
+        drop(guard);
+        if changed {
+            self.mark_dirty();
+        }
+        true
+    }
+
+    pub fn on_navigation_stopped(&self) {
+        let mut guard = self.inner.lock();
+        if let Some(prev) = guard.active_navigation_id.take() {
+            guard.superseded_up_to = Some(
+                guard
+                    .superseded_up_to
+                    .map_or(prev, |existing| existing.max(prev)),
+            );
+        }
+        let changed = guard.snapshot.is_loading || guard.snapshot.last_nav_error.is_some();
+        guard.snapshot.is_loading = false;
+        guard.snapshot.last_nav_error = None;
         drop(guard);
         if changed {
             self.mark_dirty();
@@ -176,8 +271,8 @@ impl SharedNavState {
     pub fn set_zoom_percent(&self, percent: u16) {
         let clamped = percent.clamp(ZOOM_MIN_PERCENT, ZOOM_MAX_PERCENT);
         let mut guard = self.inner.lock();
-        if guard.zoom_percent != clamped {
-            guard.zoom_percent = clamped;
+        if guard.snapshot.zoom_percent != clamped {
+            guard.snapshot.zoom_percent = clamped;
             drop(guard);
             self.mark_dirty();
         }
@@ -205,8 +300,8 @@ impl SharedNavState {
 
     pub fn on_source_changed(&self, url: String) {
         let mut guard = self.inner.lock();
-        if guard.current_url != url {
-            guard.current_url = url;
+        if guard.snapshot.current_url != url {
+            guard.snapshot.current_url = url;
             drop(guard);
             self.mark_dirty();
         }
@@ -214,9 +309,9 @@ impl SharedNavState {
 
     pub fn on_history_changed(&self, can_back: bool, can_fwd: bool) {
         let mut guard = self.inner.lock();
-        if guard.can_go_back != can_back || guard.can_go_forward != can_fwd {
-            guard.can_go_back = can_back;
-            guard.can_go_forward = can_fwd;
+        if guard.snapshot.can_go_back != can_back || guard.snapshot.can_go_forward != can_fwd {
+            guard.snapshot.can_go_back = can_back;
+            guard.snapshot.can_go_forward = can_fwd;
             drop(guard);
             self.mark_dirty();
         }
@@ -228,8 +323,8 @@ impl SharedNavState {
             return;
         }
         let mut guard = self.inner.lock();
-        if guard.document_title.as_deref() != Some(trimmed) {
-            guard.document_title = Some(trimmed.to_string());
+        if guard.snapshot.document_title.as_deref() != Some(trimmed) {
+            guard.snapshot.document_title = Some(trimmed.to_string());
             drop(guard);
             self.mark_dirty();
         }
@@ -237,17 +332,17 @@ impl SharedNavState {
 
     pub fn on_init_ready(&self) {
         let mut guard = self.inner.lock();
-        guard.initialized = true;
-        guard.init_error = None;
+        guard.snapshot.initialized = true;
+        guard.snapshot.init_error = None;
         drop(guard);
         self.mark_dirty();
     }
 
     pub fn on_init_failed(&self, message: String) {
         let mut guard = self.inner.lock();
-        guard.initialized = false;
-        guard.is_loading = false;
-        guard.init_error = Some(message);
+        guard.snapshot.initialized = false;
+        guard.snapshot.is_loading = false;
+        guard.snapshot.init_error = Some(message);
         drop(guard);
         self.mark_dirty();
     }
@@ -518,7 +613,7 @@ impl WebSurfaceHost {
                 *initial_url = url;
             }
             NativeBackend::Ready { webview, .. } => {
-                self.nav.on_navigation_starting();
+                self.nav.on_navigation_requested();
                 webview.update(cx, |view, _| view.load_url(&url));
             }
             NativeBackend::Failed(_) | NativeBackend::Disposed => {}
@@ -602,7 +697,7 @@ impl WebSurfaceHost {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_os = "windows")]
         if let NativeBackend::Ready { webview, .. } = &self.backend {
-            self.nav.on_navigation_starting();
+            self.nav.on_navigation_requested();
             webview.update(cx, |view, _| {
                 crate::platform::windows_events::reload(view.raw());
             });
@@ -626,7 +721,7 @@ impl WebSurfaceHost {
                 crate::platform::windows_events::stop(view.raw());
             });
         }
-        self.nav.on_navigation_completed_with_result(true, None);
+        self.nav.on_navigation_stopped();
         cx.notify();
     }
 
@@ -1181,5 +1276,47 @@ mod tests {
         state.on_zoom_factor_changed(1.0);
         assert!(state.take_dirty());
         assert_eq!(state.snapshot().zoom_percent, 100);
+    }
+
+    #[::core::prelude::v1::test]
+    fn stale_navigation_completed_never_clears_newer_navigation_loading_state() {
+        let state = SharedNavState::new("http://localhost:3000/slow".to_string());
+
+        // Case 1: Page 1 starts (id=10), Page 2 starts (id=11), then Page 1 finishes canceled.
+        state.on_navigation_starting_with_id(Some(10));
+        assert!(state.snapshot().is_loading);
+
+        state.on_navigation_starting_with_id(Some(11));
+        let _ = state.take_dirty();
+
+        let applied = state.on_navigation_completed_with_id(Some(10), false, None);
+        assert!(!applied, "stale NavigationCompleted(10) must be ignored");
+        assert!(
+            state.snapshot().is_loading,
+            "Stop button must remain active while NavigationId 11 is still loading"
+        );
+        assert!(!state.take_dirty());
+
+        // Page 2 completes -> clears loading state.
+        let applied = state.on_navigation_completed_with_id(Some(11), true, None);
+        assert!(applied);
+        assert!(!state.snapshot().is_loading);
+
+        // Case 2: Page 3 starts (id=20), user requests URL 4 before WebView2 assigns id=21,
+        // and Page 3's canceled completion arrives BEFORE NavigationStarting(21).
+        state.on_navigation_starting_with_id(Some(20));
+        state.on_navigation_requested();
+        let _ = state.take_dirty();
+
+        assert!(
+            !state.on_navigation_completed_with_id(Some(20), false, None),
+            "superseded NavigationCompleted(20) arriving before NavigationStarting(21) must be ignored"
+        );
+        assert!(state.snapshot().is_loading);
+
+        state.on_navigation_starting_with_id(Some(21));
+        assert!(state.snapshot().is_loading);
+        assert!(state.on_navigation_completed_with_id(Some(21), true, None));
+        assert!(!state.snapshot().is_loading);
     }
 }
