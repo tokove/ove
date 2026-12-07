@@ -844,6 +844,8 @@ fn render_diff_view(
 ) -> impl IntoElement {
     let p = wb.palette;
     let lines = wb.diff_contents.get(&tab_id).cloned().unwrap_or_default();
+    let is_loading = wb.diff_loading.contains(&tab_id);
+    let show_loading_placeholder = is_loading && lines.is_empty();
     let rel_path = diff.relative_path.clone();
 
     div()
@@ -880,6 +882,14 @@ fn render_diff_view(
                         .child(format!("−{}", diff.removed)),
                 )
                 .child(div().flex_1())
+                .when(is_loading && !lines.is_empty(), |hdr| {
+                    hdr.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.dim)
+                            .child("刷新中…"),
+                    )
+                })
                 .child(
                     div()
                         .text_size(px(12.))
@@ -920,6 +930,16 @@ fn render_diff_view(
                 .flex_col()
                 .font_family("monospace")
                 .text_size(px(12.5))
+                .when(show_loading_placeholder, |col| {
+                    col.child(
+                        div()
+                            .px(px(14.))
+                            .py(px(12.))
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .child("正在后台计算差异…"),
+                    )
+                })
                 .children(lines.into_iter().map(|line| {
                     if line.kind == DiffLineKind::HunkHeader {
                         return div()

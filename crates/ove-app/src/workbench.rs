@@ -119,6 +119,23 @@ pub enum FileTreeAction {
     ConfirmDelete { target: String },
 }
 
+struct BgDiffResult {
+    tab_id: TabId,
+    seq: u64,
+    workspace_gen: u64,
+    notify_on_error: bool,
+    outcome: Result<(Vec<DiffLine>, usize, usize), String>,
+}
+
+pub(crate) fn should_apply_bg_diff(
+    result_workspace_gen: u64,
+    current_workspace_gen: u64,
+    result_seq: u64,
+    latest_seq_for_tab: Option<u64>,
+) -> bool {
+    result_workspace_gen == current_workspace_gen && latest_seq_for_tab == Some(result_seq)
+}
+
 pub struct LaunchConfig {
     pub workspace_root: PathBuf,
     pub open_url: Option<String>,
@@ -172,6 +189,10 @@ pub struct OveWorkbench {
     pub web_hosts: HashMap<TabId, Entity<WebSurfaceHost>>,
     pub web_url_inputs: HashMap<TabId, Entity<InputState>>,
     pub diff_contents: HashMap<TabId, Vec<DiffLine>>,
+    pub diff_loading: HashSet<TabId>,
+    diff_load_seqs: HashMap<TabId, u64>,
+    diff_load_seq_counter: u64,
+    bg_diff_results: Arc<Mutex<Vec<BgDiffResult>>>,
     pub pending_close_dirty_tab: Option<TabId>,
     pub pending_close_window_dirty: bool,
     tab_subscriptions: HashMap<TabId, Subscription>,
@@ -372,6 +393,10 @@ impl OveWorkbench {
             web_hosts: HashMap::new(),
             web_url_inputs: HashMap::new(),
             diff_contents: HashMap::new(),
+            diff_loading: HashSet::new(),
+            diff_load_seqs: HashMap::new(),
+            diff_load_seq_counter: 0,
+            bg_diff_results: Arc::new(Mutex::new(Vec::new())),
             pending_close_dirty_tab: None,
             pending_close_window_dirty: false,
             tab_subscriptions: HashMap::new(),
@@ -910,56 +935,52 @@ impl OveWorkbench {
         }
     }
 
-    fn load_head_vs_working_diff(
-        &self,
-        relative_path: &str,
-    ) -> Result<(Vec<DiffLine>, usize, usize), String> {
-        match read_git_working_diff(&self.workspace_root, relative_path) {
-            Ok(GitPatchResult::Lines {
-                lines,
-                added,
-                removed,
-            }) => Ok((lines, added, removed)),
-            Ok(GitPatchResult::Binary) => Err(format!(
-                "Binary file cannot show line diff: {relative_path}"
-            )),
-            Ok(GitPatchResult::TooLarge {
-                size_bytes,
-                limit_bytes,
-            }) => Err(format!(
-                "File too large for line diff: {relative_path} ({} > {})",
-                format_byte_size(size_bytes),
-                format_byte_size(limit_bytes)
-            )),
-            Err(err) => Err(format!("Unable to diff {relative_path}: {err}")),
-        }
+    fn schedule_head_vs_working_diff_load(
+        &mut self,
+        tab_id: TabId,
+        relative_path: String,
+        notify_on_error: bool,
+    ) {
+        self.diff_load_seq_counter = self.diff_load_seq_counter.wrapping_add(1);
+        let seq = self.diff_load_seq_counter;
+        self.diff_load_seqs.insert(tab_id, seq);
+        self.diff_loading.insert(tab_id);
+
+        let root = self.workspace_root.clone();
+        let workspace_gen = self.workspace_generation;
+        let results = self.bg_diff_results.clone();
+        std::thread::Builder::new()
+            .name("ove-diff-loader".to_string())
+            .spawn(move || {
+                let outcome = compute_head_vs_working_diff_bg(&root, &relative_path);
+                results.lock().push(BgDiffResult {
+                    tab_id,
+                    seq,
+                    workspace_gen,
+                    notify_on_error,
+                    outcome,
+                });
+            })
+            .ok();
     }
 
     pub fn open_diff_tab(
         &mut self,
         relative_path: String,
-        _sidebar_added: usize,
-        _sidebar_removed: usize,
+        sidebar_added: usize,
+        sidebar_removed: usize,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Load unified Git patch lazily on demand using the exact same Git range & EOL rules as sidebar stats.
-        let (lines, added, removed) = match self.load_head_vs_working_diff(&relative_path) {
-            Ok(result) => result,
-            Err(notice) => {
-                self.set_status_notice(notice);
-                cx.notify();
-                return;
-            }
-        };
-
+        // Open/focus the Diff tab immediately and compute the Git patch off the UI thread so
+        // large files never block typing or tab switching.
         let (tab_id, _) = self.tabs.open_diff_tab(DiffTab {
-            relative_path,
-            added,
-            removed,
+            relative_path: relative_path.clone(),
+            added: sidebar_added,
+            removed: sidebar_removed,
             source: DiffSourceKind::HeadVsWorkingTree,
         });
-        self.diff_contents.insert(tab_id, lines);
+        self.schedule_head_vs_working_diff_load(tab_id, relative_path, true);
         self.scroll_active_tab_into_view();
         self.release_all_webview_focus(cx);
         self.sync_webview_visibility(cx);
@@ -992,57 +1013,39 @@ impl OveWorkbench {
             .map(|eol| eol.apply(&raw_buffer_text))
             .unwrap_or(raw_buffer_text);
         let full_path = self.workspace_root.join(&relative_path);
-        let disk_text = if !full_path.exists() {
-            String::new()
-        } else {
-            match read_code_file(&full_path) {
-                Ok(FileOpenResult::Text { content, .. }) => content,
-                Ok(FileOpenResult::Binary { size_bytes }) => {
-                    self.set_status_notice(format!(
-                        "Disk version is binary and cannot be diffed: {relative_path} ({})",
-                        format_byte_size(size_bytes)
-                    ));
-                    cx.notify();
-                    return;
-                }
-                Ok(FileOpenResult::TooLarge {
-                    size_bytes,
-                    limit_bytes,
-                }) => {
-                    self.set_status_notice(format!(
-                        "Disk version too large to diff: {relative_path} ({} > {})",
-                        format_byte_size(size_bytes),
-                        format_byte_size(limit_bytes)
-                    ));
-                    cx.notify();
-                    return;
-                }
-                Err(err) => {
-                    self.set_status_notice(format!("Unable to read disk version: {err}"));
-                    cx.notify();
-                    return;
-                }
-            }
-        };
-        let lines = compute_hunk_diff(&buffer_text, &disk_text, 3);
-        let added = lines
-            .iter()
-            .filter(|l| l.kind == DiffLineKind::Added)
-            .count();
-        let removed = lines
-            .iter()
-            .filter(|l| l.kind == DiffLineKind::Removed)
-            .count();
 
         let (diff_id, _) = self.tabs.open_diff_tab(DiffTab {
-            relative_path,
-            added,
-            removed,
+            relative_path: relative_path.clone(),
+            added: 0,
+            removed: 0,
             source: DiffSourceKind::BufferVsDisk,
         });
-        self.diff_contents.insert(diff_id, lines);
+        self.diff_load_seq_counter = self.diff_load_seq_counter.wrapping_add(1);
+        let seq = self.diff_load_seq_counter;
+        self.diff_load_seqs.insert(diff_id, seq);
+        self.diff_loading.insert(diff_id);
+
+        let workspace_gen = self.workspace_generation;
+        let results = self.bg_diff_results.clone();
+        std::thread::Builder::new()
+            .name("ove-conflict-diff".to_string())
+            .spawn(move || {
+                let outcome =
+                    compute_buffer_vs_disk_diff_bg(&full_path, &relative_path, &buffer_text);
+                results.lock().push(BgDiffResult {
+                    tab_id: diff_id,
+                    seq,
+                    workspace_gen,
+                    notify_on_error: true,
+                    outcome,
+                });
+            })
+            .ok();
+
         self.scroll_active_tab_into_view();
+        self.release_all_webview_focus(cx);
         self.sync_webview_visibility(cx);
+        self.set_focus_zone(FocusZone::Editor);
         cx.notify();
     }
 
@@ -1275,6 +1278,8 @@ impl OveWorkbench {
         self.web_url_inputs.remove(&id);
         self.code_editors.remove(&id);
         self.diff_contents.remove(&id);
+        self.diff_loading.remove(&id);
+        self.diff_load_seqs.remove(&id);
         self.tabs.close_tab(id);
         self.sync_webview_visibility(cx);
         if let Some(next_id) = self.tabs.active_id() {
@@ -1406,6 +1411,9 @@ impl OveWorkbench {
         self.web_url_inputs.clear();
         self.code_editors.clear();
         self.diff_contents.clear();
+        self.diff_loading.clear();
+        self.diff_load_seqs.clear();
+        self.bg_diff_results.lock().clear();
         self.tabs = TabManager::new();
 
         self.workspace_root = new_root.clone();
@@ -1871,26 +1879,7 @@ impl OveWorkbench {
             .collect();
 
         for (tab_id, rel_path) in open_diffs {
-            let (lines, added, removed) = match self.load_head_vs_working_diff(&rel_path) {
-                Ok(res) => res,
-                Err(notice) => (
-                    vec![DiffLine {
-                        kind: DiffLineKind::HunkHeader,
-                        old_line: None,
-                        new_line: None,
-                        text: notice,
-                    }],
-                    0,
-                    0,
-                ),
-            };
-            if let Some(tab) = self.tabs.tab_mut(tab_id)
-                && let TabKind::Diff(d) = &mut tab.kind
-            {
-                d.added = added;
-                d.removed = removed;
-            }
-            self.diff_contents.insert(tab_id, lines);
+            self.schedule_head_vs_working_diff_load(tab_id, rel_path, false);
         }
     }
 
@@ -2367,6 +2356,56 @@ impl OveWorkbench {
                 self.refresh_open_diff_tabs();
                 any_dirty = true;
             }
+        }
+
+        // 3b. Consume completed off-UI-thread per-file Diff calculations (discarding stale/closed results).
+        let finished_diffs: Vec<BgDiffResult> = {
+            let mut guard = self.bg_diff_results.lock();
+            std::mem::take(&mut *guard)
+        };
+        for item in finished_diffs {
+            let latest_seq = self.diff_load_seqs.get(&item.tab_id).copied();
+            if !should_apply_bg_diff(
+                item.workspace_gen,
+                self.workspace_generation,
+                item.seq,
+                latest_seq,
+            ) {
+                continue;
+            }
+            self.diff_loading.remove(&item.tab_id);
+            match item.outcome {
+                Ok((lines, added, removed)) => {
+                    if let Some(tab) = self.tabs.tab_mut(item.tab_id)
+                        && let TabKind::Diff(d) = &mut tab.kind
+                    {
+                        d.added = added;
+                        d.removed = removed;
+                    }
+                    self.diff_contents.insert(item.tab_id, lines);
+                }
+                Err(notice) => {
+                    if item.notify_on_error {
+                        self.set_status_notice(notice.clone());
+                    }
+                    if let Some(tab) = self.tabs.tab_mut(item.tab_id)
+                        && let TabKind::Diff(d) = &mut tab.kind
+                    {
+                        d.added = 0;
+                        d.removed = 0;
+                    }
+                    self.diff_contents.insert(
+                        item.tab_id,
+                        vec![DiffLine {
+                            kind: DiffLineKind::HunkHeader,
+                            old_line: None,
+                            new_line: None,
+                            text: notice,
+                        }],
+                    );
+                }
+            }
+            any_dirty = true;
         }
 
         // 4. Drain real-time OS filesystem watcher with ~96ms quiet debounce to coalesce bursts.
@@ -3319,6 +3358,74 @@ pub(crate) fn next_tab_index(current: usize, len: usize, forward: bool) -> usize
     }
 }
 
+fn compute_head_vs_working_diff_bg(
+    workspace_root: &std::path::Path,
+    relative_path: &str,
+) -> Result<(Vec<DiffLine>, usize, usize), String> {
+    match read_git_working_diff(workspace_root, relative_path) {
+        Ok(GitPatchResult::Lines {
+            lines,
+            added,
+            removed,
+        }) => Ok((lines, added, removed)),
+        Ok(GitPatchResult::Binary) => Err(format!(
+            "Binary file cannot show line diff: {relative_path}"
+        )),
+        Ok(GitPatchResult::TooLarge {
+            size_bytes,
+            limit_bytes,
+        }) => Err(format!(
+            "File too large for line diff: {relative_path} ({} > {})",
+            format_byte_size(size_bytes),
+            format_byte_size(limit_bytes)
+        )),
+        Err(err) => Err(format!("Unable to diff {relative_path}: {err}")),
+    }
+}
+
+fn compute_buffer_vs_disk_diff_bg(
+    full_path: &std::path::Path,
+    relative_path: &str,
+    buffer_text: &str,
+) -> Result<(Vec<DiffLine>, usize, usize), String> {
+    let disk_text = if !full_path.exists() {
+        String::new()
+    } else {
+        match read_code_file(full_path) {
+            Ok(FileOpenResult::Text { content, .. }) => content,
+            Ok(FileOpenResult::Binary { size_bytes }) => {
+                return Err(format!(
+                    "Disk version is binary and cannot be diffed: {relative_path} ({})",
+                    format_byte_size(size_bytes)
+                ));
+            }
+            Ok(FileOpenResult::TooLarge {
+                size_bytes,
+                limit_bytes,
+            }) => {
+                return Err(format!(
+                    "Disk version too large to diff: {relative_path} ({} > {})",
+                    format_byte_size(size_bytes),
+                    format_byte_size(limit_bytes)
+                ));
+            }
+            Err(err) => {
+                return Err(format!("Unable to read disk version: {err}"));
+            }
+        }
+    };
+    let lines = compute_hunk_diff(buffer_text, &disk_text, 3);
+    let added = lines
+        .iter()
+        .filter(|l| l.kind == DiffLineKind::Added)
+        .count();
+    let removed = lines
+        .iter()
+        .filter(|l| l.kind == DiffLineKind::Removed)
+        .count();
+    Ok((lines, added, removed))
+}
+
 fn format_byte_size(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
@@ -3356,8 +3463,19 @@ mod web_focus_tests {
     use super::{
         FocusZone, collect_dirty_tabs_under_target, derive_web_tab_title, expand_ancestors,
         join_create_path, next_tab_index, resolve_rename_path, resolve_workbench_column_widths,
-        should_refocus_editor, should_sync_address_bar,
+        should_apply_bg_diff, should_refocus_editor, should_sync_address_bar,
     };
+
+    #[::core::prelude::v1::test]
+    fn bg_diff_guard_rejects_stale_sequences_closed_tabs_and_old_workspaces() {
+        assert!(should_apply_bg_diff(2, 2, 5, Some(5)));
+        // Superseded by a newer diff refresh for the same tab.
+        assert!(!should_apply_bg_diff(2, 2, 5, Some(6)));
+        // Tab was closed while diff was running in background.
+        assert!(!should_apply_bg_diff(2, 2, 5, None));
+        // User switched workspace before background diff finished.
+        assert!(!should_apply_bg_diff(1, 2, 5, Some(5)));
+    }
 
     #[::core::prelude::v1::test]
     fn files_tree_helpers_join_paths_expand_ancestors_and_detect_dirty_tabs() {
