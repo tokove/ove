@@ -14,7 +14,7 @@ use ove_core::git::{
     git_stage_all, git_stage_file, git_unstage_all, git_unstage_file, read_git_working_diff,
 };
 use ove_core::{
-    CodeTab, DiffLine, DiffLineKind, DiffSourceKind, DiffTab, DiskSyncAction,
+    ChangedPathsBatch, CodeTab, DiffLine, DiffLineKind, DiffSourceKind, DiffTab, DiskSyncAction,
     EditSavepointTracker, FileOpenResult, GitDiffSummary, LineEnding, ProjectIndex,
     SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
     TelemetryTracker, TextSearchMatch, WebSearchTarget, WorkspaceLayoutState, WorkspaceWatcher,
@@ -502,6 +502,113 @@ impl WebZoomToastTracker {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BgDiskSyncItem {
+    pub relative_path: String,
+    pub content: String,
+    pub eol: LineEnding,
+}
+
+/// Single-flight coordinator for off-UI-thread disk reads of externally modified open files.
+#[derive(Debug, Default)]
+pub(crate) struct BgDiskSyncState {
+    inflight: bool,
+    active_gen: u64,
+    pending: HashMap<String, PathBuf>,
+    completed: HashMap<String, BgDiskSyncItem>,
+}
+
+impl BgDiskSyncState {
+    pub fn queue_targets(
+        &mut self,
+        workspace_gen: u64,
+        targets: Vec<(String, PathBuf)>,
+    ) -> Option<(u64, Vec<(String, PathBuf)>)> {
+        if targets.is_empty() {
+            return None;
+        }
+        if workspace_gen != self.active_gen {
+            self.active_gen = workspace_gen;
+            self.pending.clear();
+            self.completed.clear();
+        }
+        for (rel, path) in targets {
+            self.pending.insert(rel, path);
+        }
+        if self.inflight {
+            None
+        } else {
+            self.inflight = true;
+            let batch: Vec<(String, PathBuf)> = self.pending.drain().collect();
+            Some((self.active_gen, batch))
+        }
+    }
+
+    pub fn finish_batch(
+        &mut self,
+        run_gen: u64,
+        items: Vec<BgDiskSyncItem>,
+    ) -> Option<(u64, Vec<(String, PathBuf)>)> {
+        if run_gen == self.active_gen {
+            for item in items {
+                self.completed.insert(item.relative_path.clone(), item);
+            }
+        }
+        if !self.pending.is_empty() {
+            let batch: Vec<(String, PathBuf)> = self.pending.drain().collect();
+            Some((self.active_gen, batch))
+        } else {
+            self.inflight = false;
+            None
+        }
+    }
+
+    pub fn take_completed(&mut self, current_gen: u64) -> Vec<BgDiskSyncItem> {
+        if self.active_gen != current_gen {
+            self.completed.clear();
+            return Vec::new();
+        }
+        self.completed.drain().map(|(_, v)| v).collect()
+    }
+
+    pub fn reset_for_workspace(&mut self, new_gen: u64) {
+        self.active_gen = new_gen;
+        self.pending.clear();
+        self.completed.clear();
+    }
+
+    pub fn on_spawn_failed(&mut self) {
+        self.inflight = false;
+    }
+}
+
+/// Filters currently open code tabs down to ONLY those matching `changed_paths` (or all open
+/// code tabs when `changed_paths` is `None`, e.g. on branch checkout or event burst overflow).
+pub(crate) fn filter_open_code_tabs_for_changed_paths(
+    tabs: &[ove_core::Tab],
+    changed_paths: Option<&HashSet<String>>,
+) -> Vec<(String, PathBuf)> {
+    let lower_set: Option<HashSet<String>> = changed_paths
+        .map(|set| set.iter().map(|p| p.to_ascii_lowercase()).collect());
+
+    tabs.iter()
+        .filter_map(|t| match &t.kind {
+            TabKind::Code(c) => {
+                let matches = match (changed_paths, &lower_set) {
+                    (None, _) => true,
+                    (Some(exact), Some(lower)) => {
+                        exact.contains(&c.relative_path)
+                            || lower.contains(&c.relative_path.to_ascii_lowercase())
+                    }
+                    _ => false,
+                };
+                matches.then(|| (c.relative_path.clone(), c.path.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub struct LaunchConfig {
     pub workspace_root: PathBuf,
     pub open_url: Option<String>,
@@ -590,11 +697,14 @@ pub struct OveWorkbench {
     bg_index_slot: Arc<Mutex<Option<ProjectIndex>>>,
     bg_index_inflight: Arc<std::sync::atomic::AtomicBool>,
     bg_git_state: Arc<Mutex<BgGitSyncState>>,
+    bg_disk_sync_state: Arc<Mutex<BgDiskSyncState>>,
     pending_diff_tabs_refresh: bool,
     bg_text_search_slot: Arc<Mutex<Option<(u64, Vec<TextSearchMatch>, f64)>>>,
     text_search_seq: u64,
     pending_tree_refresh: bool,
     pending_content_refresh: bool,
+    pending_changed_paths: HashSet<String>,
+    pending_check_all_open_files: bool,
     last_fs_event_tick: u64,
     root_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -791,11 +901,14 @@ impl OveWorkbench {
             bg_index_slot: Arc::new(Mutex::new(None)),
             bg_index_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bg_git_state: Arc::new(Mutex::new(BgGitSyncState::default())),
+            bg_disk_sync_state: Arc::new(Mutex::new(BgDiskSyncState::default())),
             pending_diff_tabs_refresh: false,
             bg_text_search_slot: Arc::new(Mutex::new(None)),
             text_search_seq: 0,
             pending_tree_refresh: false,
             pending_content_refresh: false,
+            pending_changed_paths: HashSet::new(),
+            pending_check_all_open_files: false,
             last_fs_event_tick: 0,
             root_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -2022,6 +2135,11 @@ impl OveWorkbench {
         self.workspace_watcher = WorkspaceWatcher::start(new_root).ok();
         self.pending_tree_refresh = false;
         self.pending_content_refresh = false;
+        self.pending_changed_paths.clear();
+        self.pending_check_all_open_files = false;
+        self.bg_disk_sync_state
+            .lock()
+            .reset_for_workspace(self.workspace_generation);
         self.open_initial_code_tab(window, cx);
         self.spawn_background_index();
         self.trigger_git_refresh(cx);
@@ -2417,7 +2535,7 @@ impl OveWorkbench {
     pub fn switch_git_branch(
         &mut self,
         branch: &str,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.git_summary.branch.as_deref() == Some(branch) {
@@ -2432,7 +2550,7 @@ impl OveWorkbench {
                 self.spawn_background_index();
                 self.pending_diff_tabs_refresh = true;
                 self.trigger_git_refresh(cx);
-                self.check_external_disk_changes(window, cx);
+                self.spawn_external_disk_sync(None);
             }
             Err(err) => {
                 self.set_status_notice(format!("Switch branch failed: {err}"));
@@ -3056,6 +3174,51 @@ impl OveWorkbench {
             any_dirty = true;
         }
 
+        // 3c. Apply completed off-UI-thread disk reads for externally modified open files.
+        let disk_items = self
+            .bg_disk_sync_state
+            .lock()
+            .take_completed(self.workspace_generation);
+        for item in disk_items {
+            let actions = self
+                .tabs
+                .notify_disk_content(&item.relative_path, &item.content);
+            for (tab_id, action) in actions {
+                match action {
+                    DiskSyncAction::ReloadClean => {
+                        if let Some(tab) = self.tabs.tab_mut(tab_id)
+                            && let TabKind::Code(code) = &mut tab.kind
+                        {
+                            code.eol = item.eol;
+                        }
+                        if let Some(editor) = self.code_editors.get(&tab_id).cloned() {
+                            self.suppress_editor_change_tab = Some(tab_id);
+                            editor.update(cx, |s, cx| {
+                                s.set_value(item.content.clone(), window, cx)
+                            });
+                            self.suppress_editor_change_tab = None;
+                            let buf_bytes = editor.read(cx).text().len();
+                            self.pending_editor_history_op.remove(&tab_id);
+                            self.code_savepoints
+                                .entry(tab_id)
+                                .or_insert_with(|| {
+                                    EditSavepointTracker::clean(buf_bytes, item.content.len())
+                                })
+                                .reset_clean(buf_bytes, item.content.len());
+                        }
+                        any_dirty = true;
+                    }
+                    DiskSyncAction::ConflictDirty => {
+                        self.set_status_notice(format!(
+                            "External change in {} (unsaved buffer kept)",
+                            item.relative_path
+                        ));
+                        any_dirty = true;
+                    }
+                }
+            }
+        }
+
         // 4. Drain real-time OS filesystem watcher with ~96ms quiet debounce to coalesce bursts.
         if let Some(watcher) = &self.workspace_watcher {
             let mut saw_event = false;
@@ -3067,23 +3230,43 @@ impl OveWorkbench {
                 self.pending_content_refresh = true;
                 saw_event = true;
             }
+            match watcher.take_changed_paths() {
+                ChangedPathsBatch::None => {}
+                ChangedPathsBatch::Paths(paths) => {
+                    self.pending_changed_paths.extend(paths);
+                    saw_event = true;
+                }
+                ChangedPathsBatch::AllOpenFiles => {
+                    self.pending_check_all_open_files = true;
+                    saw_event = true;
+                }
+            }
             if saw_event {
                 self.last_fs_event_tick = tick_count;
             }
         }
 
-        if (self.pending_tree_refresh || self.pending_content_refresh)
-            && tick_count.saturating_sub(self.last_fs_event_tick) >= 6
-        {
+        let has_fs_work = self.pending_tree_refresh
+            || self.pending_content_refresh
+            || self.pending_check_all_open_files
+            || !self.pending_changed_paths.is_empty();
+        if has_fs_work && tick_count.saturating_sub(self.last_fs_event_tick) >= 6 {
             if self.pending_tree_refresh {
                 self.pending_tree_refresh = false;
                 self.spawn_background_index();
+            }
+            if self.pending_check_all_open_files {
+                self.pending_check_all_open_files = false;
+                self.pending_changed_paths.clear();
+                self.spawn_external_disk_sync(None);
+            } else if !self.pending_changed_paths.is_empty() {
+                let changed = std::mem::take(&mut self.pending_changed_paths);
+                self.spawn_external_disk_sync(Some(&changed));
             }
             if self.pending_content_refresh {
                 self.pending_content_refresh = false;
                 self.pending_diff_tabs_refresh = true;
                 self.trigger_git_refresh(cx);
-                self.check_external_disk_changes(window, cx);
                 if self.search_mode == SearchMode::TextInFiles {
                     let q = self.search_input.read(cx).value().to_string();
                     if !q.trim().is_empty() {
@@ -3095,7 +3278,7 @@ impl OveWorkbench {
         } else if tick_count % 625 == 0 {
             // Low-frequency 10s fallback in case OS watcher misses an event or failed to start.
             self.trigger_git_refresh(cx);
-            self.check_external_disk_changes(window, cx);
+            self.spawn_external_disk_sync(None);
         }
 
         if any_dirty {
@@ -3103,43 +3286,44 @@ impl OveWorkbench {
         }
     }
 
-    fn check_external_disk_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let code_paths: Vec<(String, PathBuf)> = self
-            .tabs
-            .tabs()
-            .iter()
-            .filter_map(|t| match &t.kind {
-                TabKind::Code(c) => Some((c.relative_path.clone(), c.path.clone())),
-                _ => None,
-            })
-            .collect();
-
-        for (rel, path) in code_paths {
-            if let Ok(FileOpenResult::Text { content, eol }) = read_code_file(&path) {
-                let actions = self.tabs.notify_disk_content(&rel, &content);
-                for (tab_id, action) in actions {
-                    if action == DiskSyncAction::ReloadClean {
-                        if let Some(tab) = self.tabs.tab_mut(tab_id)
-                            && let TabKind::Code(code) = &mut tab.kind
-                        {
-                            code.eol = eol;
-                        }
-                        if let Some(editor) = self.code_editors.get(&tab_id).cloned() {
-                            self.suppress_editor_change_tab = Some(tab_id);
-                            editor.update(cx, |s, cx| s.set_value(content.clone(), window, cx));
-                            self.suppress_editor_change_tab = None;
-                            let buf_bytes = editor.read(cx).text().len();
-                            self.pending_editor_history_op.remove(&tab_id);
-                            self.code_savepoints
-                                .entry(tab_id)
-                                .or_insert_with(|| {
-                                    EditSavepointTracker::clean(buf_bytes, content.len())
-                                })
-                                .reset_clean(buf_bytes, content.len());
+    fn spawn_external_disk_sync(&self, changed_paths: Option<&HashSet<String>>) {
+        let targets = filter_open_code_tabs_for_changed_paths(self.tabs.tabs(), changed_paths);
+        if targets.is_empty() {
+            return;
+        }
+        let Some((initial_gen, initial_batch)) = self
+            .bg_disk_sync_state
+            .lock()
+            .queue_targets(self.workspace_generation, targets)
+        else {
+            return;
+        };
+        let state = self.bg_disk_sync_state.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("ove-disk-sync".to_string())
+            .spawn(move || {
+                let mut current = (initial_gen, initial_batch);
+                loop {
+                    let (run_gen, batch) = current;
+                    let mut read_items = Vec::with_capacity(batch.len());
+                    for (rel, path) in batch {
+                        if let Ok(FileOpenResult::Text { content, eol }) = read_code_file(&path) {
+                            read_items.push(BgDiskSyncItem {
+                                relative_path: rel,
+                                content,
+                                eol,
+                            });
                         }
                     }
+                    let next = state.lock().finish_batch(run_gen, read_items);
+                    match next {
+                        Some(next_job) => current = next_job,
+                        None => break,
+                    }
                 }
-            }
+            });
+        if spawn_res.is_err() {
+            self.bg_disk_sync_state.lock().on_spawn_failed();
         }
     }
 
@@ -4593,5 +4777,81 @@ mod web_focus_tests {
         // 3. Collapsing root hides all 40,000+ entries immediately.
         let root_closed = super::build_visible_tree_rows(&tree, true, &HashSet::new(), true, None, false);
         assert_eq!(root_closed, vec![super::VisibleTreeRow::Root]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn path_scoped_disk_sync_only_reads_changed_open_tabs_and_coalesces_batches() {
+        let make_code_tab = |id: u64, rel: &str| Tab {
+            id,
+            title: rel.to_string(),
+            kind: TabKind::Code(CodeTab {
+                path: PathBuf::from(format!("/repo/{rel}")),
+                relative_path: rel.to_string(),
+                language: "rust".to_string(),
+                eol: LineEnding::Lf,
+                dirty: false,
+                disk_conflict: false,
+                disk_snapshot: String::new(),
+            }),
+        };
+        let tabs = vec![
+            make_code_tab(1, "src/main.rs"),
+            make_code_tab(2, "src/lib.rs"),
+            make_code_tab(3, "README.md"),
+        ];
+
+        // Unrelated file change produces 0 disk read targets.
+        let unrelated = HashSet::from(["target/tmp.log".to_string(), "src/other.rs".to_string()]);
+        assert!(super::filter_open_code_tabs_for_changed_paths(&tabs, Some(&unrelated)).is_empty());
+
+        // Only the matching open tab is selected (including case-insensitive Windows match).
+        let changed = HashSet::from(["SRC/LIB.RS".to_string(), "unopened.rs".to_string()]);
+        let targets = super::filter_open_code_tabs_for_changed_paths(&tabs, Some(&changed));
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].0, "src/lib.rs");
+
+        // None checks all open code tabs (e.g. branch switch).
+        let all = super::filter_open_code_tabs_for_changed_paths(&tabs, None);
+        assert_eq!(all.len(), 3);
+
+        // BgDiskSyncState coalesces overlapping batches into one worker and filters stale generations.
+        let mut sync = super::BgDiskSyncState::default();
+        let first = sync
+            .queue_targets(1, vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))])
+            .expect("spawns worker");
+        assert_eq!(first.0, 1);
+        assert!(
+            sync.queue_targets(1, vec![("src/b.rs".into(), PathBuf::from("/repo/src/b.rs"))])
+                .is_none(),
+            "while in-flight, new targets coalesce into trailing batch"
+        );
+        let trailing = sync
+            .finish_batch(
+                1,
+                vec![super::BgDiskSyncItem {
+                    relative_path: "src/a.rs".into(),
+                    content: "v2".into(),
+                    eol: LineEnding::Lf,
+                }],
+            )
+            .expect("returns coalesced trailing batch");
+        assert_eq!(trailing.1.len(), 1);
+        assert_eq!(trailing.1[0].0, "src/b.rs");
+        assert!(
+            sync.finish_batch(
+                1,
+                vec![super::BgDiskSyncItem {
+                    relative_path: "src/b.rs".into(),
+                    content: "v3".into(),
+                    eol: LineEnding::Lf,
+                }],
+            )
+            .is_none()
+        );
+        let mut done = sync.take_completed(1);
+        done.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        assert_eq!(done.len(), 2);
+        assert_eq!(done[0].relative_path, "src/a.rs");
+        assert_eq!(done[1].relative_path, "src/b.rs");
     }
 }

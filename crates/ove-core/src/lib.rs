@@ -29,4 +29,4 @@ pub use tabs::{
     TabManager, WebTab, chunks_match_disk_snapshot,
 };
 pub use telemetry::{TelemetrySnapshot, TelemetryTracker};
-pub use watcher::{WatchImpact, WorkspaceWatcher, classify_watch_event};
+pub use watcher::{ChangedPathsBatch, WatchImpact, WorkspaceWatcher, classify_watch_event};
