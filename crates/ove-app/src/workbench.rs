@@ -77,12 +77,25 @@ pub(crate) fn should_refocus_editor(
         && matches!(focus_zone, FocusZone::Editor)
 }
 
-pub(crate) fn should_sync_address_bar(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddressBarSyncAction {
+    Noop,
+    Apply,
+    DeferUntilBlur,
+}
+
+pub(crate) fn plan_address_bar_sync(
     input_focused: bool,
     current_input: &str,
     nav_url: &str,
-) -> bool {
-    !input_focused && !nav_url.is_empty() && current_input != nav_url
+) -> AddressBarSyncAction {
+    if nav_url.is_empty() || current_input == nav_url {
+        AddressBarSyncAction::Noop
+    } else if input_focused {
+        AddressBarSyncAction::DeferUntilBlur
+    } else {
+        AddressBarSyncAction::Apply
+    }
 }
 
 pub(crate) fn derive_web_tab_title(document_title: Option<&str>, url: &str) -> String {
@@ -188,6 +201,7 @@ pub struct OveWorkbench {
     pub web_lifecycle: Entity<WebLifecycleCoordinator>,
     pub web_hosts: HashMap<TabId, Entity<WebSurfaceHost>>,
     pub web_url_inputs: HashMap<TabId, Entity<InputState>>,
+    web_url_pending_sync: HashSet<TabId>,
     pub diff_contents: HashMap<TabId, Vec<DiffLine>>,
     pub diff_loading: HashSet<TabId>,
     diff_load_seqs: HashMap<TabId, u64>,
@@ -392,6 +406,7 @@ impl OveWorkbench {
             web_lifecycle,
             web_hosts: HashMap::new(),
             web_url_inputs: HashMap::new(),
+            web_url_pending_sync: HashSet::new(),
             diff_contents: HashMap::new(),
             diff_loading: HashSet::new(),
             diff_load_seqs: HashMap::new(),
@@ -816,6 +831,9 @@ impl OveWorkbench {
                         this.set_focus_zone(FocusZone::AddressBar);
                         cx.notify();
                     }
+                    InputEvent::Blur => {
+                        this.sync_web_address_bar_from_host(tab_id, window, cx);
+                    }
                     _ => {}
                 },
             );
@@ -835,6 +853,53 @@ impl OveWorkbench {
         cx.notify();
     }
 
+    fn apply_or_defer_address_bar_sync(
+        &mut self,
+        tab_id: TabId,
+        next_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(input) = self.web_url_inputs.get(&tab_id).cloned() else {
+            self.web_url_pending_sync.remove(&tab_id);
+            return false;
+        };
+        let focused = input.read(cx).focus_handle(cx).is_focused(window);
+        let current_val = input.read(cx).value().to_string();
+        match plan_address_bar_sync(focused, &current_val, next_url) {
+            AddressBarSyncAction::Apply => {
+                self.web_url_pending_sync.remove(&tab_id);
+                let next = next_url.to_string();
+                input.update(cx, |s, cx| s.set_value(next, window, cx));
+                true
+            }
+            AddressBarSyncAction::DeferUntilBlur => {
+                self.web_url_pending_sync.insert(tab_id);
+                false
+            }
+            AddressBarSyncAction::Noop => {
+                self.web_url_pending_sync.remove(&tab_id);
+                false
+            }
+        }
+    }
+
+    fn sync_web_address_bar_from_host(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.web_hosts.get(&tab_id) else {
+            self.web_url_pending_sync.remove(&tab_id);
+            return;
+        };
+        let current_url = host.read(cx).snapshot().current_url;
+        if self.apply_or_defer_address_bar_sync(tab_id, &current_url, window, cx) {
+            cx.notify();
+        }
+    }
+
     pub fn navigate_web_tab(
         &mut self,
         tab_id: TabId,
@@ -842,6 +907,7 @@ impl OveWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.web_url_pending_sync.remove(&tab_id);
         if let Some(host) = self.web_hosts.get(&tab_id) {
             host.update(cx, |h, cx| h.navigate(url.clone(), cx));
         }
@@ -860,31 +926,19 @@ impl OveWorkbench {
     }
 
     pub fn web_go_back(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(host) = self.web_hosts.get(&tab_id) {
+        if let Some(host) = self.web_hosts.get(&tab_id).cloned() {
             host.update(cx, |h, cx| h.go_back(cx));
             let next = host.read(cx).snapshot().current_url;
-            if let Some(input) = self.web_url_inputs.get(&tab_id) {
-                let focused = input.read(cx).focus_handle(cx).is_focused(window);
-                let current = input.read(cx).value().to_string();
-                if should_sync_address_bar(focused, &current, &next) {
-                    input.update(cx, |s, cx| s.set_value(next, window, cx));
-                }
-            }
+            self.apply_or_defer_address_bar_sync(tab_id, &next, window, cx);
         }
         cx.notify();
     }
 
     pub fn web_go_forward(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(host) = self.web_hosts.get(&tab_id) {
+        if let Some(host) = self.web_hosts.get(&tab_id).cloned() {
             host.update(cx, |h, cx| h.go_forward(cx));
             let next = host.read(cx).snapshot().current_url;
-            if let Some(input) = self.web_url_inputs.get(&tab_id) {
-                let focused = input.read(cx).focus_handle(cx).is_focused(window);
-                let current = input.read(cx).value().to_string();
-                if should_sync_address_bar(focused, &current, &next) {
-                    input.update(cx, |s, cx| s.set_value(next, window, cx));
-                }
-            }
+            self.apply_or_defer_address_bar_sync(tab_id, &next, window, cx);
         }
         cx.notify();
     }
@@ -1276,6 +1330,7 @@ impl OveWorkbench {
         }
         self.tab_subscriptions.remove(&id);
         self.web_url_inputs.remove(&id);
+        self.web_url_pending_sync.remove(&id);
         self.code_editors.remove(&id);
         self.diff_contents.remove(&id);
         self.diff_loading.remove(&id);
@@ -1409,6 +1464,7 @@ impl OveWorkbench {
         self.pending_close_dirty_tab = None;
         self.pending_close_window_dirty = false;
         self.web_url_inputs.clear();
+        self.web_url_pending_sync.clear();
         self.code_editors.clear();
         self.diff_contents.clear();
         self.diff_loading.clear();
@@ -2305,15 +2361,23 @@ impl OveWorkbench {
                 web.title = title.clone();
                 tab.title = title;
             }
-            if let Some(input) = self.web_url_inputs.get(&tab_id) {
-                let focused = input.read(cx).focus_handle(cx).is_focused(window);
-                let current_val = input.read(cx).value().to_string();
-                if should_sync_address_bar(focused, &current_val, &snap.current_url) {
-                    let next_url = snap.current_url.clone();
-                    input.update(cx, |s, cx| s.set_value(next_url, window, cx));
+            self.apply_or_defer_address_bar_sync(tab_id, &snap.current_url, window, cx);
+            any_dirty = true;
+        }
+
+        // Catch up any address bar that missed a URL navigation while it held focus once focus leaves.
+        if !self.web_url_pending_sync.is_empty() {
+            let pending_ids: Vec<TabId> = self.web_url_pending_sync.iter().copied().collect();
+            for tab_id in pending_ids {
+                if let Some(host) = self.web_hosts.get(&tab_id) {
+                    let current_url = host.read(cx).snapshot().current_url;
+                    if self.apply_or_defer_address_bar_sync(tab_id, &current_url, window, cx) {
+                        any_dirty = true;
+                    }
+                } else {
+                    self.web_url_pending_sync.remove(&tab_id);
                 }
             }
-            any_dirty = true;
         }
 
         for raw_url in pending_new_tabs {
@@ -3461,9 +3525,10 @@ mod web_focus_tests {
     use ove_core::{CodeTab, LineEnding, Tab, TabKind};
 
     use super::{
-        FocusZone, collect_dirty_tabs_under_target, derive_web_tab_title, expand_ancestors,
-        join_create_path, next_tab_index, resolve_rename_path, resolve_workbench_column_widths,
-        should_apply_bg_diff, should_refocus_editor, should_sync_address_bar,
+        AddressBarSyncAction, FocusZone, collect_dirty_tabs_under_target, derive_web_tab_title,
+        expand_ancestors, join_create_path, next_tab_index, plan_address_bar_sync,
+        resolve_rename_path, resolve_workbench_column_widths, should_apply_bg_diff,
+        should_refocus_editor,
     };
 
     #[::core::prelude::v1::test]
@@ -3592,22 +3657,30 @@ mod web_focus_tests {
     }
 
     #[::core::prelude::v1::test]
-    fn sync_skips_address_bar_overwrite_while_focused() {
-        assert!(!should_sync_address_bar(
-            true,
-            "http://local",
-            "http://localhost:3000/spa"
-        ));
-        assert!(should_sync_address_bar(
-            false,
-            "http://localhost:3000/",
-            "http://localhost:3000/spa"
-        ));
-        assert!(!should_sync_address_bar(
-            false,
-            "http://localhost:3000/spa",
-            "http://localhost:3000/spa"
-        ));
+    fn sync_defers_address_bar_overwrite_while_focused_and_applies_on_blur() {
+        // Navigation happens while address bar is focused -> defer instead of overwriting user input.
+        assert_eq!(
+            plan_address_bar_sync(true, "http://local", "http://localhost:3000/spa"),
+            AddressBarSyncAction::DeferUntilBlur
+        );
+        // Once focus leaves the address bar, pending navigation syncs immediately.
+        assert_eq!(
+            plan_address_bar_sync(false, "http://local", "http://localhost:3000/spa"),
+            AddressBarSyncAction::Apply
+        );
+        assert_eq!(
+            plan_address_bar_sync(false, "http://localhost:3000/", "http://localhost:3000/spa"),
+            AddressBarSyncAction::Apply
+        );
+        // Already in sync -> no-op.
+        assert_eq!(
+            plan_address_bar_sync(false, "http://localhost:3000/spa", "http://localhost:3000/spa"),
+            AddressBarSyncAction::Noop
+        );
+        assert_eq!(
+            plan_address_bar_sync(true, "http://localhost:3000/spa", "http://localhost:3000/spa"),
+            AddressBarSyncAction::Noop
+        );
     }
 
     #[::core::prelude::v1::test]
