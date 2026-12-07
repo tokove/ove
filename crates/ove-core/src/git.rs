@@ -391,11 +391,32 @@ fn find_rename_source_in_head(root: &Path, git_path: &str) -> Option<String> {
     None
 }
 
+fn git_object_size(root: &Path, spec: &str) -> Option<u64> {
+    git_command(root)
+        .args(["cat-file", "-s", spec])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+}
+
 /// Reads the line-by-line diff for `rel_path` using the exact same Git comparison range
 /// (`HEAD` vs working tree, or index/untracked when `HEAD` is unborn) and repository
 /// line-ending configuration (`core.autocrlf` / `.gitattributes`) as `collect_git_summary`.
 pub fn read_git_working_diff(root: &Path, rel_path: &str) -> anyhow::Result<GitPatchResult> {
     let git_path = rel_path.replace('\\', "/");
+
+    // Enforce the 5 MiB size guard for tracked and untracked working-tree files before spawning `git diff`.
+    if let Ok(meta) = std::fs::metadata(root.join(rel_path))
+        && meta.is_file()
+        && meta.len() > MAX_EDITABLE_FILE_BYTES
+    {
+        return Ok(GitPatchResult::TooLarge {
+            size_bytes: meta.len(),
+            limit_bytes: MAX_EDITABLE_FILE_BYTES,
+        });
+    }
+
     let has_head = git_command(root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
@@ -406,6 +427,22 @@ pub fn read_git_working_diff(root: &Path, rel_path: &str) -> anyhow::Result<GitP
     } else {
         None
     };
+
+    // Guard against >5 MiB HEAD or staged blobs (e.g. deleted or heavily truncated tracked files).
+    let base_blob_spec = if has_head {
+        let base_path = rename_source.as_deref().unwrap_or(&git_path);
+        format!("HEAD:{base_path}")
+    } else {
+        format!(":{git_path}")
+    };
+    if let Some(blob_size) = git_object_size(root, &base_blob_spec)
+        && blob_size > MAX_EDITABLE_FILE_BYTES
+    {
+        return Ok(GitPatchResult::TooLarge {
+            size_bytes: blob_size,
+            limit_bytes: MAX_EDITABLE_FILE_BYTES,
+        });
+    }
 
     let diff_out = if has_head {
         let mut cmd = git_command(root);
@@ -439,6 +476,12 @@ pub fn read_git_working_diff(root: &Path, rel_path: &str) -> anyhow::Result<GitP
         && out.status.success()
         && !out.stdout.is_empty()
     {
+        if out.stdout.len() as u64 > MAX_EDITABLE_FILE_BYTES {
+            return Ok(GitPatchResult::TooLarge {
+                size_bytes: out.stdout.len() as u64,
+                limit_bytes: MAX_EDITABLE_FILE_BYTES,
+            });
+        }
         let mut parsed = parse_git_patch_bytes(&out.stdout);
         if let Some(old_path) = rename_source
             && let GitPatchResult::Lines { ref mut lines, .. } = parsed
@@ -472,6 +515,12 @@ pub fn read_git_working_diff(root: &Path, rel_path: &str) -> anyhow::Result<GitP
         && cached_out.status.success()
         && !cached_out.stdout.is_empty()
     {
+        if cached_out.stdout.len() as u64 > MAX_EDITABLE_FILE_BYTES {
+            return Ok(GitPatchResult::TooLarge {
+                size_bytes: cached_out.stdout.len() as u64,
+                limit_bytes: MAX_EDITABLE_FILE_BYTES,
+            });
+        }
         return Ok(parse_git_patch_bytes(&cached_out.stdout));
     }
 
@@ -1153,6 +1202,68 @@ mod tests {
             }
             other => panic!("expected text lines for pure rename, got {other:?}"),
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tracked_large_file_respects_5mib_diff_limit() {
+        let dir = make_temp_git_repo("tracked_too_large");
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // Create a >5 MiB tracked text file (~5.5 MiB).
+        let chunk = "0123456789abcdef0123456789abcdef\n";
+        let mut big = String::with_capacity(5_600_000);
+        while big.len() < 5_500_000 {
+            big.push_str(chunk);
+        }
+        let big_path = dir.join("huge.txt");
+        fs::write(&big_path, &big).unwrap();
+        run_git(&["add", "huge.txt"]);
+        run_git(&["commit", "-m", "add huge file"]);
+
+        // 1. Modifying a tracked >5 MiB file must return TooLarge instead of parsing huge diff.
+        let mut modified = big.clone();
+        modified.push_str("extra line\n");
+        fs::write(&big_path, &modified).unwrap();
+        let res = read_git_working_diff(&dir, "huge.txt").unwrap();
+        assert!(
+            matches!(
+                res,
+                GitPatchResult::TooLarge {
+                    size_bytes,
+                    limit_bytes: MAX_EDITABLE_FILE_BYTES
+                } if size_bytes > MAX_EDITABLE_FILE_BYTES
+            ),
+            "expected TooLarge for modified tracked >5 MiB file, got {res:?}"
+        );
+
+        // 2. Deleting a tracked >5 MiB file must also respect the 5 MiB limit via HEAD blob size.
+        fs::remove_file(&big_path).unwrap();
+        let del_res = read_git_working_diff(&dir, "huge.txt").unwrap();
+        assert!(
+            matches!(
+                del_res,
+                GitPatchResult::TooLarge {
+                    size_bytes,
+                    limit_bytes: MAX_EDITABLE_FILE_BYTES
+                } if size_bytes > MAX_EDITABLE_FILE_BYTES
+            ),
+            "expected TooLarge for deleted tracked >5 MiB file, got {del_res:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
