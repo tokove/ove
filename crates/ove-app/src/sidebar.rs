@@ -8,12 +8,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ove_core::{
     FileChangeKind, FileEntry, GitDiffSummary, SearchIntent, SearchMatch, TextSearchMatch,
-    parse_file_line_query,
+    WebSearchTarget, parse_file_line_query,
 };
 
 use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_icon};
 use crate::workbench::{
-    FileTreeAction, FilesContextMenuTarget, LeftTab, OveWorkbench, RecentItem, SearchMode,
+    FileTreeAction, FilesContextMenuTarget, LeftTab, OveWorkbench, RecentHistory, SearchMode,
 };
 
 pub fn render_left_sidebar(
@@ -1024,14 +1024,17 @@ fn render_search_panel(
                 .child(ove_icon(
                     if mode == SearchMode::TextInFiles {
                         IconName::FileText
-                    } else if matches!(intent, SearchIntent::OpenUrl { .. }) {
+                    } else if mode == SearchMode::Web
+                        || matches!(intent, SearchIntent::OpenUrl { .. })
+                    {
                         IconName::Globe
                     } else {
                         IconName::Search
                     },
                     13.,
-                    if mode == SearchMode::FilesOrUrl
-                        && matches!(intent, SearchIntent::OpenUrl { .. })
+                    if mode == SearchMode::Web
+                        || (mode == SearchMode::Files
+                            && matches!(intent, SearchIntent::OpenUrl { .. }))
                     {
                         p.accent2
                     } else {
@@ -1058,7 +1061,7 @@ fn render_search_panel(
                         .child("Ctrl P"),
                 ),
         )
-        // Compact search mode switcher (`Files & URL` | `In Files`)
+        // Compact search mode switcher (`Files` | `Web` | `Text`)
         .child(
             div()
                 .mx(px(8.))
@@ -1070,16 +1073,25 @@ fn render_search_panel(
                 .gap(px(4.))
                 .child(search_mode_pill(
                     "search-mode-files",
-                    "Files & URL",
-                    mode == SearchMode::FilesOrUrl,
+                    "Files",
+                    mode == SearchMode::Files,
                     p,
                     cx.listener(|this, _, window, cx| {
-                        this.set_search_mode(SearchMode::FilesOrUrl, window, cx);
+                        this.set_search_mode(SearchMode::Files, window, cx);
+                    }),
+                ))
+                .child(search_mode_pill(
+                    "search-mode-web",
+                    "Web",
+                    mode == SearchMode::Web,
+                    p,
+                    cx.listener(|this, _, window, cx| {
+                        this.set_search_mode(SearchMode::Web, window, cx);
                     }),
                 ))
                 .child(search_mode_pill(
                     "search-mode-text",
-                    "In Files",
+                    "Text",
                     mode == SearchMode::TextInFiles,
                     p,
                     cx.listener(|this, _, window, cx| {
@@ -1087,22 +1099,140 @@ fn render_search_panel(
                     }),
                 )),
         )
-        .child(if mode == SearchMode::TextInFiles {
-            match intent {
+        .child(match mode {
+            SearchMode::Web => match wb.web_search_target.clone() {
+                WebSearchTarget::DirectUrl { url, display_host } => {
+                    let url_click = url.clone();
+                    let host_click = display_host.clone();
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .h(px(26.))
+                                .mt(px(4.))
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .text_color(p.muted)
+                                .child("WEB"),
+                        )
+                        .child(
+                            div()
+                                .id("search-web-direct-row")
+                                .h(px(24.))
+                                .px(px(12.))
+                                .cursor_pointer()
+                                .bg(p.accent_soft)
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_web_tab(
+                                        url_click.clone(),
+                                        host_click.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    this.clear_search_query(window, cx);
+                                }))
+                                .child(ove_color_icon("ove-icons/globe.svg"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.5))
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(display_host),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.accent2)
+                                        .child("Enter ↵"),
+                                ),
+                        )
+                        .into_any_element()
+                }
+                WebSearchTarget::SearchQuery {
+                    query,
+                    url,
+                    engine_name,
+                } => {
+                    let url_click = url.clone();
+                    let title_click = format!("{query} — {engine_name}");
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .h(px(26.))
+                                .mt(px(4.))
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .text_color(p.muted)
+                                .child("WEB SEARCH"),
+                        )
+                        .child(
+                            div()
+                                .id("search-web-engine-row")
+                                .h(px(24.))
+                                .px(px(12.))
+                                .cursor_pointer()
+                                .bg(p.accent_soft)
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_web_tab(
+                                        url_click.clone(),
+                                        title_click.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    this.clear_search_query(window, cx);
+                                }))
+                                .child(ove_icon(IconName::Search, 13., p.accent2))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.5))
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(format!("Search {engine_name} for \"{query}\"")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.accent2)
+                                        .child("Enter ↵"),
+                                ),
+                        )
+                        .into_any_element()
+                }
+                WebSearchTarget::Empty => {
+                    render_recent_list(&wb.recent_history, wb.layout_state.sidebar_width, p, cx)
+                        .into_any_element()
+                }
+            },
+            SearchMode::TextInFiles => match intent {
                 SearchIntent::FindFiles { query } => {
                     render_text_matches(&query, &text_matches, selected_idx, search_ms, p, cx)
                         .into_any_element()
                 }
-                _ => div()
-                    .px(px(12.))
-                    .py(px(10.))
-                    .text_size(px(12.))
-                    .text_color(p.dim)
-                    .child("Type text to search across project files.")
+                _ => render_recent_list(&wb.recent_history, wb.layout_state.sidebar_width, p, cx)
                     .into_any_element(),
-            }
-        } else {
-            match intent {
+            },
+            SearchMode::Files => match intent {
                 SearchIntent::OpenUrl {
                     normalized,
                     display_host,
@@ -1124,7 +1254,7 @@ fn render_search_panel(
                                 .items_center()
                                 .text_size(px(11.))
                                 .text_color(p.muted)
-                                .child("BROWSER"),
+                                .child("WEB"),
                         )
                         .child(
                             div()
@@ -1176,10 +1306,10 @@ fn render_search_panel(
                 )
                 .into_any_element(),
                 SearchIntent::Empty => {
-                    render_recent_list(&wb.recent_items, wb.layout_state.sidebar_width, p, cx)
+                    render_recent_list(&wb.recent_history, wb.layout_state.sidebar_width, p, cx)
                         .into_any_element()
                 }
-            }
+            },
         })
 }
 
@@ -1499,12 +1629,12 @@ fn render_text_matches(
 }
 
 fn render_recent_list(
-    recent: &[RecentItem],
+    recent: &RecentHistory,
     sidebar_width: f32,
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
-    let name_max_chars = (((sidebar_width - 72.0).max(86.0)) / 7.2).floor() as usize;
+    let name_max_chars = (((sidebar_width - 90.0).max(76.0)) / 7.2).floor() as usize;
     div()
         .flex_1()
         .min_h_0()
@@ -1519,6 +1649,7 @@ fn render_recent_list(
                 .flex()
                 .items_center()
                 .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(p.muted)
                 .child("RECENT"),
         )
@@ -1528,92 +1659,190 @@ fn render_recent_list(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
+                .pb(px(8.))
                 .flex()
                 .flex_col()
-                .children(recent.iter().enumerate().map(|(idx, item)| match item {
-                    RecentItem::Web { url, display_host } => {
-                        let u = url.clone();
-                        let h = display_host.clone();
+                // Group 1: Files
+                .child(
+                    div()
+                        .h(px(22.))
+                        .px(px(10.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.dim)
+                        .child("Files"),
+                )
+                .when(recent.files.is_empty(), |col| {
+                    col.child(
                         div()
-                            .id(("recent-row", idx))
-                            .h(px(24.))
                             .px(px(12.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .hover(|s| s.bg(p.hover))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_web_tab(u.clone(), h.clone(), window, cx);
-                            }))
-                            .child(ove_color_icon("ove-icons/globe.svg"))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(p.text)
-                                    .child(display_host.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.dim)
-                                    .child("browser"),
-                            )
-                            .into_any_element()
-                    }
-                    RecentItem::File { rel_path } => {
-                        let pth = rel_path.clone();
-                        let (dir, name) = match rel_path.rsplit_once('/') {
-                            Some((d, f)) => (d.to_string(), f.to_string()),
-                            None => (String::new(), rel_path.clone()),
-                        };
-                        let ext = std::path::Path::new(&name)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|s| s.to_ascii_lowercase());
-                        let icon_asset = file_icon_asset(&name, ext.as_deref(), false, false);
-                        let tip_path = rel_path.clone();
-                        let (display_name, _) =
-                            middle_elide_with_indices(&name, name_max_chars.max(12));
+                            .py(px(4.))
+                            .text_size(px(11.5))
+                            .text_color(p.dim)
+                            .child("No recent files"),
+                    )
+                })
+                .children(recent.files.iter().enumerate().map(|(idx, rel_path)| {
+                    let pth = rel_path.clone();
+                    let pth_rm = rel_path.clone();
+                    let group_name = SharedString::from(format!("recent-file-{idx}"));
+                    let (dir, name) = match rel_path.rsplit_once('/') {
+                        Some((d, f)) => (d.to_string(), f.to_string()),
+                        None => (String::new(), rel_path.clone()),
+                    };
+                    let ext = std::path::Path::new(&name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase());
+                    let icon_asset = file_icon_asset(&name, ext.as_deref(), false, false);
+                    let tip_path = rel_path.clone();
+                    let (display_name, _) =
+                        middle_elide_with_indices(&name, name_max_chars.max(10));
 
+                    div()
+                        .id(("recent-file-row", idx))
+                        .group(group_name.clone())
+                        .h(px(24.))
+                        .w_full()
+                        .pl(px(12.))
+                        .pr(px(6.))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .tooltip(move |window, cx| Tooltip::new(tip_path.clone()).build(window, cx))
+                        .hover(|s| s.bg(p.hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_file_by_rel_path(&pth, window, cx);
+                        }))
+                        .child(ove_color_icon(icon_asset))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_shrink(1.0)
+                                .text_size(px(12.5))
+                                .text_color(p.text)
+                                .truncate()
+                                .child(display_name),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .text_color(p.dim)
+                                .truncate()
+                                .child(dir),
+                        )
+                        .child(
+                            div()
+                                .id(("recent-file-rm", idx))
+                                .w(px(18.))
+                                .h(px(18.))
+                                .flex_none()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(0.0)
+                                .group_hover(group_name, |s| s.opacity(1.0))
+                                .hover(move |s| s.bg(p.border))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Remove from recent").build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_recent_file(&pth_rm, cx);
+                                }))
+                                .child(ove_icon(IconName::X, 11., p.dim)),
+                        )
+                }))
+                // Group 2: Web
+                .child(
+                    div()
+                        .h(px(22.))
+                        .mt(px(8.))
+                        .px(px(10.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.dim)
+                        .child("Web"),
+                )
+                .when(recent.webs.is_empty(), |col| {
+                    col.child(
                         div()
-                            .id(("recent-row", idx))
-                            .h(px(24.))
-                            .w_full()
                             .px(px(12.))
-                            .overflow_hidden()
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(tip_path.clone()).build(window, cx)
-                            })
-                            .hover(|s| s.bg(p.hover))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_file_by_rel_path(&pth, window, cx);
-                            }))
-                            .child(ove_color_icon(icon_asset))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_shrink(1.0)
-                                    .text_size(px(12.5))
-                                    .text_color(p.text)
-                                    .truncate()
-                                    .child(display_name),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(11.5))
-                                    .text_color(p.dim)
-                                    .truncate()
-                                    .child(dir),
-                            )
-                            .into_any_element()
-                    }
+                            .py(px(4.))
+                            .text_size(px(11.5))
+                            .text_color(p.dim)
+                            .child("No recent pages"),
+                    )
+                })
+                .children(recent.webs.iter().enumerate().map(|(idx, entry)| {
+                    let u = entry.url.clone();
+                    let u_rm = entry.url.clone();
+                    let h = entry.display_host.clone();
+                    let tip_url = entry.url.clone();
+                    let group_name = SharedString::from(format!("recent-web-{idx}"));
+
+                    div()
+                        .id(("recent-web-row", idx))
+                        .group(group_name.clone())
+                        .h(px(24.))
+                        .w_full()
+                        .pl(px(12.))
+                        .pr(px(6.))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .tooltip(move |window, cx| Tooltip::new(tip_url.clone()).build(window, cx))
+                        .hover(|s| s.bg(p.hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_web_tab(u.clone(), h.clone(), window, cx);
+                        }))
+                        .child(ove_color_icon("ove-icons/globe.svg"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .text_color(p.text)
+                                .truncate()
+                                .child(entry.display_host.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(("recent-web-rm", idx))
+                                .w(px(18.))
+                                .h(px(18.))
+                                .flex_none()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(0.0)
+                                .group_hover(group_name, |s| s.opacity(1.0))
+                                .hover(move |s| s.bg(p.border))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Remove from recent").build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_recent_web(&u_rm, cx);
+                                }))
+                                .child(ove_icon(IconName::X, 11., p.dim)),
+                        )
                 })),
         )
 }

@@ -16,11 +16,11 @@ use ove_core::git::{
 use ove_core::{
     CodeTab, DiffLine, DiffLineKind, DiffSourceKind, DiffTab, DiskSyncAction, FileOpenResult,
     GitDiffSummary, LineEnding, ProjectIndex, SaveCheckOutcome, SearchIntent, SearchMatch,
-    SplitAxis, TabId, TabKind, TabManager, TelemetryTracker, TextSearchMatch, WorkspaceLayoutState,
-    WorkspaceWatcher, canonicalize_workspace_path, classify_search_input, create_dir_in_workspace,
-    create_file_in_workspace, delete_in_workspace, fuzzy_search_files, language_from_path,
-    logical_line_end_col_and_indent, parse_file_line_query, read_code_file, rename_in_workspace,
-    save_code_file_checked, search_project_text,
+    SplitAxis, TabId, TabKind, TabManager, TelemetryTracker, TextSearchMatch, WebSearchTarget,
+    WorkspaceLayoutState, WorkspaceWatcher, canonicalize_workspace_path, classify_search_input,
+    create_dir_in_workspace, create_file_in_workspace, delete_in_workspace, fuzzy_search_files,
+    language_from_path, logical_line_end_col_and_indent, parse_file_line_query, read_code_file,
+    rename_in_workspace, resolve_web_search_input, save_code_file_checked, search_project_text,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -39,7 +39,8 @@ pub enum LeftTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchMode {
-    FilesOrUrl,
+    Files,
+    Web,
     TextInFiles,
 }
 
@@ -111,10 +112,49 @@ pub(crate) fn derive_web_tab_title(document_title: Option<&str>, url: &str) -> S
         .to_string()
 }
 
-#[derive(Debug, Clone)]
-pub enum RecentItem {
-    Web { url: String, display_host: String },
-    File { rel_path: String },
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentWebEntry {
+    pub url: String,
+    pub display_host: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RecentHistory {
+    pub files: Vec<String>,
+    pub webs: Vec<RecentWebEntry>,
+}
+
+impl RecentHistory {
+    const MAX_PER_GROUP: usize = 10;
+
+    pub fn record_file(&mut self, rel_path: &str) {
+        self.files.retain(|p| p != rel_path);
+        self.files.insert(0, rel_path.to_string());
+        self.files.truncate(Self::MAX_PER_GROUP);
+    }
+
+    pub fn record_web(&mut self, url: String, display_host: String) {
+        self.webs.retain(|w| w.url != url);
+        self.webs.insert(0, RecentWebEntry { url, display_host });
+        self.webs.truncate(Self::MAX_PER_GROUP);
+    }
+
+    pub fn remove_file(&mut self, rel_path: &str) -> bool {
+        let before = self.files.len();
+        self.files.retain(|p| p != rel_path);
+        self.files.len() != before
+    }
+
+    pub fn remove_web(&mut self, url: &str) -> bool {
+        let before = self.webs.len();
+        self.webs.retain(|w| w.url != url);
+        self.webs.len() != before
+    }
+
+    pub fn clear(&mut self) {
+        self.files.clear();
+        self.webs.clear();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,6 +395,7 @@ pub struct OveWorkbench {
     pub search_input: Entity<InputState>,
     pub search_mode: SearchMode,
     pub search_intent: SearchIntent,
+    pub web_search_target: WebSearchTarget,
     pub search_matches: Vec<SearchMatch>,
     pub text_search_matches: Vec<TextSearchMatch>,
     pub search_selected_idx: usize,
@@ -367,7 +408,7 @@ pub struct OveWorkbench {
     pub file_action: Option<FileTreeAction>,
     pub file_action_error: Option<String>,
     pub file_action_input: Entity<InputState>,
-    pub recent_items: Vec<RecentItem>,
+    pub recent_history: RecentHistory,
 
     // Git diff
     pub git_summary: GitDiffSummary,
@@ -492,14 +533,7 @@ impl OveWorkbench {
             terminal_panes.insert(pane_id, pane);
         }
 
-        let mut recent_items = Vec::new();
-        for candidate in ["Cargo.toml", "AGENTS.md", "README.md", "src/main.rs"] {
-            if config.workspace_root.join(candidate).is_file() {
-                recent_items.push(RecentItem::File {
-                    rel_path: candidate.to_string(),
-                });
-            }
-        }
+        let recent_history = RecentHistory::default();
 
         let file_action_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Enter name (Enter to confirm, Esc to cancel)")
@@ -562,8 +596,9 @@ impl OveWorkbench {
             focus_epoch: 0,
             active_terminal_id,
             search_input,
-            search_mode: SearchMode::FilesOrUrl,
+            search_mode: SearchMode::Files,
             search_intent: SearchIntent::Empty,
+            web_search_target: WebSearchTarget::Empty,
             search_matches: Vec::new(),
             text_search_matches: Vec::new(),
             search_selected_idx: 0,
@@ -576,7 +611,7 @@ impl OveWorkbench {
             file_action: None,
             file_action_error: None,
             file_action_input,
-            recent_items,
+            recent_history,
             git_summary: GitDiffSummary::default(),
             commit_input,
             show_branch_picker: false,
@@ -1121,7 +1156,8 @@ impl OveWorkbench {
             web.url = url.clone();
             let host = derive_web_tab_title(None, &url);
             web.title = host.clone();
-            tab.title = host;
+            tab.title = host.clone();
+            self.record_recent_web(url, host);
         }
         cx.notify();
     }
@@ -1558,6 +1594,7 @@ impl OveWorkbench {
         self.search_input
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.search_intent = SearchIntent::Empty;
+        self.web_search_target = WebSearchTarget::Empty;
         self.search_matches.clear();
         self.text_search_matches.clear();
         self.search_selected_idx = 0;
@@ -1581,7 +1618,7 @@ impl OveWorkbench {
         self.set_sidebar_visible(true);
         self.left_tab = LeftTab::Search;
         self.release_all_webview_focus(cx);
-        if self.search_mode == SearchMode::FilesOrUrl {
+        if matches!(self.search_mode, SearchMode::Files | SearchMode::Web) {
             self.clear_search_query(window, cx);
         }
         self.search_input.update(cx, |s, cx| s.focus(window, cx));
@@ -1709,6 +1746,7 @@ impl OveWorkbench {
         self.file_action = None;
         self.file_action_error = None;
         self.search_intent = SearchIntent::Empty;
+        self.web_search_target = WebSearchTarget::Empty;
         self.search_matches.clear();
         self.text_search_matches.clear();
         self.search_selected_idx = 0;
@@ -1718,14 +1756,7 @@ impl OveWorkbench {
         self.show_branch_picker = false;
         self.commit_input
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        self.recent_items.clear();
-        for candidate in ["Cargo.toml", "AGENTS.md", "README.md", "src/main.rs"] {
-            if new_root.join(candidate).is_file() {
-                self.recent_items.push(RecentItem::File {
-                    rel_path: candidate.to_string(),
-                });
-            }
-        }
+        self.recent_history.clear();
 
         // Respawn terminal panes rooted in the new project directory.
         let pane_ids = self
@@ -2196,6 +2227,16 @@ impl OveWorkbench {
         let started = Instant::now();
         let intent = classify_search_input(query);
 
+        if self.search_mode == SearchMode::Web {
+            self.search_matches.clear();
+            self.text_search_matches.clear();
+            self.web_search_target = resolve_web_search_input(query);
+            self.search_intent = intent;
+            cx.notify();
+            return;
+        }
+
+        self.web_search_target = WebSearchTarget::Empty;
         if self.search_mode == SearchMode::TextInFiles {
             self.search_matches.clear();
             let trimmed = query.trim().to_string();
@@ -2245,6 +2286,25 @@ impl OveWorkbench {
     }
 
     fn on_search_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_mode == SearchMode::Web {
+            match self.web_search_target.clone() {
+                WebSearchTarget::DirectUrl { url, display_host } => {
+                    self.open_web_tab(url, display_host, window, cx);
+                    self.clear_search_query(window, cx);
+                }
+                WebSearchTarget::SearchQuery {
+                    query,
+                    url,
+                    engine_name,
+                } => {
+                    self.open_web_tab(url, format!("{query} — {engine_name}"), window, cx);
+                    self.clear_search_query(window, cx);
+                }
+                WebSearchTarget::Empty => {}
+            }
+            return;
+        }
+
         if self.search_mode == SearchMode::TextInFiles {
             if let Some(hit) = self
                 .text_search_matches
@@ -2831,23 +2891,23 @@ impl OveWorkbench {
     }
 
     fn record_recent_file(&mut self, rel_path: &str) {
-        self.recent_items
-            .retain(|item| !matches!(item, RecentItem::File { rel_path: p } if p == rel_path));
-        self.recent_items.insert(
-            0,
-            RecentItem::File {
-                rel_path: rel_path.to_string(),
-            },
-        );
-        self.recent_items.truncate(12);
+        self.recent_history.record_file(rel_path);
     }
 
     fn record_recent_web(&mut self, url: String, display_host: String) {
-        self.recent_items
-            .retain(|item| !matches!(item, RecentItem::Web { url: u, .. } if u == &url));
-        self.recent_items
-            .insert(0, RecentItem::Web { url, display_host });
-        self.recent_items.truncate(12);
+        self.recent_history.record_web(url, display_host);
+    }
+
+    pub fn remove_recent_file(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        if self.recent_history.remove_file(rel_path) {
+            cx.notify();
+        }
+    }
+
+    pub fn remove_recent_web(&mut self, url: &str, cx: &mut Context<Self>) {
+        if self.recent_history.remove_web(url) {
+            cx.notify();
+        }
     }
 
     fn handle_global_key_down(
@@ -2908,7 +2968,8 @@ impl OveWorkbench {
             match ks.key.as_str() {
                 "down" if self.left_tab == LeftTab::Search => {
                     let count = match self.search_mode {
-                        SearchMode::FilesOrUrl => self.search_matches.len(),
+                        SearchMode::Files => self.search_matches.len(),
+                        SearchMode::Web => 0,
                         SearchMode::TextInFiles => self.text_search_matches.len(),
                     };
                     if count > 0 {
@@ -2920,7 +2981,8 @@ impl OveWorkbench {
                 }
                 "up" if self.left_tab == LeftTab::Search => {
                     let count = match self.search_mode {
-                        SearchMode::FilesOrUrl => self.search_matches.len(),
+                        SearchMode::Files => self.search_matches.len(),
+                        SearchMode::Web => 0,
                         SearchMode::TextInFiles => self.text_search_matches.len(),
                     };
                     if count > 0 {
@@ -4073,5 +4135,27 @@ mod web_focus_tests {
         assert_eq!(tracker.visible_percent(1, 305), Some(110));
         tracker.on_reset(1);
         assert_eq!(tracker.visible_percent(1, 305), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn recent_history_separates_files_and_web_and_removes_individual_entries() {
+        let mut hist = super::RecentHistory::default();
+        hist.record_file("src/a.rs");
+        hist.record_file("src/b.rs");
+        hist.record_file("src/a.rs");
+        assert_eq!(hist.files, vec!["src/a.rs", "src/b.rs"]);
+
+        hist.record_web("https://docs.rs/gpui".into(), "docs.rs".into());
+        hist.record_web("http://localhost:3000/".into(), "localhost:3000".into());
+        assert_eq!(hist.webs.len(), 2);
+        assert_eq!(hist.webs[0].url, "http://localhost:3000/");
+
+        assert!(hist.remove_file("src/a.rs"));
+        assert_eq!(hist.files, vec!["src/b.rs"]);
+        assert!(!hist.remove_file("src/missing.rs"));
+
+        assert!(hist.remove_web("http://localhost:3000/"));
+        assert_eq!(hist.webs.len(), 1);
+        assert_eq!(hist.webs[0].url, "https://docs.rs/gpui");
     }
 }

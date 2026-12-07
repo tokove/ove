@@ -170,6 +170,61 @@ pub fn classify_search_input(input: &str) -> SearchIntent {
     }
 }
 
+/// Resolved navigation target when the user submits input in Search `Web` mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebSearchTarget {
+    Empty,
+    DirectUrl {
+        url: String,
+        display_host: String,
+    },
+    SearchQuery {
+        query: String,
+        url: String,
+        engine_name: &'static str,
+    },
+}
+
+/// Builds a default search-engine URL (Google) for free-form web keywords.
+pub fn build_web_search_url(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Url::parse_with_params("https://www.google.com/search", &[("q", trimmed)])
+        .ok()
+        .map(|u| u.to_string())
+}
+
+/// Resolves input entered in Search `Web` mode:
+/// - URLs (`http(s)://...`, `localhost:3000`, `127.0.0.1:8080`, `example.com`) open directly.
+/// - Any other keywords are sent to the default search engine.
+pub fn resolve_web_search_input(input: &str) -> WebSearchTarget {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return WebSearchTarget::Empty;
+    }
+    match classify_search_input(trimmed) {
+        SearchIntent::OpenUrl {
+            normalized,
+            display_host,
+            ..
+        } => WebSearchTarget::DirectUrl {
+            url: normalized,
+            display_host,
+        },
+        SearchIntent::FindFiles { query } => match build_web_search_url(&query) {
+            Some(url) => WebSearchTarget::SearchQuery {
+                query,
+                url,
+                engine_name: "Google",
+            },
+            None => WebSearchTarget::Empty,
+        },
+        SearchIntent::Empty => WebSearchTarget::Empty,
+    }
+}
+
 /// Normalizes a URL entered in the Web tab's own address bar.
 /// Unlike the unified search box, the address bar assumes navigation intent.
 pub fn normalize_address_bar_url(input: &str) -> Option<String> {
@@ -409,6 +464,41 @@ pub fn search_project_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_web_mode_direct_urls_and_keyword_search_queries() {
+        assert_eq!(resolve_web_search_input("   "), WebSearchTarget::Empty);
+        assert_eq!(
+            resolve_web_search_input("localhost:3000"),
+            WebSearchTarget::DirectUrl {
+                url: "http://localhost:3000/".into(),
+                display_host: "localhost:3000".into(),
+            }
+        );
+        assert_eq!(
+            resolve_web_search_input("https://docs.rs/gpui"),
+            WebSearchTarget::DirectUrl {
+                url: "https://docs.rs/gpui".into(),
+                display_host: "docs.rs".into(),
+            }
+        );
+        assert_eq!(
+            resolve_web_search_input("rust gpui uniform_list"),
+            WebSearchTarget::SearchQuery {
+                query: "rust gpui uniform_list".into(),
+                url: "https://www.google.com/search?q=rust+gpui+uniform_list".into(),
+                engine_name: "Google",
+            }
+        );
+        assert_eq!(
+            resolve_web_search_input("a+b & c"),
+            WebSearchTarget::SearchQuery {
+                query: "a+b & c".into(),
+                url: "https://www.google.com/search?q=a%2Bb+%26+c".into(),
+                engine_name: "Google",
+            }
+        );
+    }
 
     #[test]
     fn classifies_localhost_and_http_urls() {
