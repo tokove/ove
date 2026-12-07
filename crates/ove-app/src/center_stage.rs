@@ -545,36 +545,8 @@ fn render_web_view(
         .as_ref()
         .map(|s| s.current_url.clone())
         .unwrap_or_else(|| web.url.clone());
-    let has_error = nav_snap
-        .as_ref()
-        .is_some_and(|s| s.init_error.is_some() || s.last_nav_error.is_some());
-    let (status_dot, status_text) = match &nav_snap {
-        Some(s) if s.init_error.is_some() => (p.red, "Error".to_string()),
-        Some(s) if s.last_nav_error.is_some() => (
-            p.red,
-            s.last_nav_error
-                .clone()
-                .unwrap_or_else(|| "Failed".to_string()),
-        ),
-        Some(s) if !s.initialized => (p.amber, "Starting…".to_string()),
-        Some(s) if s.is_loading => (p.amber, "Loading…".to_string()),
-        Some(_) => (p.ok_dot, "WebView2".to_string()),
-        None => (p.dim, "Idle".to_string()),
-    };
 
-    let sidebar_w = if wb.show_sidebar {
-        wb.layout_state.sidebar_width
-    } else {
-        0.0
-    };
-    let term_w = if wb.show_terminals {
-        wb.layout_state.terminal_dock_width
-    } else {
-        0.0
-    };
-    let center_w = (f32::from(window.viewport_size().width) - sidebar_w - term_w).max(260.0);
-    let show_status_label = center_w >= 540.0 || has_error;
-    let addr_tooltip = format!("{current_url_for_ext} ({status_text})");
+    let addr_tooltip = current_url_for_ext.clone();
     let web_menu_open = wb.show_web_menu;
     let web_menu_tip = if zoom_percent != 100 {
         format!("Page menu (Zoom {zoom_percent}%)")
@@ -588,7 +560,7 @@ fn render_web_view(
         .flex()
         .flex_col()
         .bg(p.bg)
-        // Focused navigation bar: Back, Forward, Reload/Stop, full-priority Address Bar, fixed `⋯` menu
+        // Focused navigation bar: Back, Forward, Reload/Stop, clean URL-only Address Bar, `⋯` menu
         .child(
             div()
                 .h(px(34.))
@@ -634,25 +606,16 @@ fn render_web_view(
                         .min_w_0()
                         .h(px(24.))
                         .mx(px(4.))
-                        .px(px(7.))
+                        .px(px(8.))
                         .rounded(px(6.))
                         .bg(p.panel)
                         .border_1()
                         .border_color(if addr_focused { p.accent_ring } else { p.border })
                         .flex()
                         .items_center()
-                        .gap(px(5.))
                         .tooltip(move |window, cx| {
                             Tooltip::new(addr_tooltip.clone()).build(window, cx)
                         })
-                        .child(
-                            div()
-                                .w(px(6.))
-                                .h(px(6.))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(status_dot),
-                        )
                         .child(if let Some(input) = url_input {
                             div()
                                 .flex_1()
@@ -668,17 +631,6 @@ fn render_web_view(
                                 .truncate()
                                 .child(web.url.clone())
                                 .into_any_element()
-                        })
-                        .when(show_status_label, |pill| {
-                            pill.child(
-                                div()
-                                    .flex_none()
-                                    .max_w(px(96.))
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(if has_error { p.red } else { p.dim })
-                                    .child(status_text),
-                            )
                         }),
                 )
                 .child(
