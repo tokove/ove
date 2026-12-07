@@ -809,7 +809,7 @@ impl WebSurfaceHost {
         let host_id = self.host_id;
         let host_entity = cx.entity().downgrade();
         let nav_state = self.nav.clone();
-        nav_state.on_navigation_starting();
+        nav_state.on_navigation_requested();
 
         let (retired_flag, closing_app) = coordinator.update(cx, |coord, _| {
             (coord.prepare_in_flight(host_id), coord.closing_app_flag())
