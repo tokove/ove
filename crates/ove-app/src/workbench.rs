@@ -663,6 +663,17 @@ impl OveWorkbench {
                         .map(|t| &t.kind)
                     {
                         Some(TabKind::Code(code)) if code.eol == LineEnding::Crlf => "\r\n",
+                        Some(TabKind::Code(code)) if code.eol == LineEnding::Mixed => {
+                            if current_text
+                                .split('\n')
+                                .nth(pos.line as usize)
+                                .is_some_and(|l| l.ends_with('\r'))
+                            {
+                                "\r\n"
+                            } else {
+                                "\n"
+                            }
+                        }
                         _ => "\n",
                     };
                     let insertion = format!("{eol_str}{indent}");
@@ -760,10 +771,15 @@ impl OveWorkbench {
 
         match save_code_file_checked(&path, &text, &expected_snapshot, force) {
             Ok(SaveCheckOutcome::Saved) => {
+                let detected_eol = LineEnding::detect(&text);
                 if let Some(tab) = self.tabs.tab_mut(tab_id)
                     && let TabKind::Code(code) = &mut tab.kind
                 {
-                    code.eol = eol;
+                    code.eol = if eol == LineEnding::Crlf && !text.contains('\n') {
+                        LineEnding::Crlf
+                    } else {
+                        detected_eol
+                    };
                     code.dirty = false;
                     code.disk_conflict = false;
                     code.disk_snapshot = text;

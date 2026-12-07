@@ -15,6 +15,7 @@ pub const MAX_EDITABLE_FILE_BYTES: u64 = 5 * 1024 * 1024;
 pub enum LineEnding {
     Lf,
     Crlf,
+    Mixed,
 }
 
 impl LineEnding {
@@ -22,19 +23,36 @@ impl LineEnding {
         match self {
             Self::Lf => "LF",
             Self::Crlf => "CRLF",
+            Self::Mixed => "Mixed",
         }
     }
 
     pub fn detect(text: &str) -> Self {
-        if text.contains("\r\n") {
+        let bytes = text.as_bytes();
+        let mut has_crlf = false;
+        let mut has_lf = false;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                if idx > 0 && bytes[idx - 1] == b'\r' {
+                    has_crlf = true;
+                } else {
+                    has_lf = true;
+                }
+                if has_crlf && has_lf {
+                    return Self::Mixed;
+                }
+            }
+        }
+        if has_crlf {
             Self::Crlf
         } else {
             Self::Lf
         }
     }
 
-    /// Normalizes all line breaks in `text` to this line-ending style so saving a CRLF file
-    /// after inserting lines preserves original CRLF line endings without silent LF mixing.
+    /// Normalizes line breaks for uniform `Lf` / `Crlf` files so saving a pure CRLF file
+    /// after inserting lines preserves CRLF. For `Mixed` files, leaves existing LF and CRLF
+    /// line endings untouched so saving never silently rewrites LF lines into CRLF.
     pub fn apply(self, text: &str) -> String {
         match self {
             Self::Lf => text.replace("\r\n", "\n"),
@@ -42,6 +60,7 @@ impl LineEnding {
                 let lf = text.replace("\r\n", "\n");
                 lf.replace('\n', "\r\n")
             }
+            Self::Mixed => text.to_string(),
         }
     }
 }
@@ -612,9 +631,33 @@ mod tests {
 
     #[test]
     fn line_ending_apply_preserves_target_eol_without_doubling_cr() {
+        assert_eq!(LineEnding::detect("a\nb\n"), LineEnding::Lf);
+        assert_eq!(LineEnding::detect("a\r\nb\r\n"), LineEnding::Crlf);
+        assert_eq!(LineEnding::detect("a\r\nb\nc\r\n"), LineEnding::Mixed);
+        assert_eq!(LineEnding::detect("single"), LineEnding::Lf);
+
         assert_eq!(LineEnding::Crlf.apply("a\r\nb\nc\r\n"), "a\r\nb\r\nc\r\n");
         assert_eq!(LineEnding::Lf.apply("a\r\nb\nc\n"), "a\nb\nc\n");
+        assert_eq!(LineEnding::Mixed.apply("a\r\nb\nc\r\n"), "a\r\nb\nc\r\n");
         assert_eq!(LineEnding::Crlf.apply("single"), "single");
+
+        // End-to-end check: reading and saving a mixed LF/CRLF file keeps original LF intact.
+        let dir = make_temp_dir("mixed_eol");
+        let path = dir.join("mixed.txt");
+        let original = "crlf-line\r\nlf-line\ncrlf-end\r\n";
+        fs::write(&path, original).unwrap();
+        let FileOpenResult::Text { content, eol } = read_code_file(&path).unwrap() else {
+            panic!("expected text");
+        };
+        assert_eq!(eol, LineEnding::Mixed);
+        let to_save = eol.apply(&content);
+        assert_eq!(to_save, original);
+        assert_eq!(
+            save_code_file_checked(&path, &to_save, &content, false).unwrap(),
+            SaveCheckOutcome::Saved
+        );
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
