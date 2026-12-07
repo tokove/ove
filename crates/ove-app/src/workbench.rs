@@ -543,53 +543,89 @@ pub(crate) struct BgDiskSyncItem {
 }
 
 /// Single-flight coordinator for off-UI-thread disk reads of externally modified open files.
+///
+/// Tracks per-path invalidation epochs so an in-flight background read that began before a
+/// local save, reload, or initial file open can never overwrite the freshly saved buffer.
 #[derive(Debug, Default)]
 pub(crate) struct BgDiskSyncState {
     inflight: bool,
     active_gen: u64,
-    pending: HashMap<String, PathBuf>,
+    epoch: u64,
+    invalidated_epochs: HashMap<String, u64>,
+    pending: HashMap<String, (String, PathBuf)>,
     completed: HashMap<String, BgDiskSyncItem>,
 }
 
 impl BgDiskSyncState {
+    fn path_key(relative_path: &str) -> String {
+        relative_path.to_ascii_lowercase()
+    }
+
+    fn next_epoch(&mut self) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch
+    }
+
     pub fn queue_targets(
         &mut self,
         workspace_gen: u64,
         targets: Vec<(String, PathBuf)>,
-    ) -> Option<(u64, Vec<(String, PathBuf)>)> {
+    ) -> Option<(u64, u64, Vec<(String, PathBuf)>)> {
         if targets.is_empty() {
             return None;
         }
         if workspace_gen != self.active_gen {
             self.active_gen = workspace_gen;
+            self.invalidated_epochs.clear();
             self.pending.clear();
             self.completed.clear();
         }
         for (rel, path) in targets {
-            self.pending.insert(rel, path);
+            self.pending.insert(Self::path_key(&rel), (rel, path));
         }
         if self.inflight {
             None
         } else {
             self.inflight = true;
-            let batch: Vec<(String, PathBuf)> = self.pending.drain().collect();
-            Some((self.active_gen, batch))
+            let batch_epoch = self.next_epoch();
+            let batch: Vec<(String, PathBuf)> = self.pending.drain().map(|(_, v)| v).collect();
+            Some((self.active_gen, batch_epoch, batch))
         }
+    }
+
+    /// Invalidates any in-flight, queued, or unconsumed disk sync result for `relative_path`
+    /// that started before this authoritative local save / reload / open.
+    pub fn invalidate_path(&mut self, relative_path: &str) {
+        let key = Self::path_key(relative_path);
+        let inv_epoch = self.next_epoch();
+        self.invalidated_epochs.insert(key.clone(), inv_epoch);
+        self.pending.remove(&key);
+        self.completed.remove(&key);
     }
 
     pub fn finish_batch(
         &mut self,
         run_gen: u64,
+        batch_epoch: u64,
         items: Vec<BgDiskSyncItem>,
-    ) -> Option<(u64, Vec<(String, PathBuf)>)> {
+    ) -> Option<(u64, u64, Vec<(String, PathBuf)>)> {
         if run_gen == self.active_gen {
             for item in items {
-                self.completed.insert(item.relative_path.clone(), item);
+                let key = Self::path_key(&item.relative_path);
+                if self
+                    .invalidated_epochs
+                    .get(&key)
+                    .is_some_and(|&inv| inv > batch_epoch)
+                {
+                    continue;
+                }
+                self.completed.insert(key, item);
             }
         }
         if !self.pending.is_empty() {
-            let batch: Vec<(String, PathBuf)> = self.pending.drain().collect();
-            Some((self.active_gen, batch))
+            let next_epoch = self.next_epoch();
+            let batch: Vec<(String, PathBuf)> = self.pending.drain().map(|(_, v)| v).collect();
+            Some((self.active_gen, next_epoch, batch))
         } else {
             self.inflight = false;
             None
@@ -606,6 +642,7 @@ impl BgDiskSyncState {
 
     pub fn reset_for_workspace(&mut self, new_gen: u64) {
         self.active_gen = new_gen;
+        self.invalidated_epochs.clear();
         self.pending.clear();
         self.completed.clear();
     }
@@ -1192,6 +1229,7 @@ impl OveWorkbench {
         });
 
         if newly_created {
+            self.bg_disk_sync_state.lock().invalidate_path(rel_path);
             self.create_editor_for_tab(tab_id, &lang, content, window, cx);
         }
 
@@ -1371,6 +1409,7 @@ impl OveWorkbench {
         let meta = match self.tabs.tab_mut(tab_id) {
             Some(tab) => match &tab.kind {
                 TabKind::Code(code) => Some((
+                    code.relative_path.clone(),
                     code.path.clone(),
                     code.eol,
                     code.disk_snapshot.clone(),
@@ -1381,7 +1420,7 @@ impl OveWorkbench {
             None => None,
         };
 
-        let Some((path, eol, expected_snapshot, already_conflicted)) = meta else {
+        let Some((relative_path, path, eol, expected_snapshot, already_conflicted)) = meta else {
             return;
         };
 
@@ -1421,6 +1460,12 @@ impl OveWorkbench {
                     .entry(tab_id)
                     .or_insert_with(|| EditSavepointTracker::clean(saved_buf_bytes, saved_disk_bytes))
                     .mark_saved(saved_buf_bytes, saved_disk_bytes);
+                self.bg_disk_sync_state
+                    .lock()
+                    .invalidate_path(&relative_path);
+                let rel_lower = relative_path.to_ascii_lowercase();
+                self.pending_changed_paths
+                    .retain(|p| p.to_ascii_lowercase() != rel_lower);
                 self.set_status_notice(if force { "Overwrote disk" } else { "Saved" });
                 self.pending_diff_tabs_refresh = true;
                 self.trigger_git_refresh(cx);
@@ -1801,6 +1846,10 @@ impl OveWorkbench {
                     code.disk_conflict = false;
                     code.disk_snapshot = content;
                 }
+                self.bg_disk_sync_state.lock().invalidate_path(&rel_path);
+                let rel_lower = rel_path.to_ascii_lowercase();
+                self.pending_changed_paths
+                    .retain(|p| p.to_ascii_lowercase() != rel_lower);
                 self.set_status_notice(format!("Reloaded {rel_path}"));
             }
             Ok(FileOpenResult::Binary { size_bytes }) => {
@@ -3451,7 +3500,7 @@ impl OveWorkbench {
         if targets.is_empty() {
             return;
         }
-        let Some((initial_gen, initial_batch)) = self
+        let Some((initial_gen, initial_epoch, initial_batch)) = self
             .bg_disk_sync_state
             .lock()
             .queue_targets(self.workspace_generation, targets)
@@ -3462,9 +3511,9 @@ impl OveWorkbench {
         let spawn_res = std::thread::Builder::new()
             .name("ove-disk-sync".to_string())
             .spawn(move || {
-                let mut current = (initial_gen, initial_batch);
+                let mut current = (initial_gen, initial_epoch, initial_batch);
                 loop {
-                    let (run_gen, batch) = current;
+                    let (run_gen, batch_epoch, batch) = current;
                     let mut read_items = Vec::with_capacity(batch.len());
                     for (rel, path) in batch {
                         if let Ok(FileOpenResult::Text { content, eol }) = read_code_file(&path) {
@@ -3475,7 +3524,9 @@ impl OveWorkbench {
                             });
                         }
                     }
-                    let next = state.lock().finish_batch(run_gen, read_items);
+                    let next = state
+                        .lock()
+                        .finish_batch(run_gen, batch_epoch, read_items);
                     match next {
                         Some(next_job) => current = next_job,
                         None => break,
@@ -4950,18 +5001,19 @@ mod web_focus_tests {
 
         // BgDiskSyncState coalesces overlapping batches into one worker and filters stale generations.
         let mut sync = super::BgDiskSyncState::default();
-        let first = sync
+        let (gen1, ep1, _) = sync
             .queue_targets(1, vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))])
             .expect("spawns worker");
-        assert_eq!(first.0, 1);
+        assert_eq!(gen1, 1);
         assert!(
             sync.queue_targets(1, vec![("src/b.rs".into(), PathBuf::from("/repo/src/b.rs"))])
                 .is_none(),
             "while in-flight, new targets coalesce into trailing batch"
         );
-        let trailing = sync
+        let (gen2, ep2, trailing_batch) = sync
             .finish_batch(
-                1,
+                gen1,
+                ep1,
                 vec![super::BgDiskSyncItem {
                     relative_path: "src/a.rs".into(),
                     content: "v2".into(),
@@ -4969,11 +5021,12 @@ mod web_focus_tests {
                 }],
             )
             .expect("returns coalesced trailing batch");
-        assert_eq!(trailing.1.len(), 1);
-        assert_eq!(trailing.1[0].0, "src/b.rs");
+        assert_eq!(trailing_batch.len(), 1);
+        assert_eq!(trailing_batch[0].0, "src/b.rs");
         assert!(
             sync.finish_batch(
-                1,
+                gen2,
+                ep2,
                 vec![super::BgDiskSyncItem {
                     relative_path: "src/b.rs".into(),
                     content: "v3".into(),
@@ -4987,6 +5040,77 @@ mod web_focus_tests {
         assert_eq!(done.len(), 2);
         assert_eq!(done[0].relative_path, "src/a.rs");
         assert_eq!(done[1].relative_path, "src/b.rs");
+    }
+
+    #[::core::prelude::v1::test]
+    fn stale_bg_disk_read_never_overwrites_freshly_saved_tab() {
+        let mut sync = super::BgDiskSyncState::default();
+
+        // Interleaving 1: background worker starts and reads old V1, then user saves V2,
+        // then worker finishes and tries to publish V1.
+        let (gen1, ep1, _) = sync
+            .queue_targets(1, vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))])
+            .expect("spawns worker");
+        sync.invalidate_path("SRC/A.RS"); // User saves V2 (case-insensitive match on Windows)
+        assert!(
+            sync.finish_batch(
+                gen1,
+                ep1,
+                vec![super::BgDiskSyncItem {
+                    relative_path: "src/a.rs".into(),
+                    content: "old_v1".into(),
+                    eol: LineEnding::Lf,
+                }],
+            )
+            .is_none()
+        );
+        assert!(
+            sync.take_completed(1).is_empty(),
+            "stale V1 read started before local save must be dropped"
+        );
+
+        // Interleaving 2: background worker finishes publishing V2_old before UI tick drains,
+        // then user saves V3 before take_completed runs.
+        let (gen2, ep2, _) = sync
+            .queue_targets(1, vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))])
+            .expect("spawns worker");
+        assert!(
+            sync.finish_batch(
+                gen2,
+                ep2,
+                vec![super::BgDiskSyncItem {
+                    relative_path: "src/a.rs".into(),
+                    content: "v2_old".into(),
+                    eol: LineEnding::Lf,
+                }],
+            )
+            .is_none()
+        );
+        sync.invalidate_path("src/a.rs");
+        assert!(
+            sync.take_completed(1).is_empty(),
+            "unconsumed stale result must be purged on local save"
+        );
+
+        // Subsequent external change V4 queued AFTER the save gets a newer epoch and IS delivered.
+        let (gen3, ep3, _) = sync
+            .queue_targets(1, vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))])
+            .expect("spawns worker");
+        assert!(
+            sync.finish_batch(
+                gen3,
+                ep3,
+                vec![super::BgDiskSyncItem {
+                    relative_path: "src/a.rs".into(),
+                    content: "external_v4".into(),
+                    eol: LineEnding::Lf,
+                }],
+            )
+            .is_none()
+        );
+        let delivered = sync.take_completed(1);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].content, "external_v4");
     }
 
     #[::core::prelude::v1::test]
