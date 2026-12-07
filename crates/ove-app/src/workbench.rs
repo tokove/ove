@@ -14,10 +14,11 @@ use ove_core::git::{
     git_stage_all, git_stage_file, git_unstage_all, git_unstage_file, read_git_working_diff,
 };
 use ove_core::{
-    CodeTab, DiffLine, DiffLineKind, DiffSourceKind, DiffTab, DiskSyncAction, FileOpenResult,
-    GitDiffSummary, LineEnding, ProjectIndex, SaveCheckOutcome, SearchIntent, SearchMatch,
-    SplitAxis, TabId, TabKind, TabManager, TelemetryTracker, TextSearchMatch, WebSearchTarget,
-    WorkspaceLayoutState, WorkspaceWatcher, canonicalize_workspace_path, classify_search_input,
+    CodeTab, DiffLine, DiffLineKind, DiffSourceKind, DiffTab, DiskSyncAction,
+    EditSavepointTracker, FileOpenResult, GitDiffSummary, LineEnding, ProjectIndex,
+    SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
+    TelemetryTracker, TextSearchMatch, WebSearchTarget, WorkspaceLayoutState, WorkspaceWatcher,
+    canonicalize_workspace_path, chunks_match_disk_snapshot, classify_search_input,
     create_dir_in_workspace, create_file_in_workspace, delete_in_workspace, language_from_path,
     logical_line_end_col_and_indent, parse_file_line_query, read_code_file, rename_in_workspace,
     resolve_web_search_input, save_code_file_checked, search_project_text,
@@ -155,6 +156,12 @@ impl RecentHistory {
         self.files.clear();
         self.webs.clear();
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorHistoryOp {
+    Undo,
+    Redo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,6 +556,9 @@ pub struct OveWorkbench {
     pub show_editor_menu: bool,
     pub show_web_menu: bool,
     pub code_editors: HashMap<TabId, Entity<EditorState>>,
+    code_savepoints: HashMap<TabId, EditSavepointTracker>,
+    pending_editor_history_op: HashMap<TabId, EditorHistoryOp>,
+    suppress_editor_change_tab: Option<TabId>,
     pub web_lifecycle: Entity<WebLifecycleCoordinator>,
     pub web_hosts: HashMap<TabId, Entity<WebSurfaceHost>>,
     pub web_url_inputs: HashMap<TabId, Entity<InputState>>,
@@ -751,6 +761,9 @@ impl OveWorkbench {
             show_editor_menu: false,
             show_web_menu: false,
             code_editors: HashMap::new(),
+            code_savepoints: HashMap::new(),
+            pending_editor_history_op: HashMap::new(),
+            suppress_editor_change_tab: None,
             web_lifecycle,
             web_hosts: HashMap::new(),
             web_url_inputs: HashMap::new(),
@@ -973,6 +986,7 @@ impl OveWorkbench {
     ) {
         let lang = language.to_string();
         let soft_wrap = self.editor_soft_wrap;
+        let disk_bytes = content.len();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(lang)
@@ -981,28 +995,81 @@ impl OveWorkbench {
                 .searchable(true)
                 .default_value(content)
         });
+        let initial_buf_bytes = editor.read(cx).text().len();
+        self.code_savepoints.insert(
+            tab_id,
+            EditSavepointTracker::clean(initial_buf_bytes, disk_bytes),
+        );
 
         let sub = cx.subscribe_in(
             &editor,
             window,
             move |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    let current = state.read(cx).value().to_string();
+                    if this.suppress_editor_change_tab == Some(tab_id) {
+                        return;
+                    }
+                    let history_op = this.pending_editor_history_op.remove(&tab_id);
+                    let is_dirty = {
+                        let tracker = this
+                            .code_savepoints
+                            .entry(tab_id)
+                            .or_insert_with(|| EditSavepointTracker::clean(0, 0));
+                        match history_op {
+                            None => tracker.record_edit(),
+                            Some(op) => {
+                                let mut dirty = match op {
+                                    EditorHistoryOp::Undo => tracker.record_undo(),
+                                    EditorHistoryOp::Redo => tracker.record_redo(),
+                                };
+                                let rope = state.read(cx).text();
+                                let cur_bytes = rope.len();
+                                if tracker.could_match_saved_len(cur_bytes) {
+                                    if let Some(tab) = this
+                                        .tabs
+                                        .tabs()
+                                        .iter()
+                                        .find(|t| t.id == tab_id)
+                                        && let TabKind::Code(code) = &tab.kind
+                                    {
+                                        if chunks_match_disk_snapshot(
+                                            rope.chunks(),
+                                            &code.disk_snapshot,
+                                            code.eol,
+                                        ) {
+                                            tracker.snap_to_savepoint();
+                                            dirty = false;
+                                        } else if !dirty {
+                                            // Tracked step landed on saved rev while buffer still differs (grouped edits).
+                                            dirty = tracker.record_edit();
+                                        }
+                                    }
+                                } else if !dirty {
+                                    // Byte length disagrees with savepoint: cannot be clean yet.
+                                    dirty = tracker.record_edit();
+                                }
+                                dirty
+                            }
+                        }
+                    };
                     if let Some(tab) = this.tabs.tab_mut(tab_id)
                         && let TabKind::Code(code) = &mut tab.kind
                     {
-                        code.dirty = current != code.disk_snapshot
-                            && code.eol.apply(&current) != code.disk_snapshot;
+                        code.dirty = is_dirty;
                     }
                     cx.notify();
                 }
                 InputEvent::PressEnter {
                     secondary: true, ..
                 } => {
-                    let pos = state.read(cx).cursor_position();
-                    let current_text = state.read(cx).value().to_string();
-                    let (end_col, indent) =
-                        logical_line_end_col_and_indent(&current_text, pos.line as usize);
+                    let (pos, line_text) = {
+                        let ed = state.read(cx);
+                        let pos = ed.cursor_position();
+                        let line_str =
+                            extract_line_from_chunks(ed.text().chunks(), pos.line as usize);
+                        (pos, line_str)
+                    };
+                    let (end_col, indent) = logical_line_end_col_and_indent(&line_text, 0);
                     let eol_str = match this
                         .tabs
                         .tabs()
@@ -1012,11 +1079,7 @@ impl OveWorkbench {
                     {
                         Some(TabKind::Code(code)) if code.eol == LineEnding::Crlf => "\r\n",
                         Some(TabKind::Code(code)) if code.eol == LineEnding::Mixed => {
-                            if current_text
-                                .split('\n')
-                                .nth(pos.line as usize)
-                                .is_some_and(|l| l.ends_with('\r'))
-                            {
+                            if line_text.ends_with("\r\n") || line_text.ends_with('\r') {
                                 "\r\n"
                             } else {
                                 "\n"
@@ -1025,6 +1088,7 @@ impl OveWorkbench {
                         _ => "\n",
                     };
                     let insertion = format!("{eol_str}{indent}");
+                    this.pending_editor_history_op.remove(&tab_id);
                     state.update(cx, |s, cx| {
                         s.set_cursor_position(
                             Position {
@@ -1036,13 +1100,6 @@ impl OveWorkbench {
                         );
                         s.insert(insertion, window, cx);
                     });
-                    let updated = state.read(cx).value().to_string();
-                    if let Some(tab) = this.tabs.tab_mut(tab_id)
-                        && let TabKind::Code(code) = &mut tab.kind
-                    {
-                        code.dirty = updated != code.disk_snapshot
-                            && code.eol.apply(&updated) != code.disk_snapshot;
-                    }
                     cx.notify();
                 }
                 InputEvent::Focus => {
@@ -1120,6 +1177,12 @@ impl OveWorkbench {
         match save_code_file_checked(&path, &text, &expected_snapshot, force) {
             Ok(SaveCheckOutcome::Saved) => {
                 let detected_eol = LineEnding::detect(&text);
+                let saved_disk_bytes = text.len();
+                let saved_buf_bytes = self
+                    .code_editors
+                    .get(&tab_id)
+                    .map(|ed| ed.read(cx).text().len())
+                    .unwrap_or(raw_text.len());
                 if let Some(tab) = self.tabs.tab_mut(tab_id)
                     && let TabKind::Code(code) = &mut tab.kind
                 {
@@ -1132,6 +1195,10 @@ impl OveWorkbench {
                     code.disk_conflict = false;
                     code.disk_snapshot = text;
                 }
+                self.code_savepoints
+                    .entry(tab_id)
+                    .or_insert_with(|| EditSavepointTracker::clean(saved_buf_bytes, saved_disk_bytes))
+                    .mark_saved(saved_buf_bytes, saved_disk_bytes);
                 self.set_status_notice(if force { "Overwrote disk" } else { "Saved" });
                 self.pending_diff_tabs_refresh = true;
                 self.trigger_git_refresh(cx);
@@ -1491,9 +1558,19 @@ impl OveWorkbench {
         };
         match read_code_file(&path) {
             Ok(FileOpenResult::Text { content, eol }) => {
-                if let Some(editor) = self.code_editors.get(&tab_id) {
+                let disk_bytes = content.len();
+                let mut buf_bytes = disk_bytes;
+                if let Some(editor) = self.code_editors.get(&tab_id).cloned() {
+                    self.suppress_editor_change_tab = Some(tab_id);
                     editor.update(cx, |s, cx| s.set_value(content.clone(), window, cx));
+                    self.suppress_editor_change_tab = None;
+                    buf_bytes = editor.read(cx).text().len();
                 }
+                self.pending_editor_history_op.remove(&tab_id);
+                self.code_savepoints
+                    .entry(tab_id)
+                    .or_insert_with(|| EditSavepointTracker::clean(buf_bytes, disk_bytes))
+                    .reset_clean(buf_bytes, disk_bytes);
                 if let Some(tab) = self.tabs.tab_mut(tab_id)
                     && let TabKind::Code(code) = &mut tab.kind
                 {
@@ -1704,6 +1781,8 @@ impl OveWorkbench {
         self.web_url_pending_sync.remove(&id);
         self.web_zoom_toasts.remove_tab(id);
         self.code_editors.remove(&id);
+        self.code_savepoints.remove(&id);
+        self.pending_editor_history_op.remove(&id);
         self.diff_contents.remove(&id);
         self.diff_loading.remove(&id);
         self.diff_scheduler.cancel_tab(id);
@@ -1868,6 +1947,9 @@ impl OveWorkbench {
         self.web_url_pending_sync.clear();
         self.web_zoom_toasts.clear();
         self.code_editors.clear();
+        self.code_savepoints.clear();
+        self.pending_editor_history_op.clear();
+        self.suppress_editor_change_tab = None;
         self.diff_contents.clear();
         self.diff_loading.clear();
         self.diff_scheduler.clear();
@@ -3042,8 +3124,18 @@ impl OveWorkbench {
                         {
                             code.eol = eol;
                         }
-                        if let Some(editor) = self.code_editors.get(&tab_id) {
+                        if let Some(editor) = self.code_editors.get(&tab_id).cloned() {
+                            self.suppress_editor_change_tab = Some(tab_id);
                             editor.update(cx, |s, cx| s.set_value(content.clone(), window, cx));
+                            self.suppress_editor_change_tab = None;
+                            let buf_bytes = editor.read(cx).text().len();
+                            self.pending_editor_history_op.remove(&tab_id);
+                            self.code_savepoints
+                                .entry(tab_id)
+                                .or_insert_with(|| {
+                                    EditSavepointTracker::clean(buf_bytes, content.len())
+                                })
+                                .reset_clean(buf_bytes, content.len());
                         }
                     }
                 }
@@ -3106,6 +3198,42 @@ impl OveWorkbench {
         if self.recent_history.remove_web(url) {
             cx.notify();
         }
+    }
+
+    fn capture_editor_history_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.focus_zone != FocusZone::Editor {
+            return;
+        }
+        let Some(active_id) = self.tabs.active_id() else {
+            return;
+        };
+        if !self.code_editors.contains_key(&active_id) {
+            return;
+        }
+        let ks = &event.keystroke;
+        let primary = ks.modifiers.control || ks.modifiers.platform;
+        if primary && !ks.modifiers.alt {
+            if ks.key.eq_ignore_ascii_case("z") {
+                let op = if ks.modifiers.shift {
+                    EditorHistoryOp::Redo
+                } else {
+                    EditorHistoryOp::Undo
+                };
+                self.pending_editor_history_op.insert(active_id, op);
+                return;
+            }
+            if ks.key.eq_ignore_ascii_case("y") && !ks.modifiers.shift {
+                self.pending_editor_history_op
+                    .insert(active_id, EditorHistoryOp::Redo);
+                return;
+            }
+        }
+        self.pending_editor_history_op.remove(&active_id);
     }
 
     fn handle_global_key_down(
@@ -3752,6 +3880,7 @@ impl Render for OveWorkbench {
         div()
             .id("ove-root")
             .track_focus(&self.root_focus)
+            .capture_key_down(cx.listener(Self::capture_editor_history_key))
             .on_key_down(cx.listener(Self::handle_global_key_down))
             .on_mouse_down(
                 MouseButton::Left,
@@ -3911,6 +4040,27 @@ fn format_file_tree_error(err: &anyhow::Error) -> String {
     } else {
         msg
     }
+}
+
+fn extract_line_from_chunks<'a>(
+    chunks: impl Iterator<Item = &'a str>,
+    target_line: usize,
+) -> String {
+    let mut line = 0usize;
+    let mut out = String::new();
+    for chunk in chunks {
+        for piece in chunk.split_inclusive('\n') {
+            if line == target_line {
+                out.push_str(piece);
+                if piece.ends_with('\n') {
+                    return out;
+                }
+            } else if piece.ends_with('\n') {
+                line += 1;
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn next_tab_index(current: usize, len: usize, forward: bool) -> usize {

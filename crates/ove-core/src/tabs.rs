@@ -4,6 +4,214 @@ use crate::files::LineEnding;
 
 pub type TabId = u64;
 
+/// Tracks document edit versions against the last saved revision so normal typing never copies
+/// or re-normalizes the entire document buffer just to compute the unsaved indicator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditSavepointTracker {
+    next_revision: u64,
+    undo_stack: Vec<u64>,
+    redo_stack: Vec<u64>,
+    saved_revision: Option<u64>,
+    saved_buffer_bytes: usize,
+    saved_disk_bytes: usize,
+}
+
+impl EditSavepointTracker {
+    pub fn clean(buffer_bytes: usize, disk_bytes: usize) -> Self {
+        Self {
+            next_revision: 0,
+            undo_stack: vec![0],
+            redo_stack: Vec::new(),
+            saved_revision: Some(0),
+            saved_buffer_bytes: buffer_bytes,
+            saved_disk_bytes: disk_bytes,
+        }
+    }
+
+    pub fn current_revision(&self) -> u64 {
+        self.undo_stack.last().copied().unwrap_or(0)
+    }
+
+    pub fn saved_revision(&self) -> Option<u64> {
+        self.saved_revision
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.saved_revision != Some(self.current_revision())
+    }
+
+    /// Records a forward user edit (typing, deletion, paste, `Ctrl+Enter`) in O(1).
+    pub fn record_edit(&mut self) -> bool {
+        if let Some(saved) = self.saved_revision
+            && self.redo_stack.contains(&saved)
+        {
+            // Branching off an earlier state invalidates a savepoint that lived on the discarded redo path.
+            self.saved_revision = None;
+        }
+        self.redo_stack.clear();
+        self.next_revision = self.next_revision.wrapping_add(1);
+        self.undo_stack.push(self.next_revision);
+        self.is_dirty()
+    }
+
+    /// Steps backward on the tracked undo timeline. Returns current dirty state.
+    pub fn record_undo(&mut self) -> bool {
+        if self.undo_stack.len() > 1
+            && let Some(popped) = self.undo_stack.pop()
+        {
+            self.redo_stack.push(popped);
+        }
+        self.is_dirty()
+    }
+
+    /// Steps forward on the tracked redo timeline. Returns current dirty state.
+    pub fn record_redo(&mut self) -> bool {
+        if let Some(restored) = self.redo_stack.pop() {
+            self.undo_stack.push(restored);
+        }
+        self.is_dirty()
+    }
+
+    /// Marks the current revision as matching the saved file on disk.
+    pub fn mark_saved(&mut self, buffer_bytes: usize, disk_bytes: usize) {
+        self.saved_revision = Some(self.current_revision());
+        self.saved_buffer_bytes = buffer_bytes;
+        self.saved_disk_bytes = disk_bytes;
+    }
+
+    /// Resets history cleanly after loading or reloading content from disk.
+    pub fn reset_clean(&mut self, buffer_bytes: usize, disk_bytes: usize) {
+        *self = Self::clean(buffer_bytes, disk_bytes);
+    }
+
+    /// Fast O(1) length check used on Undo/Redo to decide whether a grouped editor transaction
+    /// could possibly have returned the buffer to the exact saved content.
+    pub fn could_match_saved_len(&self, current_bytes: usize) -> bool {
+        self.saved_revision.is_some()
+            && (current_bytes == self.saved_buffer_bytes || current_bytes == self.saved_disk_bytes)
+    }
+
+    /// Synchronizes the tracked revision to the savepoint when an editor-grouped Undo/Redo
+    /// restored the exact saved buffer content.
+    pub fn snap_to_savepoint(&mut self) {
+        if let Some(saved) = self.saved_revision {
+            if let Some(pos) = self.undo_stack.iter().position(|&r| r == saved) {
+                while self.undo_stack.len() > pos + 1 {
+                    if let Some(popped) = self.undo_stack.pop() {
+                        self.redo_stack.push(popped);
+                    }
+                }
+            } else if let Some(pos) = self.redo_stack.iter().rposition(|&r| r == saved) {
+                while self.redo_stack.len() > pos {
+                    if let Some(restored) = self.redo_stack.pop() {
+                        self.undo_stack.push(restored);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compares streaming editor text chunks against `disk_snapshot` with zero full-document copy,
+/// matching either exact bytes or `LineEnding::apply`-normalized bytes.
+pub fn chunks_match_disk_snapshot<'a>(
+    chunks: impl Iterator<Item = &'a str> + Clone,
+    disk_snapshot: &str,
+    eol: LineEnding,
+) -> bool {
+    let target = disk_snapshot.as_bytes();
+
+    // 1. Direct exact byte match (zero allocation).
+    {
+        let mut cursor = 0usize;
+        let mut exact = true;
+        for chunk in chunks.clone() {
+            let b = chunk.as_bytes();
+            let end = cursor + b.len();
+            if end > target.len() || &target[cursor..end] != b {
+                exact = false;
+                break;
+            }
+            cursor = end;
+        }
+        if exact && cursor == target.len() {
+            return true;
+        }
+    }
+
+    // 2. Line-ending normalized streaming match (zero allocation).
+    match eol {
+        LineEnding::Mixed => false,
+        LineEnding::Lf => {
+            // Normalize `\r\n` -> `\n` across chunk boundaries.
+            let mut cursor = 0usize;
+            let mut pending_cr = false;
+            for chunk in chunks {
+                for &b in chunk.as_bytes() {
+                    if pending_cr {
+                        pending_cr = false;
+                        if b == b'\n' {
+                            if target.get(cursor) != Some(&b'\n') {
+                                return false;
+                            }
+                            cursor += 1;
+                            continue;
+                        }
+                        if target.get(cursor) != Some(&b'\r') {
+                            return false;
+                        }
+                        cursor += 1;
+                    }
+                    if b == b'\r' {
+                        pending_cr = true;
+                    } else {
+                        if target.get(cursor) != Some(&b) {
+                            return false;
+                        }
+                        cursor += 1;
+                    }
+                }
+            }
+            if pending_cr {
+                if target.get(cursor) != Some(&b'\r') {
+                    return false;
+                }
+                cursor += 1;
+            }
+            cursor == target.len()
+        }
+        LineEnding::Crlf => {
+            // Normalize any `\r\n` or bare `\n` -> `\r\n` across chunk boundaries.
+            let mut cursor = 0usize;
+            let mut prev_was_cr = false;
+            for chunk in chunks {
+                for &b in chunk.as_bytes() {
+                    if b == b'\n' {
+                        if !prev_was_cr {
+                            if target.get(cursor) != Some(&b'\r') {
+                                return false;
+                            }
+                            cursor += 1;
+                        }
+                        if target.get(cursor) != Some(&b'\n') {
+                            return false;
+                        }
+                        cursor += 1;
+                        prev_was_cr = false;
+                    } else {
+                        if target.get(cursor) != Some(&b) {
+                            return false;
+                        }
+                        cursor += 1;
+                        prev_was_cr = b == b'\r';
+                    }
+                }
+            }
+            cursor == target.len()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeTab {
     pub path: PathBuf,
@@ -241,6 +449,80 @@ impl TabManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_savepoint_tracker_clears_dirty_on_undo_to_savepoint_and_invalidates_branched_savepoint() {
+        let mut tracker = EditSavepointTracker::clean(10, 10);
+        assert!(!tracker.is_dirty());
+        assert_eq!(tracker.current_revision(), 0);
+        assert_eq!(tracker.saved_revision(), Some(0));
+
+        // Forward edits mark dirty in O(1).
+        assert!(tracker.record_edit());
+        assert!(tracker.record_edit());
+        assert!(tracker.is_dirty());
+
+        // Undoing back to rev 0 clears dirty cleanly.
+        assert!(tracker.record_undo());
+        assert!(tracker.is_dirty());
+        assert!(!tracker.record_undo());
+        assert!(!tracker.is_dirty());
+
+        // Redoing moves past savepoint -> dirty again.
+        assert!(tracker.record_redo());
+        assert!(tracker.is_dirty());
+
+        // Saving at rev 1 moves savepoint to rev 1 -> clean.
+        tracker.mark_saved(14, 14);
+        assert!(!tracker.is_dirty());
+        assert_eq!(tracker.saved_revision(), Some(1));
+
+        // Undoing past savepoint (to rev 0) is dirty; branching with a new edit invalidates savepoint.
+        assert!(tracker.record_undo());
+        assert!(tracker.is_dirty());
+        assert!(tracker.record_edit());
+        assert_eq!(tracker.saved_revision(), None);
+        assert!(tracker.record_undo());
+        assert!(tracker.is_dirty(), "branched edit invalidated old savepoint");
+
+        // Grouped undo snap-to-savepoint: 3 recorded edits collapsed by editor's single Undo.
+        tracker.reset_clean(20, 22);
+        assert!(tracker.record_edit());
+        assert!(tracker.record_edit());
+        assert!(tracker.record_edit());
+        assert!(tracker.could_match_saved_len(20));
+        assert!(tracker.could_match_saved_len(22));
+        assert!(!tracker.could_match_saved_len(25));
+        tracker.snap_to_savepoint();
+        assert!(!tracker.is_dirty());
+
+        // Zero-copy streaming chunk comparisons across LF, CRLF, Mixed, and split `\r|\n` chunks.
+        assert!(chunks_match_disk_snapshot(
+            ["a\n", "b\n"].into_iter(),
+            "a\r\nb\r\n",
+            LineEnding::Crlf
+        ));
+        assert!(chunks_match_disk_snapshot(
+            ["a\r", "\nb\r\n"].into_iter(),
+            "a\nb\n",
+            LineEnding::Lf
+        ));
+        assert!(chunks_match_disk_snapshot(
+            ["a\r\n", "b\n"].into_iter(),
+            "a\r\nb\n",
+            LineEnding::Mixed
+        ));
+        assert!(!chunks_match_disk_snapshot(
+            ["a\n", "b\n"].into_iter(),
+            "a\r\nb\n",
+            LineEnding::Mixed
+        ));
+        assert!(!chunks_match_disk_snapshot(
+            ["a\n", "c\n"].into_iter(),
+            "a\r\nb\r\n",
+            LineEnding::Crlf
+        ));
+    }
 
     #[test]
     fn manages_unified_code_diff_and_web_tabs() {

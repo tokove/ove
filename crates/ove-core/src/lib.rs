@@ -25,7 +25,8 @@ pub use search::{
     resolve_web_search_input, search_project_text,
 };
 pub use tabs::{
-    CodeTab, DiffSourceKind, DiffTab, DiskSyncAction, Tab, TabId, TabKind, TabManager, WebTab,
+    CodeTab, DiffSourceKind, DiffTab, DiskSyncAction, EditSavepointTracker, Tab, TabId, TabKind,
+    TabManager, WebTab, chunks_match_disk_snapshot,
 };
 pub use telemetry::{TelemetrySnapshot, TelemetryTracker};
 pub use watcher::{WatchImpact, WorkspaceWatcher, classify_watch_event};
