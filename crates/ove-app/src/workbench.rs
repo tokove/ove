@@ -159,9 +159,42 @@ impl RecentHistory {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EditorHistoryOp {
+pub(crate) enum EditorHistoryOp {
     Undo,
     Redo,
+}
+
+/// Computes the post-change dirty state for a code editor tab without copying document text.
+///
+/// Updates `EditSavepointTracker` for edit / undo / redo transitions, and whenever the buffer
+/// byte length matches the saved snapshot (O(1) prefilter), verifies equality with a zero-copy
+/// chunk comparison so undoing or reverting back to the savepoint always clears the dirty flag.
+pub(crate) fn reconcile_editor_dirty_after_change<'a>(
+    tracker: &mut EditSavepointTracker,
+    history_op: Option<EditorHistoryOp>,
+    cur_buf_bytes: usize,
+    chunks: impl Iterator<Item = &'a str> + Clone,
+    disk_snapshot: &str,
+    eol: LineEnding,
+) -> bool {
+    let mut dirty = match history_op {
+        None => tracker.record_edit(),
+        Some(EditorHistoryOp::Undo) => tracker.record_undo(),
+        Some(EditorHistoryOp::Redo) => tracker.record_redo(),
+    };
+    if tracker.could_match_saved_len(cur_buf_bytes) {
+        if chunks_match_disk_snapshot(chunks, disk_snapshot, eol) {
+            tracker.snap_to_savepoint();
+            dirty = false;
+        } else if !dirty {
+            // Tracked step landed on saved rev while buffer still differs (e.g. grouped edits).
+            dirty = tracker.record_edit();
+        }
+    } else if !dirty {
+        // Byte length disagrees with savepoint: cannot be clean yet.
+        dirty = tracker.record_edit();
+    }
+    dirty
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1216,40 +1249,28 @@ impl OveWorkbench {
                             .code_savepoints
                             .entry(tab_id)
                             .or_insert_with(|| EditSavepointTracker::clean(0, 0));
-                        match history_op {
-                            None => tracker.record_edit(),
-                            Some(op) => {
-                                let mut dirty = match op {
-                                    EditorHistoryOp::Undo => tracker.record_undo(),
-                                    EditorHistoryOp::Redo => tracker.record_redo(),
-                                };
-                                let rope = state.read(cx).text();
-                                let cur_bytes = rope.len();
-                                if tracker.could_match_saved_len(cur_bytes) {
-                                    if let Some(tab) = this
-                                        .tabs
-                                        .tabs()
-                                        .iter()
-                                        .find(|t| t.id == tab_id)
-                                        && let TabKind::Code(code) = &tab.kind
-                                    {
-                                        if chunks_match_disk_snapshot(
-                                            rope.chunks(),
-                                            &code.disk_snapshot,
-                                            code.eol,
-                                        ) {
-                                            tracker.snap_to_savepoint();
-                                            dirty = false;
-                                        } else if !dirty {
-                                            // Tracked step landed on saved rev while buffer still differs (grouped edits).
-                                            dirty = tracker.record_edit();
-                                        }
-                                    }
-                                } else if !dirty {
-                                    // Byte length disagrees with savepoint: cannot be clean yet.
-                                    dirty = tracker.record_edit();
-                                }
-                                dirty
+                        let rope = state.read(cx).text();
+                        let cur_bytes = rope.len();
+                        if let Some(tab) = this
+                            .tabs
+                            .tabs()
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            && let TabKind::Code(code) = &tab.kind
+                        {
+                            reconcile_editor_dirty_after_change(
+                                tracker,
+                                history_op,
+                                cur_bytes,
+                                rope.chunks(),
+                                &code.disk_snapshot,
+                                code.eol,
+                            )
+                        } else {
+                            match history_op {
+                                None => tracker.record_edit(),
+                                Some(EditorHistoryOp::Undo) => tracker.record_undo(),
+                                Some(EditorHistoryOp::Redo) => tracker.record_redo(),
                             }
                         }
                     };
@@ -3524,40 +3545,14 @@ impl OveWorkbench {
         }
     }
 
-    fn capture_editor_history_key(
+    pub(crate) fn mark_pending_editor_history_op(
         &mut self,
-        event: &KeyDownEvent,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        tab_id: TabId,
+        op: EditorHistoryOp,
     ) {
-        if self.focus_zone != FocusZone::Editor {
-            return;
+        if self.code_editors.contains_key(&tab_id) {
+            self.pending_editor_history_op.insert(tab_id, op);
         }
-        let Some(active_id) = self.tabs.active_id() else {
-            return;
-        };
-        if !self.code_editors.contains_key(&active_id) {
-            return;
-        }
-        let ks = &event.keystroke;
-        let primary = ks.modifiers.control || ks.modifiers.platform;
-        if primary && !ks.modifiers.alt {
-            if ks.key.eq_ignore_ascii_case("z") {
-                let op = if ks.modifiers.shift {
-                    EditorHistoryOp::Redo
-                } else {
-                    EditorHistoryOp::Undo
-                };
-                self.pending_editor_history_op.insert(active_id, op);
-                return;
-            }
-            if ks.key.eq_ignore_ascii_case("y") && !ks.modifiers.shift {
-                self.pending_editor_history_op
-                    .insert(active_id, EditorHistoryOp::Redo);
-                return;
-            }
-        }
-        self.pending_editor_history_op.remove(&active_id);
     }
 
     fn handle_global_key_down(
@@ -4204,7 +4199,6 @@ impl Render for OveWorkbench {
         div()
             .id("ove-root")
             .track_focus(&self.root_focus)
-            .capture_key_down(cx.listener(Self::capture_editor_history_key))
             .on_key_down(cx.listener(Self::handle_global_key_down))
             .on_mouse_down(
                 MouseButton::Left,
@@ -5033,5 +5027,64 @@ mod web_focus_tests {
         assert!(cancel3.load(std::sync::atomic::Ordering::Relaxed));
         assert!(!sched.accept_result(seq3));
         assert!(!sched.is_busy());
+    }
+
+    #[::core::prelude::v1::test]
+    fn reconcile_editor_dirty_clears_on_undo_action_and_unattributed_revert_to_savepoint() {
+        let disk = "fn main() {}\r\n";
+        let buf_clean = "fn main() {}\n";
+        let mut tracker = super::EditSavepointTracker::clean(buf_clean.len(), disk.len());
+
+        // 1. Normal edit increases length: stays dirty without scanning text.
+        let edited = "fn main() { x }\n";
+        assert!(super::reconcile_editor_dirty_after_change(
+            &mut tracker,
+            None,
+            edited.len(),
+            [edited].into_iter(),
+            disk,
+            LineEnding::Crlf,
+        ));
+
+        // 2. Captured Undo action back to saved content clears dirty.
+        assert!(!super::reconcile_editor_dirty_after_change(
+            &mut tracker,
+            Some(super::EditorHistoryOp::Undo),
+            buf_clean.len(),
+            [buf_clean].into_iter(),
+            disk,
+            LineEnding::Crlf,
+        ));
+
+        // 3. Even if Undo arrives without a captured history op (e.g. Backspace or uncaptured shortcut),
+        // returning to saved content still clears dirty and snaps the savepoint.
+        assert!(super::reconcile_editor_dirty_after_change(
+            &mut tracker,
+            None,
+            edited.len(),
+            [edited].into_iter(),
+            disk,
+            LineEnding::Crlf,
+        ));
+        assert!(!super::reconcile_editor_dirty_after_change(
+            &mut tracker,
+            None,
+            buf_clean.len(),
+            [buf_clean].into_iter(),
+            disk,
+            LineEnding::Crlf,
+        ));
+
+        // 4. Same-length edit that differs from disk stays dirty (even if a stale Undo op existed).
+        let same_len_diff = "fn mAin() {}\n";
+        assert_eq!(same_len_diff.len(), buf_clean.len());
+        assert!(super::reconcile_editor_dirty_after_change(
+            &mut tracker,
+            Some(super::EditorHistoryOp::Undo),
+            same_len_diff.len(),
+            [same_len_diff].into_iter(),
+            disk,
+            LineEnding::Crlf,
+        ));
     }
 }

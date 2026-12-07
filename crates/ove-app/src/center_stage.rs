@@ -1,5 +1,5 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Editor, Input};
+use gpui_kit::component::input::{Editor, Input, Redo, Undo};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -7,7 +7,7 @@ use gpui_kit::*;
 use ove_core::{DiffLineKind, DiffSourceKind, Tab, TabKind};
 
 use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_icon};
-use crate::workbench::OveWorkbench;
+use crate::workbench::{EditorHistoryOp, OveWorkbench};
 
 pub fn render_center_stage(
     wb: &OveWorkbench,
@@ -503,6 +503,14 @@ fn render_code_view(
                 .min_h_0()
                 .w_full()
                 .bg(p.bg)
+                .capture_action(cx.listener(move |this, _: &Undo, _, cx| {
+                    this.mark_pending_editor_history_op(tab_id, EditorHistoryOp::Undo);
+                    cx.propagate();
+                }))
+                .capture_action(cx.listener(move |this, _: &Redo, _, cx| {
+                    this.mark_pending_editor_history_op(tab_id, EditorHistoryOp::Redo);
+                    cx.propagate();
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
