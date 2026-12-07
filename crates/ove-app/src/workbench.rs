@@ -18,7 +18,7 @@ use ove_core::{
     EditSavepointTracker, FileOpenResult, GitDiffSummary, LineEnding, ProjectIndex,
     SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
     TelemetryTracker, TextSearchMatch, WebSearchTarget, WorkspaceLayoutState, WorkspaceWatcher,
-    canonicalize_workspace_path, chunks_match_disk_snapshot, classify_search_input,
+    canonicalize_workspace_path, chunks_match_disk_snapshot,
     create_dir_in_workspace, create_file_in_workspace, delete_in_workspace, language_from_path,
     logical_line_end_col_and_indent, parse_file_line_query, read_code_file, rename_in_workspace,
     resolve_web_search_input, save_code_file_checked, search_project_text_cancellable,
@@ -762,6 +762,17 @@ impl TextSearchScheduler {
 
     pub fn is_busy(&self) -> bool {
         self.pending.is_some() || self.in_flight_seq.is_some()
+    }
+}
+
+pub(crate) fn files_mode_search_intent(query: &str) -> SearchIntent {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        SearchIntent::Empty
+    } else {
+        SearchIntent::FindFiles {
+            query: trimmed.to_string(),
+        }
     }
 }
 
@@ -2832,14 +2843,13 @@ impl OveWorkbench {
     fn on_search_changed(&mut self, query: &str, cx: &mut Context<Self>) {
         self.search_selected_idx = 0;
         let started = Instant::now();
-        let intent = classify_search_input(query);
 
         if self.search_mode == SearchMode::Web {
             self.cancel_text_search();
             self.search_matches.clear();
             self.text_search_matches.clear();
             self.web_search_target = resolve_web_search_input(query);
-            self.search_intent = intent;
+            self.search_intent = SearchIntent::Empty;
             cx.notify();
             return;
         }
@@ -2848,19 +2858,14 @@ impl OveWorkbench {
         if self.search_mode == SearchMode::TextInFiles {
             self.search_matches.clear();
             self.schedule_text_search(query);
-            self.search_intent = if query.trim().is_empty() {
-                SearchIntent::Empty
-            } else {
-                SearchIntent::FindFiles {
-                    query: query.trim().to_string(),
-                }
-            };
+            self.search_intent = files_mode_search_intent(query);
             cx.notify();
             return;
         }
 
         self.cancel_text_search();
         self.text_search_matches.clear();
+        let intent = files_mode_search_intent(query);
         match &intent {
             SearchIntent::FindFiles { query } => {
                 self.search_matches = self.project_index.search_files(query, 50);
@@ -2907,28 +2912,17 @@ impl OveWorkbench {
             return;
         }
 
-        match self.search_intent.clone() {
-            SearchIntent::OpenUrl {
-                normalized,
-                display_host,
-                ..
-            } => {
-                self.open_web_tab(normalized, display_host, window, cx);
+        if let SearchIntent::FindFiles { query } = self.search_intent.clone() {
+            let (_, line) = parse_file_line_query(&query);
+            if let Some(hit) = self
+                .search_matches
+                .get(self.search_selected_idx)
+                .or_else(|| self.search_matches.first())
+                .cloned()
+            {
+                self.open_file_at_line(&hit.path, line, window, cx);
                 self.clear_search_query(window, cx);
             }
-            SearchIntent::FindFiles { query } => {
-                let (_, line) = parse_file_line_query(&query);
-                if let Some(hit) = self
-                    .search_matches
-                    .get(self.search_selected_idx)
-                    .or_else(|| self.search_matches.first())
-                    .cloned()
-                {
-                    self.open_file_at_line(&hit.path, line, window, cx);
-                    self.clear_search_query(window, cx);
-                }
-            }
-            SearchIntent::Empty => {}
         }
     }
 
@@ -5210,5 +5204,31 @@ mod web_focus_tests {
             disk,
             LineEnding::Crlf,
         ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn files_mode_searches_domain_like_filenames_without_opening_web() {
+        assert_eq!(super::files_mode_search_intent("   "), super::SearchIntent::Empty);
+        assert_eq!(
+            super::files_mode_search_intent("release.dev"),
+            super::SearchIntent::FindFiles {
+                query: "release.dev".to_string()
+            }
+        );
+        assert_eq!(
+            super::files_mode_search_intent("https://example.com"),
+            super::SearchIntent::FindFiles {
+                query: "https://example.com".to_string()
+            }
+        );
+
+        let paths = vec![
+            "config/release.dev".to_string(),
+            "crates/ove-app/src/main.rs".to_string(),
+        ];
+        let index = ove_core::FileSearchIndex::build(&paths);
+        let hits = index.search(&paths, "release.dev", 50);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "config/release.dev");
     }
 }

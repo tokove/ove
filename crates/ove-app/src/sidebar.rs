@@ -1027,18 +1027,13 @@ fn render_search_panel(
                 .child(ove_icon(
                     if mode == SearchMode::TextInFiles {
                         IconName::FileText
-                    } else if mode == SearchMode::Web
-                        || matches!(intent, SearchIntent::OpenUrl { .. })
-                    {
+                    } else if mode == SearchMode::Web {
                         IconName::Globe
                     } else {
                         IconName::Search
                     },
                     13.,
-                    if mode == SearchMode::Web
-                        || (mode == SearchMode::Files
-                            && matches!(intent, SearchIntent::OpenUrl { .. }))
-                    {
+                    if mode == SearchMode::Web {
                         p.accent2
                     } else {
                         p.dim
@@ -1244,67 +1239,6 @@ fn render_search_panel(
                     .into_any_element(),
             },
             SearchMode::Files => match intent {
-                SearchIntent::OpenUrl {
-                    normalized,
-                    display_host,
-                    ..
-                } => {
-                    let url_click = normalized.clone();
-                    let host_click = display_host.clone();
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .h(px(26.))
-                                .mt(px(4.))
-                                .px(px(10.))
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.))
-                                .text_color(p.muted)
-                                .child("WEB"),
-                        )
-                        .child(
-                            div()
-                                .id("search-open-url-row")
-                                .h(px(24.))
-                                .px(px(12.))
-                                .cursor_pointer()
-                                .bg(p.accent_soft)
-                                .flex()
-                                .items_center()
-                                .gap(px(7.))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_web_tab(
-                                        url_click.clone(),
-                                        host_click.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                    this.clear_search_query(window, cx);
-                                }))
-                                .child(ove_color_icon("ove-icons/globe.svg"))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(12.5))
-                                        .text_color(p.text)
-                                        .truncate()
-                                        .child(display_host),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(p.accent2)
-                                        .child("Enter ↵"),
-                                ),
-                        )
-                        .into_any_element()
-                }
                 SearchIntent::FindFiles { query } => render_fuzzy_matches(
                     &query,
                     &matches,
@@ -1316,7 +1250,7 @@ fn render_search_panel(
                     cx,
                 )
                 .into_any_element(),
-                SearchIntent::Empty => {
+                _ => {
                     render_recent_list(&wb.recent_history, wb.layout_state.sidebar_width, p, cx)
                         .into_any_element()
                 }
