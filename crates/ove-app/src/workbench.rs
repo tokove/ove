@@ -792,6 +792,44 @@ pub(crate) fn clamp_cursor_position(pos: Position, text: &str) -> Position {
     }
 }
 
+/// Computes the minimal UTF-16 code-unit range in `old` and the replacement slice in `new`
+/// needed to transform `old` into `new`, preserving undo history via `replace_text_in_range`.
+pub(crate) fn compute_minimal_utf16_edit<'a>(
+    old: &str,
+    new: &'a str,
+) -> Option<(std::ops::Range<usize>, &'a str)> {
+    let mut prefix_bytes = 0usize;
+    let mut prefix_utf16 = 0usize;
+    for (oc, nc) in old.chars().zip(new.chars()) {
+        if oc != nc {
+            break;
+        }
+        prefix_bytes += oc.len_utf8();
+        prefix_utf16 += oc.len_utf16();
+    }
+
+    let old_rem = &old[prefix_bytes..];
+    let new_rem = &new[prefix_bytes..];
+    let mut suffix_bytes = 0usize;
+    for (oc, nc) in old_rem.chars().rev().zip(new_rem.chars().rev()) {
+        if oc != nc {
+            break;
+        }
+        suffix_bytes += oc.len_utf8();
+    }
+
+    let old_mid_end = old.len().saturating_sub(suffix_bytes);
+    let new_mid_end = new.len().saturating_sub(suffix_bytes);
+    let old_mid = &old[prefix_bytes..old_mid_end];
+    let new_mid = &new[prefix_bytes..new_mid_end];
+    if old_mid.is_empty() && new_mid.is_empty() {
+        return None;
+    }
+
+    let old_mid_utf16 = old_mid.encode_utf16().count();
+    Some((prefix_utf16..(prefix_utf16 + old_mid_utf16), new_mid))
+}
+
 pub(crate) fn files_mode_search_intent(query: &str) -> SearchIntent {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -1590,9 +1628,9 @@ impl OveWorkbench {
         let (candidate_raw, formatted_by, skipped_formatter) = match result.outcome {
             FormatOutcome::Formatted { text, formatter } => (text, Some(formatter), None),
             FormatOutcome::Unchanged { .. } | FormatOutcome::Unavailable => {
-                (current_raw, None, None)
+                (current_raw.clone(), None, None)
             }
-            FormatOutcome::Failed { formatter, .. } => (current_raw, None, Some(formatter)),
+            FormatOutcome::Failed { formatter, .. } => (current_raw.clone(), None, Some(formatter)),
         };
 
         // Check & write disk BEFORE mutating the editor buffer so a disk conflict never alters
@@ -1604,12 +1642,21 @@ impl OveWorkbench {
                 let detected_eol = LineEnding::detect(&final_text);
                 let saved_disk_bytes = final_text.len();
 
-                let saved_buf_bytes = if formatted_by.is_some() {
+                if formatted_by.is_some()
+                    && let Some((range_utf16, replacement)) =
+                        compute_minimal_utf16_edit(&current_raw, &candidate_raw)
+                {
                     let prev_cursor = editor.read(cx).cursor_position();
                     let clamped_cursor = clamp_cursor_position(prev_cursor, &candidate_raw);
                     self.suppress_editor_change_tab = Some(tab_id);
                     editor.update(cx, |s, cx| {
-                        s.set_value(candidate_raw.clone(), window, cx);
+                        <EditorState as EntityInputHandler>::replace_text_in_range(
+                            s,
+                            Some(range_utf16),
+                            replacement,
+                            window,
+                            cx,
+                        );
                         s.set_cursor_position(clamped_cursor, window, cx);
                     });
                     self.suppress_editor_change_tab = None;
@@ -1617,20 +1664,19 @@ impl OveWorkbench {
                     *ver = ver.wrapping_add(1);
                     self.pending_editor_history_op.remove(&tab_id);
                     let bytes = editor.read(cx).text().len();
-                    self.code_savepoints
+                    let tracker = self
+                        .code_savepoints
                         .entry(tab_id)
-                        .or_insert_with(|| EditSavepointTracker::clean(bytes, saved_disk_bytes))
-                        .reset_clean(bytes, saved_disk_bytes);
-                    bytes
+                        .or_insert_with(|| EditSavepointTracker::clean(bytes, saved_disk_bytes));
+                    tracker.record_edit();
+                    tracker.mark_saved(bytes, saved_disk_bytes);
                 } else {
                     let bytes = editor.read(cx).text().len();
                     self.code_savepoints
                         .entry(tab_id)
                         .or_insert_with(|| EditSavepointTracker::clean(bytes, saved_disk_bytes))
                         .mark_saved(bytes, saved_disk_bytes);
-                    bytes
-                };
-                let _ = saved_buf_bytes;
+                }
 
                 if let Some(tab) = self.tabs.tab_mut(tab_id)
                     && let TabKind::Code(code) = &mut tab.kind
@@ -5620,5 +5666,68 @@ mod web_focus_tests {
         );
         assert_eq!(mid.line, 0);
         assert_eq!(mid.character, 12);
+    }
+
+    #[::core::prelude::v1::test]
+    fn minimal_utf16_format_edit_handles_unicode_and_preserves_savepoint_undo_history() {
+        // Identical text yields no edit.
+        assert_eq!(super::compute_minimal_utf16_edit("abc", "abc"), None);
+
+        // Minimal middle replacement across ASCII and 4-byte emoji surrogate pairs (2 UTF-16 units).
+        assert_eq!(
+            super::compute_minimal_utf16_edit("😀a!", "😀bc!"),
+            Some((2..3, "bc"))
+        );
+        assert_eq!(
+            super::compute_minimal_utf16_edit("中文ab结束", "中文XYZ结束"),
+            Some((2..4, "XYZ"))
+        );
+
+        // Applying an edit on top of a formatted save preserves prior undo steps cleanly.
+        let orig = "fn main() {}\n";
+        let user_edited = "fn main(){let x=1;}\n";
+        let formatted = "fn main() {\n    let x = 1;\n}\n";
+        let mut tracker = super::EditSavepointTracker::clean(orig.len(), orig.len());
+        assert!(tracker.record_edit()); // user edit -> rev 1
+        tracker.mark_saved(user_edited.len(), user_edited.len()); // auto-save at rev 1
+        assert!(tracker.record_edit()); // Ctrl+S format edit -> rev 2
+        tracker.mark_saved(formatted.len(), formatted.len()); // savepoint at rev 2
+        assert!(!tracker.is_dirty());
+
+        // Undo 1: reverts formatting back to user_edited (dirty vs formatted disk).
+        assert!(super::reconcile_editor_dirty_after_change(
+            &mut tracker,
+            Some(super::EditorHistoryOp::Undo),
+            user_edited.len(),
+            [user_edited].into_iter(),
+            formatted,
+            LineEnding::Lf,
+        ));
+        // Undo 2: reverts user_edited back to orig (prior history still intact!).
+        assert!(super::reconcile_editor_dirty_after_change(
+            &mut tracker,
+            Some(super::EditorHistoryOp::Undo),
+            orig.len(),
+            [orig].into_iter(),
+            formatted,
+            LineEnding::Lf,
+        ));
+        // Redo 1 + Redo 2: restores formatted text and clears dirty.
+        assert!(super::reconcile_editor_dirty_after_change(
+            &mut tracker,
+            Some(super::EditorHistoryOp::Redo),
+            user_edited.len(),
+            [user_edited].into_iter(),
+            formatted,
+            LineEnding::Lf,
+        ));
+        assert!(!super::reconcile_editor_dirty_after_change(
+            &mut tracker,
+            Some(super::EditorHistoryOp::Redo),
+            formatted.len(),
+            [formatted].into_iter(),
+            formatted,
+            LineEnding::Lf,
+        ));
     }
 }
