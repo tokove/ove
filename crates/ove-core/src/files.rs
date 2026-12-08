@@ -268,7 +268,18 @@ fn save_code_file_checked_inner(
 
     // Open WITHOUT `.create(true)` (`O_RDWR` on Unix / `OPEN_EXISTING` on Windows) so a
     // non-force save can NEVER create a new directory entry for an externally deleted file.
-    let mut file = match fs::OpenOptions::new().read(true).write(true).open(path) {
+    // On Windows, restrict sharing to `FILE_SHARE_READ` (disallowing concurrent write, rename,
+    // and delete) so external processes cannot overwrite, delete, or move-and-replace `path`
+    // while we verify and write, while concurrent readers remain unaffected.
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        open_opts.share_mode(FILE_SHARE_READ);
+    }
+    let mut file = match open_opts.open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(SaveCheckOutcome::DiskConflict);
@@ -344,20 +355,37 @@ fn handle_still_linked_at_path(file: &fs::File, path: &Path) -> anyhow::Result<b
 
     #[cfg(windows)]
     {
-        let _ = file;
-        match fs::metadata(path) {
-            Ok(_) => Ok(true),
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+        const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+
+        let Some(fd_id) = windows_file_identity(file)? else {
+            return Ok(false);
+        };
+        let path_file = match fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_ALL)
+            .open(path)
+        {
+            Ok(f) => f,
             Err(err)
                 if matches!(
                     err.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
                 ) =>
             {
-                Ok(false)
+                return Ok(false);
             }
-            Err(err) => Err(err)
-                .with_context(|| format!("failed to stat {} during checked save", path.display())),
-        }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to inspect {} during checked save", path.display())
+                });
+            }
+        };
+        let Some(path_id) = windows_file_identity(&path_file)? else {
+            return Ok(false);
+        };
+        Ok(path_id == fd_id)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -365,6 +393,35 @@ fn handle_still_linked_at_path(file: &fs::File, path: &Path) -> anyhow::Result<b
         let _ = file;
         Ok(path.exists())
     }
+}
+
+#[cfg(windows)]
+fn windows_file_identity(file: &fs::File) -> anyhow::Result<Option<(u32, u32, u32)>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let raw = file.as_raw_handle();
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return Ok(None);
+    }
+    // SAFETY: `raw` is a valid Win32 file handle owned by `file` and `info` is plain C data.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(raw, &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("GetFileInformationByHandle failed during checked save");
+    }
+    if info.nNumberOfLinks == 0 {
+        return Ok(None);
+    }
+    Ok(Some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    )))
 }
 
 /// Strips the Windows extended-length verbatim path prefix (`\\?\` or `\\?\UNC\`)
@@ -754,27 +811,26 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&nested).unwrap(), "v1\n");
 
-        // Race test 1: file is deleted AFTER read+snapshot verification and BEFORE write.
-        // Checked save MUST return DiskConflict and MUST NOT recreate the deleted file.
-        let race_del = dir.join("race_deleted.rs");
-        fs::write(&race_del, "v1\n").unwrap();
-        let race_del_hook = race_del.clone();
-        assert_eq!(
-            save_code_file_checked_inner(&race_del, "v2_editor\n", "v1\n", false, move || {
-                fs::remove_file(&race_del_hook).unwrap();
-            })
-            .unwrap(),
-            SaveCheckOutcome::DiskConflict
-        );
-        assert!(
-            !race_del.exists(),
-            "file deleted between read and write must never be recreated"
-        );
-
-        // Race test 2 (Unix): file is atomically unlinked & replaced by a different inode
-        // between read and write; checked save MUST detect conflict and leave replacement intact.
+        // Race tests (Unix): POSIX allows unlinking or atomically replacing an open file;
+        // checked save MUST detect the inode/link change, return DiskConflict, and never recreate
+        // a deleted file or overwrite a replacement.
         #[cfg(unix)]
         {
+            let race_del = dir.join("race_deleted.rs");
+            fs::write(&race_del, "v1\n").unwrap();
+            let race_del_hook = race_del.clone();
+            assert_eq!(
+                save_code_file_checked_inner(&race_del, "v2_editor\n", "v1\n", false, move || {
+                    fs::remove_file(&race_del_hook).unwrap();
+                })
+                .unwrap(),
+                SaveCheckOutcome::DiskConflict
+            );
+            assert!(
+                !race_del.exists(),
+                "file deleted between read and write must never be recreated"
+            );
+
             let race_rep = dir.join("race_replaced.rs");
             fs::write(&race_rep, "v1\n").unwrap();
             let race_rep_hook = race_rep.clone();
@@ -790,6 +846,75 @@ mod tests {
                 fs::read_to_string(&race_rep).unwrap(),
                 "v_replaced_external\n"
             );
+        }
+
+        // Race tests (Windows):
+        // 1. Checked save opens with `FILE_SHARE_READ` only, blocking mid-save external delete,
+        //    move-and-replace, and concurrent overwrite while still permitting readers.
+        // 2. Even if an open handle did allow rename/delete (e.g., non-locking redirector),
+        //    `handle_still_linked_at_path` compares Win32 `(volume, file_index)` and reports false
+        //    instead of misreporting Saved.
+        #[cfg(windows)]
+        {
+            let race_win = dir.join("race_win_locked.rs");
+            let moved_away = dir.join("race_win_moved.rs");
+            fs::write(&race_win, "v1\n").unwrap();
+            let race_win_hook = race_win.clone();
+            let moved_away_hook = moved_away.clone();
+            assert_eq!(
+                save_code_file_checked_inner(&race_win, "v2_editor\n", "v1\n", false, move || {
+                    assert!(
+                        fs::remove_file(&race_win_hook).is_err(),
+                        "mid-save delete must be blocked by FILE_SHARE_READ"
+                    );
+                    assert!(
+                        fs::rename(&race_win_hook, &moved_away_hook).is_err(),
+                        "mid-save move must be blocked by FILE_SHARE_READ"
+                    );
+                    assert!(
+                        fs::write(&race_win_hook, "v_external\n").is_err(),
+                        "mid-save overwrite must be blocked by FILE_SHARE_READ"
+                    );
+                    assert_eq!(fs::read_to_string(&race_win_hook).unwrap(), "v1\n");
+                })
+                .unwrap(),
+                SaveCheckOutcome::Saved
+            );
+            assert_eq!(fs::read_to_string(&race_win).unwrap(), "v2_editor\n");
+            assert!(!moved_away.exists());
+
+            // Defense-in-depth: verify `handle_still_linked_at_path` detects move+replace on Windows.
+            let rep_win = dir.join("race_win_replaced.rs");
+            let rep_moved = dir.join("race_win_replaced_old.rs");
+            fs::write(&rep_win, "v1\n").unwrap();
+            let old_handle = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&rep_win)
+                .unwrap();
+            assert!(handle_still_linked_at_path(&old_handle, &rep_win).unwrap());
+            fs::rename(&rep_win, &rep_moved).unwrap();
+            fs::write(&rep_win, "v_replaced_external\n").unwrap();
+            assert!(
+                !handle_still_linked_at_path(&old_handle, &rep_win).unwrap(),
+                "handle to moved-away file must NOT match replacement file at original path"
+            );
+            drop(old_handle);
+
+            // Also verify delete-pending handle is detected as unlinked.
+            let del_win = dir.join("race_win_del_pending.rs");
+            fs::write(&del_win, "v1\n").unwrap();
+            let del_handle = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&del_win)
+                .unwrap();
+            fs::remove_file(&del_win).unwrap();
+            assert!(
+                !handle_still_linked_at_path(&del_handle, &del_win).unwrap(),
+                "delete-pending file handle must NOT report as still linked"
+            );
+            drop(del_handle);
         }
 
         let _ = fs::remove_dir_all(&dir);
