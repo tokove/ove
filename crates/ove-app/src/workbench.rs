@@ -20,9 +20,10 @@ use ove_core::{
     TelemetryTracker, WebSearchTarget, WorkspaceLayoutState, WorkspaceWatcher,
     canonicalize_workspace_path, chunks_match_disk_snapshot, create_dir_in_workspace,
     create_file_in_workspace, delete_in_workspace, format_code, format_url_host_and_path,
-    format_web_search_disambiguator, language_from_path, language_has_formatter_candidates,
-    logical_line_end_col_and_indent, parse_file_line_query, read_code_file, rename_in_workspace,
-    resolve_web_search_input, save_code_file_checked, web_search_page_key,
+    format_web_search_disambiguator, is_transient_file_lock_error, language_from_path,
+    language_has_formatter_candidates, logical_line_end_col_and_indent, parse_file_line_query,
+    read_code_file, rename_in_workspace, resolve_web_search_input, save_code_file_checked,
+    web_search_page_key,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -855,25 +856,59 @@ fn remove_pending_changed_path(pending: &mut HashSet<String>, relative_path: &st
 
 /// ~1.0 s idle delay (63 × 16 ms ticks) before auto-saving dirty code buffers, matching VS Code `afterDelay`.
 const AUTO_SAVE_DELAY_TICKS: u64 = 63;
+/// Maximum automatic retries when a file is transiently locked by another process (e.g. Windows
+/// sharing violation while an external tool briefly holds a write handle). Covers ~27s total.
+const AUTO_SAVE_MAX_LOCK_RETRIES: u32 = 20;
+const AUTO_SAVE_WAITING_NOTICE: &str = "Auto-save waiting: file is busy, retrying…";
 
-/// Per-tab debounced auto-save scheduler (VS Code `afterDelay` style).
+/// Per-tab debounced auto-save scheduler (VS Code `afterDelay` style) with bounded backoff retries
+/// for transient OS file locks.
 #[derive(Debug, Default)]
 pub(crate) struct AutoSaveScheduler {
     due_ticks: HashMap<TabId, u64>,
+    retry_counts: HashMap<TabId, u32>,
 }
 
 impl AutoSaveScheduler {
     pub fn schedule(&mut self, tab_id: TabId, now_tick: u64) {
+        self.retry_counts.remove(&tab_id);
         self.due_ticks
             .insert(tab_id, now_tick.saturating_add(AUTO_SAVE_DELAY_TICKS));
     }
 
+    /// Re-schedules auto-save after a transient file lock (such as Windows sharing violation)
+    /// using stepped backoff (250ms, 500ms, 1s, then 2s). Returns `false` once retries expire.
+    pub fn schedule_retry(&mut self, tab_id: TabId, now_tick: u64) -> bool {
+        let attempt = self.retry_counts.get(&tab_id).copied().unwrap_or(0) + 1;
+        if attempt > AUTO_SAVE_MAX_LOCK_RETRIES {
+            self.retry_counts.remove(&tab_id);
+            self.due_ticks.remove(&tab_id);
+            return false;
+        }
+        let delay_ticks = match attempt {
+            1 => 16,      // ~250 ms
+            2 => 32,      // ~500 ms
+            3..=12 => 63, // ~1.0 s
+            _ => 125,     // ~2.0 s
+        };
+        self.retry_counts.insert(tab_id, attempt);
+        self.due_ticks
+            .insert(tab_id, now_tick.saturating_add(delay_ticks));
+        true
+    }
+
+    pub fn retry_count(&self, tab_id: TabId) -> u32 {
+        self.retry_counts.get(&tab_id).copied().unwrap_or(0)
+    }
+
     pub fn cancel(&mut self, tab_id: TabId) {
         self.due_ticks.remove(&tab_id);
+        self.retry_counts.remove(&tab_id);
     }
 
     pub fn clear(&mut self) {
         self.due_ticks.clear();
+        self.retry_counts.clear();
     }
 
     pub fn take_due(&mut self, now_tick: u64) -> Vec<TabId> {
@@ -1727,6 +1762,7 @@ impl OveWorkbench {
             |t| matches!(&t.kind, TabKind::Code(code) if code.dirty && !code.disk_conflict),
         );
         if !should_run {
+            self.auto_save_scheduler.cancel(tab_id);
             return;
         }
         self.save_code_tab_inner(tab_id, false, SaveOrigin::Auto, cx);
@@ -1910,9 +1946,14 @@ impl OveWorkbench {
             return;
         };
 
-        self.auto_save_scheduler.cancel(tab_id);
+        let was_retrying =
+            origin == SaveOrigin::Auto && self.auto_save_scheduler.retry_count(tab_id) > 0;
+        if origin != SaveOrigin::Auto {
+            self.auto_save_scheduler.cancel(tab_id);
+        }
 
         if !force && already_conflicted {
+            self.auto_save_scheduler.cancel(tab_id);
             if origin != SaveOrigin::Auto {
                 self.set_status_notice(
                     "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
@@ -1927,6 +1968,7 @@ impl OveWorkbench {
 
         match save_code_file_checked(&path, &text, &expected_snapshot, force) {
             Ok(SaveCheckOutcome::Saved) => {
+                self.auto_save_scheduler.cancel(tab_id);
                 let detected_eol = LineEnding::detect(&text);
                 let saved_disk_bytes = text.len();
                 let saved_buf_bytes = self
@@ -1955,7 +1997,13 @@ impl OveWorkbench {
                     .invalidate_path(&relative_path);
                 remove_pending_changed_path(&mut self.pending_changed_paths, &relative_path);
                 match origin {
-                    SaveOrigin::Auto => {}
+                    SaveOrigin::Auto => {
+                        if was_retrying
+                            && self.last_status_notice.as_deref() == Some(AUTO_SAVE_WAITING_NOTICE)
+                        {
+                            self.last_status_notice = None;
+                        }
+                    }
                     SaveOrigin::ManualDirect => self.set_status_notice("Saved"),
                     SaveOrigin::ForceOverwrite => self.set_status_notice("Overwrote disk"),
                 }
@@ -1963,6 +2011,7 @@ impl OveWorkbench {
                 self.trigger_git_refresh(cx);
             }
             Ok(SaveCheckOutcome::DiskConflict) => {
+                self.auto_save_scheduler.cancel(tab_id);
                 if let Some(tab) = self.tabs.tab_mut(tab_id)
                     && let TabKind::Code(code) = &mut tab.kind
                 {
@@ -1979,12 +2028,20 @@ impl OveWorkbench {
                 self.trigger_git_refresh(cx);
             }
             Err(err) => {
-                self.set_status_notice(match origin {
-                    SaveOrigin::Auto => format!("Auto-save failed: {err}"),
-                    SaveOrigin::ManualDirect | SaveOrigin::ForceOverwrite => {
-                        format!("Save failed: {err}")
-                    }
-                });
+                if origin == SaveOrigin::Auto
+                    && is_transient_file_lock_error(&err)
+                    && self.auto_save_scheduler.schedule_retry(tab_id, self.current_tick)
+                {
+                    self.set_status_notice(AUTO_SAVE_WAITING_NOTICE);
+                } else {
+                    self.auto_save_scheduler.cancel(tab_id);
+                    self.set_status_notice(match origin {
+                        SaveOrigin::Auto => format!("Auto-save failed: {err}"),
+                        SaveOrigin::ManualDirect | SaveOrigin::ForceOverwrite => {
+                            format!("Save failed: {err}")
+                        }
+                    });
+                }
             }
         }
         cx.notify();
@@ -5953,6 +6010,35 @@ mod web_focus_tests {
         sched.schedule(2, 200);
         sched.cancel(2);
         assert!(sched.take_due(300).is_empty());
+
+        // Transient file-lock retry schedules stepped backoff (16, 32, 63, ..., 125 ticks)
+        // and preserves retry_count across take_due until cancelled, re-edited, or exhausted.
+        assert!(sched.schedule_retry(3, 500));
+        assert_eq!(sched.retry_count(3), 1);
+        assert!(sched.take_due(515).is_empty());
+        assert_eq!(sched.take_due(516), vec![3]);
+        assert_eq!(sched.retry_count(3), 1);
+
+        assert!(sched.schedule_retry(3, 516));
+        assert_eq!(sched.retry_count(3), 2);
+        assert!(sched.take_due(547).is_empty());
+        assert_eq!(sched.take_due(548), vec![3]);
+
+        // Cancel clears retry count so future edits start fresh.
+        sched.cancel(3);
+        assert_eq!(sched.retry_count(3), 0);
+
+        // Exhausting AUTO_SAVE_MAX_LOCK_RETRIES stops retrying and resets state.
+        let mut tick = 1_000;
+        for attempt in 1..=super::AUTO_SAVE_MAX_LOCK_RETRIES {
+            assert!(sched.schedule_retry(4, tick));
+            assert_eq!(sched.retry_count(4), attempt);
+            tick += 200;
+            assert_eq!(sched.take_due(tick), vec![4]);
+        }
+        assert!(!sched.schedule_retry(4, tick));
+        assert_eq!(sched.retry_count(4), 0);
+        assert!(sched.take_due(tick + 500).is_empty());
 
         // Format result guard accepts matching workspace/edit/seq and rejects stale ones.
         assert!(super::should_apply_bg_format_result(1, 1, 5, 5, 10, Some(10)));

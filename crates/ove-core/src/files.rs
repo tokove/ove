@@ -98,6 +98,39 @@ pub enum SaveCheckOutcome {
     DiskConflict,
 }
 
+const WIN32_ERROR_SHARING_VIOLATION: i32 = 32;
+const WIN32_ERROR_LOCK_VIOLATION: i32 = 33;
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_windows_transient_lock_code(code: i32) -> bool {
+    matches!(
+        code,
+        WIN32_ERROR_SHARING_VIOLATION | WIN32_ERROR_LOCK_VIOLATION
+    )
+}
+
+/// Returns `true` when a save failure was caused by another process temporarily locking or
+/// holding a write/delete handle on the target file (e.g. Windows `ERROR_SHARING_VIOLATION`
+/// / `ERROR_LOCK_VIOLATION`), indicating that auto-save should retry after a short backoff.
+pub fn is_transient_file_lock_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let Some(io_err) = cause.downcast_ref::<std::io::Error>() else {
+            return false;
+        };
+        if io_err.kind() == std::io::ErrorKind::WouldBlock {
+            return true;
+        }
+        #[cfg(windows)]
+        if io_err
+            .raw_os_error()
+            .is_some_and(is_windows_transient_lock_code)
+        {
+            return true;
+        }
+        false
+    })
+}
+
 /// One node in the flattened project tree displayed in the `Files` rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
@@ -982,5 +1015,51 @@ mod tests {
         );
         assert_eq!(logical_line_end_col_and_indent(text, 3), (1, String::new()));
         assert_eq!(logical_line_end_col_and_indent("", 0), (0, String::new()));
+    }
+
+    #[test]
+    fn identifies_transient_file_lock_errors_for_auto_save_retry() {
+        assert!(is_windows_transient_lock_code(
+            WIN32_ERROR_SHARING_VIOLATION
+        ));
+        assert!(is_windows_transient_lock_code(WIN32_ERROR_LOCK_VIOLATION));
+        assert!(!is_windows_transient_lock_code(5)); // ERROR_ACCESS_DENIED
+        assert!(!is_windows_transient_lock_code(2)); // ERROR_FILE_NOT_FOUND
+
+        let would_block: anyhow::Result<()> =
+            Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "busy"))
+                .context("failed to open file for checked save");
+        assert!(is_transient_file_lock_error(&would_block.unwrap_err()));
+
+        let denied: anyhow::Result<()> = Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "read-only",
+        ))
+        .context("failed to open file for checked save");
+        assert!(!is_transient_file_lock_error(&denied.unwrap_err()));
+
+        #[cfg(windows)]
+        {
+            let dir = make_temp_dir("checked_save_lock_retry");
+            let file = dir.join("busy.rs");
+            fs::write(&file, "v1\n").unwrap();
+
+            // External writer holding a write handle causes a transient sharing violation.
+            let external_writer = fs::OpenOptions::new().write(true).open(&file).unwrap();
+            let err = save_code_file_checked(&file, "v2\n", "v1\n", false).unwrap_err();
+            assert!(
+                is_transient_file_lock_error(&err),
+                "expected transient sharing violation, got: {err:#}"
+            );
+
+            // Once released, the subsequent checked save succeeds immediately.
+            drop(external_writer);
+            assert_eq!(
+                save_code_file_checked(&file, "v2\n", "v1\n", false).unwrap(),
+                SaveCheckOutcome::Saved
+            );
+            assert_eq!(fs::read_to_string(&file).unwrap(), "v2\n");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
