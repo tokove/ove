@@ -543,23 +543,21 @@ pub(crate) struct BgDiskSyncItem {
 
 /// Single-flight coordinator for off-UI-thread disk reads of externally modified open files.
 ///
-/// Tracks per-path invalidation epochs so an in-flight background read that began before a
-/// local save, reload, or initial file open can never overwrite the freshly saved buffer.
+/// Tracks per-path invalidation epochs using exact `CodeTab::relative_path` keys so
+/// case-only differing paths (e.g. `Foo.rs` and `foo.rs` on case-sensitive filesystems)
+/// never collide, while an in-flight read started before a local save/reload/open cannot
+/// overwrite the freshly saved buffer.
 #[derive(Debug, Default)]
 pub(crate) struct BgDiskSyncState {
     inflight: bool,
     active_gen: u64,
     epoch: u64,
     invalidated_epochs: HashMap<String, u64>,
-    pending: HashMap<String, (String, PathBuf)>,
+    pending: HashMap<String, PathBuf>,
     completed: HashMap<String, BgDiskSyncItem>,
 }
 
 impl BgDiskSyncState {
-    fn path_key(relative_path: &str) -> String {
-        relative_path.to_ascii_lowercase()
-    }
-
     fn next_epoch(&mut self) -> u64 {
         self.epoch = self.epoch.wrapping_add(1);
         self.epoch
@@ -580,14 +578,14 @@ impl BgDiskSyncState {
             self.completed.clear();
         }
         for (rel, path) in targets {
-            self.pending.insert(Self::path_key(&rel), (rel, path));
+            self.pending.insert(rel, path);
         }
         if self.inflight {
             None
         } else {
             self.inflight = true;
             let batch_epoch = self.next_epoch();
-            let batch: Vec<(String, PathBuf)> = self.pending.drain().map(|(_, v)| v).collect();
+            let batch: Vec<(String, PathBuf)> = self.pending.drain().collect();
             Some((self.active_gen, batch_epoch, batch))
         }
     }
@@ -595,11 +593,11 @@ impl BgDiskSyncState {
     /// Invalidates any in-flight, queued, or unconsumed disk sync result for `relative_path`
     /// that started before this authoritative local save / reload / open.
     pub fn invalidate_path(&mut self, relative_path: &str) {
-        let key = Self::path_key(relative_path);
         let inv_epoch = self.next_epoch();
-        self.invalidated_epochs.insert(key.clone(), inv_epoch);
-        self.pending.remove(&key);
-        self.completed.remove(&key);
+        self.invalidated_epochs
+            .insert(relative_path.to_string(), inv_epoch);
+        self.pending.remove(relative_path);
+        self.completed.remove(relative_path);
     }
 
     pub fn finish_batch(
@@ -610,20 +608,19 @@ impl BgDiskSyncState {
     ) -> Option<(u64, u64, Vec<(String, PathBuf)>)> {
         if run_gen == self.active_gen {
             for item in items {
-                let key = Self::path_key(&item.relative_path);
                 if self
                     .invalidated_epochs
-                    .get(&key)
+                    .get(&item.relative_path)
                     .is_some_and(|&inv| inv > batch_epoch)
                 {
                     continue;
                 }
-                self.completed.insert(key, item);
+                self.completed.insert(item.relative_path.clone(), item);
             }
         }
         if !self.pending.is_empty() {
             let next_epoch = self.next_epoch();
-            let batch: Vec<(String, PathBuf)> = self.pending.drain().map(|(_, v)| v).collect();
+            let batch: Vec<(String, PathBuf)> = self.pending.drain().collect();
             Some((self.active_gen, next_epoch, batch))
         } else {
             self.inflight = false;
@@ -657,8 +654,19 @@ pub(crate) fn filter_open_code_tabs_for_changed_paths(
     tabs: &[ove_core::Tab],
     changed_paths: Option<&HashSet<String>>,
 ) -> Vec<(String, PathBuf)> {
-    let lower_set: Option<HashSet<String>> = changed_paths
-        .map(|set| set.iter().map(|p| p.to_ascii_lowercase()).collect());
+    filter_open_code_tabs_for_changed_paths_with_case(tabs, changed_paths, cfg!(windows))
+}
+
+pub(crate) fn filter_open_code_tabs_for_changed_paths_with_case(
+    tabs: &[ove_core::Tab],
+    changed_paths: Option<&HashSet<String>>,
+    case_insensitive: bool,
+) -> Vec<(String, PathBuf)> {
+    let lower_set: Option<HashSet<String>> = if case_insensitive {
+        changed_paths.map(|set| set.iter().map(|p| p.to_ascii_lowercase()).collect())
+    } else {
+        None
+    };
 
     tabs.iter()
         .filter_map(|t| match &t.kind {
@@ -669,13 +677,21 @@ pub(crate) fn filter_open_code_tabs_for_changed_paths(
                         exact.contains(&c.relative_path)
                             || lower.contains(&c.relative_path.to_ascii_lowercase())
                     }
-                    _ => false,
+                    (Some(exact), None) => exact.contains(&c.relative_path),
                 };
                 matches.then(|| (c.relative_path.clone(), c.path.clone()))
             }
             _ => None,
         })
         .collect()
+}
+
+fn remove_pending_changed_path(pending: &mut HashSet<String>, relative_path: &str) {
+    if cfg!(windows) {
+        pending.retain(|p| !p.eq_ignore_ascii_case(relative_path));
+    } else {
+        pending.remove(relative_path);
+    }
 }
 
 pub(crate) fn files_mode_search_intent(query: &str) -> SearchIntent {
@@ -1379,9 +1395,7 @@ impl OveWorkbench {
                 self.bg_disk_sync_state
                     .lock()
                     .invalidate_path(&relative_path);
-                let rel_lower = relative_path.to_ascii_lowercase();
-                self.pending_changed_paths
-                    .retain(|p| p.to_ascii_lowercase() != rel_lower);
+                remove_pending_changed_path(&mut self.pending_changed_paths, &relative_path);
                 self.set_status_notice(if force { "Overwrote disk" } else { "Saved" });
                 self.pending_diff_tabs_refresh = true;
                 self.trigger_git_refresh(cx);
@@ -1763,9 +1777,7 @@ impl OveWorkbench {
                     code.disk_snapshot = content;
                 }
                 self.bg_disk_sync_state.lock().invalidate_path(&rel_path);
-                let rel_lower = rel_path.to_ascii_lowercase();
-                self.pending_changed_paths
-                    .retain(|p| p.to_ascii_lowercase() != rel_lower);
+                remove_pending_changed_path(&mut self.pending_changed_paths, &rel_path);
                 self.set_status_notice(format!("Reloaded {rel_path}"));
             }
             Ok(FileOpenResult::Binary { size_bytes }) => {
@@ -4775,11 +4787,70 @@ mod web_focus_tests {
         let unrelated = HashSet::from(["target/tmp.log".to_string(), "src/other.rs".to_string()]);
         assert!(super::filter_open_code_tabs_for_changed_paths(&tabs, Some(&unrelated)).is_empty());
 
-        // Only the matching open tab is selected (including case-insensitive Windows match).
+        // Case-insensitive matching (Windows watcher casing variance) selects matching open tab.
         let changed = HashSet::from(["SRC/LIB.RS".to_string(), "unopened.rs".to_string()]);
-        let targets = super::filter_open_code_tabs_for_changed_paths(&tabs, Some(&changed));
+        let targets = super::filter_open_code_tabs_for_changed_paths_with_case(
+            &tabs,
+            Some(&changed),
+            true,
+        );
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].0, "src/lib.rs");
+
+        // Case-sensitive filesystems (Linux/WSL) keep Foo.rs and foo.rs completely distinct.
+        let case_tabs = vec![make_code_tab(10, "Foo.rs"), make_code_tab(11, "foo.rs")];
+        let only_upper = HashSet::from(["Foo.rs".to_string()]);
+        let upper_targets = super::filter_open_code_tabs_for_changed_paths_with_case(
+            &case_tabs,
+            Some(&only_upper),
+            false,
+        );
+        assert_eq!(upper_targets.len(), 1);
+        assert_eq!(upper_targets[0].0, "Foo.rs");
+
+        let both_cases = HashSet::from(["Foo.rs".to_string(), "foo.rs".to_string()]);
+        let both_targets = super::filter_open_code_tabs_for_changed_paths_with_case(
+            &case_tabs,
+            Some(&both_cases),
+            false,
+        );
+        assert_eq!(both_targets.len(), 2);
+
+        // BgDiskSyncState preserves both Foo.rs and foo.rs without overwriting either key,
+        // and invalidating foo.rs does not drop Foo.rs.
+        let mut case_sync = super::BgDiskSyncState::default();
+        let (cg1, cep1, mut cbatch) = case_sync
+            .queue_targets(1, both_targets)
+            .expect("spawns worker for both case-distinct paths");
+        cbatch.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(cbatch.len(), 2);
+        assert_eq!(cbatch[0].0, "Foo.rs");
+        assert_eq!(cbatch[1].0, "foo.rs");
+        case_sync.invalidate_path("foo.rs");
+        assert!(
+            case_sync
+                .finish_batch(
+                    cg1,
+                    cep1,
+                    vec![
+                        super::BgDiskSyncItem {
+                            relative_path: "Foo.rs".into(),
+                            content: "upper_v2".into(),
+                            eol: LineEnding::Lf,
+                        },
+                        super::BgDiskSyncItem {
+                            relative_path: "foo.rs".into(),
+                            content: "lower_stale".into(),
+                            eol: LineEnding::Lf,
+                        },
+                    ],
+                )
+                .is_none()
+        );
+        let case_done = case_sync.take_completed(1);
+        assert_eq!(case_done.len(), 1);
+        assert_eq!(case_done[0].relative_path, "Foo.rs");
+        assert_eq!(case_done[0].content, "upper_v2");
 
         // None checks all open code tabs (e.g. branch switch).
         let all = super::filter_open_code_tabs_for_changed_paths(&tabs, None);
@@ -4837,7 +4908,7 @@ mod web_focus_tests {
         let (gen1, ep1, _) = sync
             .queue_targets(1, vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))])
             .expect("spawns worker");
-        sync.invalidate_path("SRC/A.RS"); // User saves V2 (case-insensitive match on Windows)
+        sync.invalidate_path("src/a.rs"); // User saves V2 (matches CodeTab::relative_path)
         assert!(
             sync.finish_batch(
                 gen1,
