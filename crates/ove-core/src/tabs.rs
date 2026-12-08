@@ -426,13 +426,26 @@ impl TabManager {
         relative_path: &str,
         disk_content: &str,
     ) -> Vec<(TabId, DiskSyncAction)> {
+        self.notify_disk_content_where_busy(relative_path, disk_content, |_| false)
+    }
+
+    /// Reconciles an external disk read against open code tabs matching `relative_path`.
+    /// Any tab that is dirty, already conflicted, or reported busy by `is_busy` (e.g. an in-flight
+    /// format job, a pending formatted save awaiting lock retry, or a pending close flush) is
+    /// marked conflicted while preserving its `disk_snapshot` instead of silently reloading.
+    pub fn notify_disk_content_where_busy(
+        &mut self,
+        relative_path: &str,
+        disk_content: &str,
+        is_busy: impl Fn(TabId) -> bool,
+    ) -> Vec<(TabId, DiskSyncAction)> {
         let mut actions = Vec::new();
         for tab in &mut self.tabs {
             if let TabKind::Code(code) = &mut tab.kind
                 && code.relative_path == relative_path
                 && code.disk_snapshot != disk_content
             {
-                if code.dirty || code.disk_conflict {
+                if code.dirty || code.disk_conflict || is_busy(tab.id) {
                     code.disk_conflict = true;
                     actions.push((tab.id, DiskSyncAction::ConflictDirty));
                 } else {
@@ -616,5 +629,39 @@ mod tests {
         assert!(!clean_code.disk_conflict);
         assert_eq!(clean_code.disk_snapshot, "v2\r\nfrom-terminal");
         assert_eq!(clean_code.eol, LineEnding::Crlf);
+    }
+
+    #[test]
+    fn notify_disk_content_where_busy_flags_conflict_and_preserves_snapshot_for_clean_pending_tab()
+    {
+        let mut mgr = TabManager::new();
+        let (pending_fmt_id, _) = mgr.open_code_tab(CodeTab {
+            path: PathBuf::from("fmt.rs"),
+            relative_path: "fmt.rs".into(),
+            language: "rust".into(),
+            eol: LineEnding::Lf,
+            dirty: false,
+            disk_conflict: false,
+            disk_snapshot: "auto_saved_v1".into(),
+        });
+
+        assert_eq!(
+            mgr.notify_disk_content_where_busy("fmt.rs", "external_v2", |id| {
+                id == pending_fmt_id
+            }),
+            vec![(pending_fmt_id, DiskSyncAction::ConflictDirty)]
+        );
+
+        let TabKind::Code(code) = &mgr.tab_mut(pending_fmt_id).unwrap().kind else {
+            panic!("expected code tab");
+        };
+        assert!(
+            code.disk_conflict,
+            "external change while formatted save is pending must raise disk conflict"
+        );
+        assert_eq!(
+            code.disk_snapshot, "auto_saved_v1",
+            "disk_snapshot must remain unchanged so checked saves still detect conflict"
+        );
     }
 }

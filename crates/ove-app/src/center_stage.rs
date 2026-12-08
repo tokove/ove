@@ -18,18 +18,35 @@ pub fn render_center_stage(
     let tabs: Vec<Tab> = wb.tabs.tabs().to_vec();
     let active_id = wb.tabs.active_id();
 
-    let dirty_tab_prompt = wb.pending_close_dirty_tab.and_then(|dirty_id| {
-        tabs.iter()
-            .find(|t| t.id == dirty_id)
-            .map(|t| (dirty_id, t.title.clone()))
-    });
-    let dirty_window_count = if wb.pending_close_window_dirty {
+    let waiting_quit_count = wb.waiting_quit_tab_count();
+    let dirty_window_count = if waiting_quit_count == 0 && wb.pending_close_window_dirty {
         tabs.iter()
             .filter(|t| wb.tab_has_unsaved_changes(t.id))
             .count()
     } else {
         0
     };
+    let waiting_close_tab = if waiting_quit_count == 0 && dirty_window_count == 0 {
+        wb.waiting_close_tab().and_then(|wait_id| {
+            tabs.iter()
+                .find(|t| t.id == wait_id)
+                .map(|t| (wait_id, t.title.clone()))
+        })
+    } else {
+        None
+    };
+    let dirty_tab_prompt =
+        if waiting_quit_count == 0 && dirty_window_count == 0 && waiting_close_tab.is_none() {
+            wb.pending_close_dirty_tab.and_then(|dirty_id| {
+                (!wb.is_waiting_to_close_tab(dirty_id)).then(|| {
+                    tabs.iter()
+                        .find(|t| t.id == dirty_id)
+                        .map(|t| (dirty_id, t.title.clone(), t.is_dirty()))
+                })?
+            })
+        } else {
+            None
+        };
 
     div()
         .id("ove-center-stage")
@@ -47,6 +64,47 @@ pub fn render_center_stage(
             p,
             cx,
         ))
+        .when(waiting_quit_count > 0, |col| {
+            col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .flex_none()
+                    .bg(rgb(0xF8EFE0))
+                    .border_b_1()
+                    .border_color(p.amber)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.text)
+                            .child(format!(
+                                "Waiting to save {waiting_quit_count} file(s) before quitting…"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                conflict_btn("win-wait-discard-quit", "Discard & Quit", p.red, p)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.discard_all_and_quit(window, cx);
+                                    })),
+                            )
+                            .child(
+                                conflict_btn("win-wait-cancel-quit", "Cancel", p.muted, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_dirty_close(cx);
+                                    })),
+                            ),
+                    ),
+            )
+        })
         .when(dirty_window_count > 0, |col| {
             col.child(
                 div()
@@ -95,7 +153,7 @@ pub fn render_center_stage(
                     ),
             )
         })
-        .when_some(dirty_tab_prompt, |col, (dirty_id, title)| {
+        .when_some(waiting_close_tab, |col, (wait_id, title)| {
             col.child(
                 div()
                     .px(px(12.))
@@ -112,7 +170,7 @@ pub fn render_center_stage(
                         div()
                             .text_size(px(12.))
                             .text_color(p.text)
-                            .child(format!("Unsaved changes in {title}.")),
+                            .child(format!("Waiting to save & close {title}…")),
                     )
                     .child(
                         div()
@@ -120,16 +178,88 @@ pub fn render_center_stage(
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                conflict_btn(("tab-save-close", dirty_id), "Save & Close", p.accent2, p)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.confirm_save_and_close_tab(dirty_id, window, cx);
-                                    })),
+                                conflict_btn(
+                                    ("tab-wait-discard-close", wait_id),
+                                    "Discard & Close",
+                                    p.red,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.confirm_discard_and_close_tab(wait_id, window, cx);
+                                    },
+                                )),
                             )
                             .child(
-                                conflict_btn(("tab-discard-close", dirty_id), "Discard", p.red, p)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                conflict_btn(
+                                    ("tab-wait-cancel-close", wait_id),
+                                    "Cancel",
+                                    p.muted,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.cancel_tab_close_intent(wait_id, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+        })
+        .when_some(dirty_tab_prompt, |col, (dirty_id, title, is_buffer_dirty)| {
+            let prompt_msg = if is_buffer_dirty {
+                format!("Unsaved changes in {title}.")
+            } else {
+                format!("Pending save in {title}.")
+            };
+            col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .flex_none()
+                    .bg(rgb(0xF8EFE0))
+                    .border_b_1()
+                    .border_color(p.amber)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.text)
+                            .child(prompt_msg),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                conflict_btn(
+                                    ("tab-save-close", dirty_id),
+                                    "Save & Close",
+                                    p.accent2,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.confirm_save_and_close_tab(dirty_id, window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                conflict_btn(
+                                    ("tab-discard-close", dirty_id),
+                                    "Discard & Close",
+                                    p.red,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         this.confirm_discard_and_close_tab(dirty_id, window, cx);
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
                                 conflict_btn(("tab-cancel-close", dirty_id), "Cancel", p.muted, p)
@@ -493,8 +623,8 @@ fn render_code_view(
                             )
                             .child(
                                 conflict_btn(("conflict-overwrite", tab_id), "Overwrite Disk", p.red, p)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.force_save_code_tab(tab_id, cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.force_save_code_tab(tab_id, window, cx);
                                     })),
                             ),
                     ),

@@ -855,12 +855,199 @@ const AUTO_SAVE_MAX_LOCK_RETRIES: u32 = 20;
 const AUTO_SAVE_WAITING_NOTICE: &str = "Auto-save waiting: file is busy, retrying…";
 const SAVE_WAITING_NOTICE: &str = "Save waiting: file is busy, retrying…";
 
-/// Cached `Ctrl+S` formatted buffer awaiting disk write retry after a transient file lock.
-/// Reused across lock retries while `edit_version` is unchanged so retries only perform disk
-/// verification + write without re-running the external formatter.
+/// Explicit outcome returned by every code-tab save attempt so close and quit flows make
+/// decisions directly from verified disk results instead of inferring from UI flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveAttemptResult {
+    /// Bytes were written to disk, or the current buffer was verified already on disk.
+    Saved,
+    /// Save is waiting on an in-flight formatter or a transient file-lock backoff retry.
+    WaitingRetry,
+    /// Disk file was externally modified, deleted, or replaced; buffer & pending format kept.
+    DiskConflict,
+    /// Write failed permanently or lock retries were exhausted; buffer & pending format kept.
+    Failed,
+}
+
+/// Follow-up tab/window action produced by [`CloseIntentTracker`] once a save attempt settles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostSaveCloseAction {
+    None,
+    CloseTab(TabId),
+    QuitWindow,
+}
+
+/// Tracks deferred "Save & Close" and "Save All & Quit" intents while files are formatting or
+/// waiting for transient OS file locks to clear.
+#[derive(Debug, Default)]
+pub(crate) struct CloseIntentTracker {
+    waiting_close_tabs: HashSet<TabId>,
+    waiting_quit_tabs: Option<HashSet<TabId>>,
+}
+
+impl CloseIntentTracker {
+    pub fn apply_single_tab_save_and_close(
+        &mut self,
+        tab_id: TabId,
+        result: SaveAttemptResult,
+    ) -> PostSaveCloseAction {
+        match result {
+            SaveAttemptResult::Saved => {
+                self.waiting_close_tabs.remove(&tab_id);
+                PostSaveCloseAction::CloseTab(tab_id)
+            }
+            SaveAttemptResult::WaitingRetry => {
+                self.waiting_close_tabs.insert(tab_id);
+                PostSaveCloseAction::None
+            }
+            SaveAttemptResult::DiskConflict | SaveAttemptResult::Failed => {
+                self.waiting_close_tabs.remove(&tab_id);
+                PostSaveCloseAction::None
+            }
+        }
+    }
+
+    pub fn begin_save_all_and_quit(
+        &mut self,
+        outcomes: &[(TabId, SaveAttemptResult)],
+        has_remaining_dirty_tabs: bool,
+    ) -> PostSaveCloseAction {
+        let mut waiting = HashSet::new();
+        let mut any_failed_or_conflicted = false;
+        for &(tab_id, result) in outcomes {
+            match result {
+                SaveAttemptResult::Saved => {
+                    self.waiting_close_tabs.remove(&tab_id);
+                }
+                SaveAttemptResult::WaitingRetry => {
+                    waiting.insert(tab_id);
+                }
+                SaveAttemptResult::DiskConflict | SaveAttemptResult::Failed => {
+                    self.waiting_close_tabs.remove(&tab_id);
+                    any_failed_or_conflicted = true;
+                }
+            }
+        }
+        if any_failed_or_conflicted {
+            self.waiting_quit_tabs = None;
+            return PostSaveCloseAction::None;
+        }
+        if !waiting.is_empty() {
+            self.waiting_quit_tabs = Some(waiting);
+            return PostSaveCloseAction::None;
+        }
+        self.waiting_quit_tabs = None;
+        if has_remaining_dirty_tabs {
+            PostSaveCloseAction::None
+        } else {
+            PostSaveCloseAction::QuitWindow
+        }
+    }
+
+    pub fn on_tab_save_attempt(
+        &mut self,
+        tab_id: TabId,
+        result: SaveAttemptResult,
+        has_remaining_dirty_tabs: bool,
+    ) -> PostSaveCloseAction {
+        if let Some(waiting) = self.waiting_quit_tabs.as_mut() {
+            match result {
+                SaveAttemptResult::Saved => {
+                    waiting.remove(&tab_id);
+                    self.waiting_close_tabs.remove(&tab_id);
+                    if waiting.is_empty() {
+                        self.waiting_quit_tabs = None;
+                        if !has_remaining_dirty_tabs {
+                            self.waiting_close_tabs.clear();
+                            return PostSaveCloseAction::QuitWindow;
+                        }
+                    }
+                    return PostSaveCloseAction::None;
+                }
+                SaveAttemptResult::WaitingRetry => {
+                    return PostSaveCloseAction::None;
+                }
+                SaveAttemptResult::DiskConflict | SaveAttemptResult::Failed => {
+                    self.waiting_quit_tabs = None;
+                    self.waiting_close_tabs.remove(&tab_id);
+                    return PostSaveCloseAction::None;
+                }
+            }
+        }
+
+        match result {
+            SaveAttemptResult::Saved => {
+                if self.waiting_close_tabs.remove(&tab_id) {
+                    PostSaveCloseAction::CloseTab(tab_id)
+                } else {
+                    PostSaveCloseAction::None
+                }
+            }
+            SaveAttemptResult::WaitingRetry => PostSaveCloseAction::None,
+            SaveAttemptResult::DiskConflict | SaveAttemptResult::Failed => {
+                self.waiting_close_tabs.remove(&tab_id);
+                PostSaveCloseAction::None
+            }
+        }
+    }
+
+    /// Revokes close intent for `tab_id` (and aborts any window-wide auto-quit, e.g. when the
+    /// user resumes editing, renames, reloads, or discards a tab during wait).
+    pub fn cancel_for_tab(&mut self, tab_id: TabId) {
+        self.waiting_close_tabs.remove(&tab_id);
+        self.waiting_quit_tabs = None;
+    }
+
+    pub fn cancel_all(&mut self) {
+        self.waiting_close_tabs.clear();
+        self.waiting_quit_tabs = None;
+    }
+
+    pub fn clear(&mut self) {
+        self.cancel_all();
+    }
+
+    pub fn is_waiting_to_close_tab(&self, tab_id: TabId) -> bool {
+        self.waiting_close_tabs.contains(&tab_id)
+    }
+
+    pub fn waiting_close_tab(&self, preferred: Option<TabId>) -> Option<TabId> {
+        if let Some(id) = preferred
+            && self.waiting_close_tabs.contains(&id)
+        {
+            return Some(id);
+        }
+        self.waiting_close_tabs.iter().copied().min()
+    }
+
+    pub fn is_waiting_to_quit(&self) -> bool {
+        self.waiting_quit_tabs.is_some()
+    }
+
+    pub fn waiting_quit_count(&self) -> usize {
+        self.waiting_quit_tabs.as_ref().map_or(0, HashSet::len)
+    }
+
+    pub fn tracks_tab(&self, tab_id: TabId) -> bool {
+        self.waiting_close_tabs.contains(&tab_id)
+            || self
+                .waiting_quit_tabs
+                .as_ref()
+                .is_some_and(|set| set.contains(&tab_id))
+    }
+
+    pub fn has_any_waiting(&self) -> bool {
+        self.waiting_quit_tabs.is_some() || !self.waiting_close_tabs.is_empty()
+    }
+}
+
+/// Cached `Ctrl+S` formatted buffer awaiting disk write retry (or preserved on conflict/failure).
+/// Reused across lock retries while BOTH `edit_version` and `target_path` are unchanged so retries
+/// only perform disk verification + write without re-running the external formatter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingFormattedSave {
     pub edit_version: u64,
+    pub target_path: PathBuf,
     pub candidate_raw: String,
     pub formatted_by: Option<&'static str>,
     pub skipped_formatter: Option<&'static str>,
@@ -885,20 +1072,36 @@ impl AutoSaveScheduler {
             .insert(tab_id, now_tick.saturating_add(AUTO_SAVE_DELAY_TICKS));
     }
 
-    /// Cancels any queued auto-save timer when `Ctrl+S` takes over saving a tab, while leaving
-    /// `pending_formatted` inspectable so `Ctrl+S` can reuse a valid cached formatted result if
-    /// the buffer has not changed.
+    /// Cancels any queued auto-save timer when `Ctrl+S` takes over saving a tab, while preserving
+    /// BOTH `retry_counts` (so lock backoff progress continues) and `pending_formatted` (so `Ctrl+S`
+    /// can reuse a valid cached formatted result when buffer content and target path match).
     pub fn take_over_for_manual_save(&mut self, tab_id: TabId) {
+        self.due_ticks.remove(&tab_id);
+    }
+
+    /// Stops automatic retries (e.g. on disk conflict, permanent write error, or retry exhaustion)
+    /// while PRESERVING any cached `pending_formatted` result so unsaved formatted work is never
+    /// dropped.
+    pub fn stop_retrying(&mut self, tab_id: TabId) {
         self.due_ticks.remove(&tab_id);
         self.retry_counts.remove(&tab_id);
     }
 
+    /// Stops automatic retries while storing/preserving `pending` so the pending formatted result
+    /// remains available after a conflict, write failure, or retry exhaustion.
+    pub fn stop_retrying_with_formatted(&mut self, tab_id: TabId, pending: PendingFormattedSave) {
+        self.due_ticks.remove(&tab_id);
+        self.retry_counts.remove(&tab_id);
+        self.pending_formatted.insert(tab_id, pending);
+    }
+
     /// Re-schedules auto-save after a transient file lock (such as Windows sharing violation)
-    /// using stepped backoff (250ms, 500ms, 1s, then 2s). Returns `false` once retries expire.
+    /// using stepped backoff (250ms, 500ms, 1s, then 2s). Returns `false` once retries expire,
+    /// preserving any cached `pending_formatted` result.
     pub fn schedule_retry(&mut self, tab_id: TabId, now_tick: u64) -> bool {
         let attempt = self.retry_counts.get(&tab_id).copied().unwrap_or(0) + 1;
         if attempt > AUTO_SAVE_MAX_LOCK_RETRIES {
-            self.cancel(tab_id);
+            self.stop_retrying(tab_id);
             return false;
         }
         let delay_ticks = match attempt {
@@ -914,43 +1117,51 @@ impl AutoSaveScheduler {
     }
 
     /// Schedules a lock retry while caching a pre-computed `Ctrl+S` formatted save so retries
-    /// reuse the formatted text without re-invoking the external formatter.
+    /// reuse the formatted text without re-invoking the external formatter. Even if lock retries
+    /// are exhausted (`false`), `pending` is preserved so it is never silently lost.
     pub fn schedule_retry_with_formatted(
         &mut self,
         tab_id: TabId,
         now_tick: u64,
         pending: PendingFormattedSave,
     ) -> bool {
-        if self.schedule_retry(tab_id, now_tick) {
-            self.pending_formatted.insert(tab_id, pending);
-            true
-        } else {
-            false
-        }
+        self.pending_formatted.insert(tab_id, pending);
+        self.schedule_retry(tab_id, now_tick)
     }
 
-    /// Takes a cached formatted save if and only if its `edit_version` matches the tab's current
-    /// buffer version; stale entries are discarded.
+    /// Takes a cached formatted save if and only if BOTH its `edit_version` and `target_path`
+    /// match the tab's current buffer version and file path; stale entries are discarded.
     pub fn take_valid_pending_formatted(
         &mut self,
         tab_id: TabId,
         current_edit_version: u64,
+        current_target_path: &std::path::Path,
     ) -> Option<PendingFormattedSave> {
         let pending = self.pending_formatted.remove(&tab_id)?;
-        if pending.edit_version == current_edit_version {
+        if pending.edit_version == current_edit_version && pending.target_path == current_target_path
+        {
             Some(pending)
         } else {
             None
         }
     }
 
-    /// Returns `true` if `tab_id` has a cached formatted save awaiting retry for its current
-    /// `edit_version` (even when `code.dirty` is `false` because the pre-format buffer was already
-    /// auto-saved).
-    pub fn has_pending_formatted_save(&self, tab_id: TabId, current_edit_version: u64) -> bool {
-        self.pending_formatted
-            .get(&tab_id)
-            .is_some_and(|p| p.edit_version == current_edit_version)
+    /// Returns `true` if `tab_id` has a cached formatted save matching its current `edit_version`
+    /// and `target_path` (even when `code.dirty` is `false` because the pre-format buffer was
+    /// already auto-saved).
+    pub fn has_pending_formatted_save(
+        &self,
+        tab_id: TabId,
+        current_edit_version: u64,
+        current_target_path: &std::path::Path,
+    ) -> bool {
+        self.pending_formatted.get(&tab_id).is_some_and(|p| {
+            p.edit_version == current_edit_version && p.target_path == current_target_path
+        })
+    }
+
+    pub fn has_scheduled_save(&self, tab_id: TabId) -> bool {
+        self.due_ticks.contains_key(&tab_id)
     }
 
     pub fn discard_pending_formatted(&mut self, tab_id: TabId) {
@@ -1001,6 +1212,7 @@ struct BgFormatResult {
     workspace_gen: u64,
     edit_version: u64,
     format_seq: u64,
+    target_path: PathBuf,
     outcome: FormatOutcome,
 }
 
@@ -1011,10 +1223,13 @@ pub(crate) fn should_apply_bg_format_result(
     current_edit_version: u64,
     result_format_seq: u64,
     latest_format_seq: Option<u64>,
+    result_target_path: &std::path::Path,
+    current_target_path: &std::path::Path,
 ) -> bool {
     result_workspace_gen == current_workspace_gen
         && result_edit_version == current_edit_version
         && latest_format_seq == Some(result_format_seq)
+        && result_target_path == current_target_path
 }
 
 pub(crate) fn clamp_cursor_position(pos: Position, text: &str) -> Position {
@@ -1170,6 +1385,7 @@ pub struct OveWorkbench {
     bg_diff_results: Arc<Mutex<Vec<BgDiffResult>>>,
     pub pending_close_dirty_tab: Option<TabId>,
     pub pending_close_window_dirty: bool,
+    close_intents: CloseIntentTracker,
     tab_subscriptions: HashMap<TabId, Subscription>,
 
     // Right integrated terminals
@@ -1383,6 +1599,7 @@ impl OveWorkbench {
             bg_diff_results: Arc::new(Mutex::new(Vec::new())),
             pending_close_dirty_tab: None,
             pending_close_window_dirty: false,
+            close_intents: CloseIntentTracker::default(),
             tab_subscriptions: HashMap::new(),
             layout_state,
             workspace_generation: 0,
@@ -1437,18 +1654,9 @@ impl OveWorkbench {
 
         // 4. Register clean shutdown hook: warn on unsaved files, otherwise persist & tear down.
         let entity_for_close = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             entity_for_close
-                .update(cx, |wb, cx| {
-                    if wb.has_dirty_tabs() && !wb.pending_close_window_dirty {
-                        wb.pending_close_window_dirty = true;
-                        wb.pending_close_dirty_tab = None;
-                        cx.notify();
-                        return false;
-                    }
-                    wb.shutdown_all_and_persist(cx);
-                    true
-                })
+                .update(cx, |wb, cx| wb.request_close_window(window, cx))
                 .unwrap_or(true)
         });
 
@@ -1657,6 +1865,12 @@ impl OveWorkbench {
                     }
                     let ver = this.tab_edit_versions.entry(tab_id).or_insert(0);
                     *ver = ver.wrapping_add(1);
+                    this.latest_format_seq.remove(&tab_id);
+                    this.close_intents.cancel_for_tab(tab_id);
+                    if this.pending_close_dirty_tab == Some(tab_id) {
+                        this.pending_close_dirty_tab = None;
+                    }
+                    this.pending_close_window_dirty = false;
                     if is_dirty {
                         this.auto_save_scheduler.schedule(tab_id, this.current_tick);
                     } else {
@@ -1738,18 +1952,92 @@ impl OveWorkbench {
         cx.notify();
     }
 
-    pub fn save_code_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        self.save_code_tab_inner(tab_id, false, SaveOrigin::ManualDirect, cx);
+    fn code_tab_path(&self, tab_id: TabId) -> Option<PathBuf> {
+        self.tabs.tabs().iter().find_map(|t| match &t.kind {
+            TabKind::Code(code) if t.id == tab_id => Some(code.path.clone()),
+            _ => None,
+        })
     }
 
-    pub fn force_save_code_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        self.save_code_tab_inner(tab_id, true, SaveOrigin::ForceOverwrite, cx);
+    /// Consumes a completed save attempt against any active close/quit intent.
+    /// Returns `true` if the window was closed as a result.
+    fn apply_post_save_close_action(
+        &mut self,
+        tab_id: TabId,
+        result: SaveAttemptResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let was_waiting_quit = self.close_intents.is_waiting_to_quit();
+        let was_waiting_close_tab = self.close_intents.is_waiting_to_close_tab(tab_id);
+        let action = self
+            .close_intents
+            .on_tab_save_attempt(tab_id, result, self.has_dirty_tabs());
+        match action {
+            PostSaveCloseAction::CloseTab(id) => {
+                self.pending_close_dirty_tab = None;
+                self.close_tab(id, window, cx);
+                false
+            }
+            PostSaveCloseAction::QuitWindow => {
+                self.pending_close_window_dirty = false;
+                self.pending_close_dirty_tab = None;
+                self.shutdown_all_and_persist(cx);
+                window.remove_window();
+                true
+            }
+            PostSaveCloseAction::None => {
+                if matches!(
+                    result,
+                    SaveAttemptResult::DiskConflict | SaveAttemptResult::Failed
+                ) {
+                    if self.pending_close_dirty_tab == Some(tab_id) {
+                        self.pending_close_dirty_tab = None;
+                    }
+                    if was_waiting_quit || self.pending_close_window_dirty {
+                        self.pending_close_window_dirty = false;
+                        self.activate_tab(tab_id, window, cx);
+                    } else if was_waiting_close_tab {
+                        self.activate_tab(tab_id, window, cx);
+                    }
+                }
+                false
+            }
+        }
     }
 
-    /// VS Code style `Ctrl+S`: takes over any pending auto-save task for the tab, formats with an
-    /// available formatter (or reuses an already-computed formatted result if the buffer hasn't
-    /// changed), and writes to disk. If disk write hits a transient OS file lock, retries with
-    /// stepped backoff until the handle is released (or stops immediately on disk conflict).
+    pub fn save_code_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let res = self.flush_tab_for_close(tab_id, window, cx);
+        if !self.apply_post_save_close_action(tab_id, res, window, cx) {
+            cx.notify();
+        }
+    }
+
+    pub fn force_save_code_tab(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.latest_format_seq.remove(&tab_id);
+        let current_edit_ver = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
+        let res = if let Some(path) = self.code_tab_path(tab_id)
+            && let Some(pending) = self
+                .auto_save_scheduler
+                .take_valid_pending_formatted(tab_id, current_edit_ver, &path)
+        {
+            self.commit_formatted_save(tab_id, pending, true, SaveOrigin::ForceOverwrite, window, cx)
+        } else {
+            self.save_code_tab_inner(tab_id, true, SaveOrigin::ForceOverwrite, cx)
+        };
+        if !self.apply_post_save_close_action(tab_id, res, window, cx) {
+            cx.notify();
+        }
+    }
+
+    /// VS Code style `Ctrl+S`: takes over any pending auto-save task for the tab (preserving
+    /// lock-retry progress), formats with an available formatter (or reuses an already-computed
+    /// formatted result when content and target path match), and writes to disk.
     pub fn format_and_save_code_tab(
         &mut self,
         tab_id: TabId,
@@ -1777,9 +2065,15 @@ impl OveWorkbench {
         self.auto_save_scheduler.take_over_for_manual_save(tab_id);
 
         if already_conflicted {
-            self.auto_save_scheduler.cancel(tab_id);
+            self.auto_save_scheduler.stop_retrying(tab_id);
             self.set_status_notice(
                 "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
+            );
+            let _ = self.apply_post_save_close_action(
+                tab_id,
+                SaveAttemptResult::DiskConflict,
+                window,
+                cx,
             );
             cx.notify();
             return;
@@ -1788,12 +2082,19 @@ impl OveWorkbench {
         let edit_version = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
         if let Some(cached) = self
             .auto_save_scheduler
-            .take_valid_pending_formatted(tab_id, edit_version)
+            .take_valid_pending_formatted(tab_id, edit_version, &path)
         {
             if cached.skipped_formatter.is_none() {
                 self.latest_format_seq.remove(&tab_id);
-                if self.commit_formatted_save(tab_id, cached, SaveOrigin::ManualDirect, window, cx)
-                {
+                let res = self.commit_formatted_save(
+                    tab_id,
+                    cached,
+                    false,
+                    SaveOrigin::ManualDirect,
+                    window,
+                    cx,
+                );
+                if !self.apply_post_save_close_action(tab_id, res, window, cx) {
                     cx.notify();
                 }
                 return;
@@ -1801,7 +2102,9 @@ impl OveWorkbench {
         }
 
         if !language_has_formatter_candidates(&language) {
-            self.save_code_tab_inner(tab_id, false, SaveOrigin::ManualDirect, cx);
+            self.latest_format_seq.remove(&tab_id);
+            let res = self.save_code_tab_inner(tab_id, false, SaveOrigin::ManualDirect, cx);
+            let _ = self.apply_post_save_close_action(tab_id, res, window, cx);
             return;
         }
 
@@ -1813,6 +2116,7 @@ impl OveWorkbench {
         let workspace_root = self.workspace_root.clone();
         let workspace_gen = self.workspace_generation;
         let results_slot = self.bg_format_results.clone();
+        let target_path = path.clone();
 
         let spawn_res = std::thread::Builder::new()
             .name("ove-format".to_string())
@@ -1823,12 +2127,16 @@ impl OveWorkbench {
                     workspace_gen,
                     edit_version,
                     format_seq,
+                    target_path,
                     outcome,
                 });
             });
         if spawn_res.is_err() {
             self.latest_format_seq.remove(&tab_id);
-            self.save_code_tab_inner(tab_id, false, SaveOrigin::ManualDirect, cx);
+            let res = self.save_code_tab_inner(tab_id, false, SaveOrigin::ManualDirect, cx);
+            let _ = self.apply_post_save_close_action(tab_id, res, window, cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -1844,37 +2152,74 @@ impl OveWorkbench {
         }
     }
 
-    fn auto_save_code_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+    /// Runs a scheduled ~1s auto-save or lock-backoff retry. Returns `true` if the window closed.
+    fn auto_save_code_tab(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let current_edit_ver = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
-        if let Some(pending) = self
-            .auto_save_scheduler
-            .take_valid_pending_formatted(tab_id, current_edit_ver)
+        if let Some(path) = self.code_tab_path(tab_id)
+            && let Some(pending) = self
+                .auto_save_scheduler
+                .take_valid_pending_formatted(tab_id, current_edit_ver, &path)
         {
-            let _ = self.commit_formatted_save(tab_id, pending, SaveOrigin::Auto, window, cx);
-            return;
+            let res = self.commit_formatted_save(
+                tab_id,
+                pending,
+                false,
+                SaveOrigin::Auto,
+                window,
+                cx,
+            );
+            return self.apply_post_save_close_action(tab_id, res, window, cx);
         }
 
-        let should_run = self.tabs.tabs().iter().find(|t| t.id == tab_id).is_some_and(
-            |t| matches!(&t.kind, TabKind::Code(code) if code.dirty && !code.disk_conflict),
-        );
+        let tab_state = self.tabs.tabs().iter().find_map(|t| match &t.kind {
+            TabKind::Code(code) if t.id == tab_id => Some((code.dirty, code.disk_conflict)),
+            _ => None,
+        });
+        let Some((is_dirty, is_conflicted)) = tab_state else {
+            self.auto_save_scheduler.cancel(tab_id);
+            return false;
+        };
+        if is_conflicted {
+            self.auto_save_scheduler.stop_retrying(tab_id);
+            return self.apply_post_save_close_action(
+                tab_id,
+                SaveAttemptResult::DiskConflict,
+                window,
+                cx,
+            );
+        }
+        let should_run = is_dirty
+            || self.auto_save_scheduler.retry_count(tab_id) > 0
+            || self.close_intents.tracks_tab(tab_id);
         if !should_run {
             self.auto_save_scheduler.cancel(tab_id);
-            return;
+            return false;
         }
-        self.save_code_tab_inner(tab_id, false, SaveOrigin::Auto, cx);
+        let res = self.save_code_tab_inner(tab_id, false, SaveOrigin::Auto, cx);
+        self.apply_post_save_close_action(tab_id, res, window, cx)
     }
 
+    /// Applies a finished off-thread format job if still current.
+    /// Returns `(ui_changed, window_closed)`.
     fn finish_format_and_save_code_tab(
         &mut self,
         result: BgFormatResult,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> (bool, bool) {
         let current_edit_ver = self
             .tab_edit_versions
             .get(&result.tab_id)
             .copied()
             .unwrap_or(0);
+        let Some(current_path) = self.code_tab_path(result.tab_id) else {
+            return (false, false);
+        };
         if !should_apply_bg_format_result(
             result.workspace_gen,
             self.workspace_generation,
@@ -1882,14 +2227,16 @@ impl OveWorkbench {
             current_edit_ver,
             result.format_seq,
             self.latest_format_seq.get(&result.tab_id).copied(),
+            &result.target_path,
+            &current_path,
         ) {
-            return false;
+            return (false, false);
         }
         self.latest_format_seq.remove(&result.tab_id);
 
         let tab_id = result.tab_id;
         let Some(editor) = self.code_editors.get(&tab_id).cloned() else {
-            return false;
+            return (false, false);
         };
         let current_raw = editor.read(cx).value().to_string();
         let (candidate_raw, formatted_by, skipped_formatter) = match result.outcome {
@@ -1902,30 +2249,41 @@ impl OveWorkbench {
 
         let pending = PendingFormattedSave {
             edit_version: current_edit_ver,
+            target_path: current_path,
             candidate_raw,
             formatted_by,
             skipped_formatter,
         };
-        self.commit_formatted_save(tab_id, pending, SaveOrigin::ManualDirect, window, cx)
+        let res = self.commit_formatted_save(
+            tab_id,
+            pending,
+            false,
+            SaveOrigin::ManualDirect,
+            window,
+            cx,
+        );
+        let window_closed = self.apply_post_save_close_action(tab_id, res, window, cx);
+        (true, window_closed)
     }
 
     fn commit_formatted_save(
         &mut self,
         tab_id: TabId,
         pending: PendingFormattedSave,
+        force: bool,
         origin: SaveOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> SaveAttemptResult {
         let current_edit_ver = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
         if pending.edit_version != current_edit_ver {
             self.auto_save_scheduler.discard_pending_formatted(tab_id);
-            return false;
+            return SaveAttemptResult::Failed;
         }
 
         let Some(editor) = self.code_editors.get(&tab_id).cloned() else {
             self.auto_save_scheduler.cancel(tab_id);
-            return false;
+            return SaveAttemptResult::Failed;
         };
         let meta = match self.tabs.tab_mut(tab_id) {
             Some(tab) => match &tab.kind {
@@ -1934,28 +2292,31 @@ impl OveWorkbench {
                     code.path.clone(),
                     code.eol,
                     code.disk_snapshot.clone(),
-                    code.dirty,
                     code.disk_conflict,
                 )),
                 _ => None,
             },
             None => None,
         };
-        let Some((relative_path, path, eol, expected_snapshot, is_dirty, already_conflicted)) =
-            meta
-        else {
+        let Some((relative_path, path, eol, expected_snapshot, already_conflicted)) = meta else {
             self.auto_save_scheduler.cancel(tab_id);
-            return false;
+            return SaveAttemptResult::Failed;
         };
 
-        if already_conflicted {
-            self.auto_save_scheduler.cancel(tab_id);
-            if origin != SaveOrigin::Auto {
+        if pending.target_path != path {
+            self.auto_save_scheduler.discard_pending_formatted(tab_id);
+            return SaveAttemptResult::Failed;
+        }
+
+        if !force && already_conflicted {
+            self.auto_save_scheduler
+                .stop_retrying_with_formatted(tab_id, pending);
+            if origin != SaveOrigin::Auto || self.close_intents.tracks_tab(tab_id) {
                 self.set_status_notice(
                     "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
                 );
             }
-            return true;
+            return SaveAttemptResult::DiskConflict;
         }
 
         let current_raw = editor.read(cx).value().to_string();
@@ -1963,7 +2324,7 @@ impl OveWorkbench {
         // Check & write disk BEFORE mutating the editor buffer so a disk conflict or transient
         // lock never alters or discards the user's edited content.
         let final_text = eol.apply(&pending.candidate_raw);
-        match save_code_file_checked(&path, &final_text, &expected_snapshot, false) {
+        match save_code_file_checked(&path, &final_text, &expected_snapshot, force) {
             Ok(SaveCheckOutcome::Saved) => {
                 self.auto_save_scheduler.cancel(tab_id);
                 let detected_eol = LineEnding::detect(&final_text);
@@ -2021,7 +2382,9 @@ impl OveWorkbench {
                     .lock()
                     .invalidate_path(&relative_path);
                 remove_pending_changed_path(&mut self.pending_changed_paths, &relative_path);
-                if let Some(fmt) = pending.formatted_by {
+                if origin == SaveOrigin::ForceOverwrite {
+                    self.set_status_notice("Overwrote disk");
+                } else if let Some(fmt) = pending.formatted_by {
                     self.set_status_notice(format!("Formatted & saved ({fmt})"));
                 } else if let Some(fmt) = pending.skipped_formatter {
                     self.set_status_notice(format!("Saved ({fmt} skipped)"));
@@ -2036,9 +2399,11 @@ impl OveWorkbench {
                     self.pending_close_window_dirty = false;
                 }
                 self.trigger_git_refresh(cx);
+                SaveAttemptResult::Saved
             }
             Ok(SaveCheckOutcome::DiskConflict) => {
-                self.auto_save_scheduler.cancel(tab_id);
+                self.auto_save_scheduler
+                    .stop_retrying_with_formatted(tab_id, pending);
                 if let Some(tab) = self.tabs.tab_mut(tab_id)
                     && let TabKind::Code(code) = &mut tab.kind
                 {
@@ -2053,35 +2418,48 @@ impl OveWorkbench {
                     }
                 });
                 self.trigger_git_refresh(cx);
+                SaveAttemptResult::DiskConflict
             }
             Err(err) => {
-                let has_unsaved_payload = is_dirty || pending.formatted_by.is_some();
-                if has_unsaved_payload
-                    && is_transient_file_lock_error(&err)
-                    && self.auto_save_scheduler.schedule_retry_with_formatted(
+                let should_retry_lock = !force
+                    && matches!(origin, SaveOrigin::Auto | SaveOrigin::ManualDirect)
+                    && is_transient_file_lock_error(&err);
+                if should_retry_lock {
+                    if self.auto_save_scheduler.schedule_retry_with_formatted(
                         tab_id,
                         self.current_tick,
                         pending,
-                    )
-                {
-                    self.set_status_notice(match origin {
-                        SaveOrigin::Auto => AUTO_SAVE_WAITING_NOTICE,
-                        SaveOrigin::ManualDirect | SaveOrigin::ForceOverwrite => {
-                            SAVE_WAITING_NOTICE
-                        }
-                    });
+                    ) {
+                        self.set_status_notice(match origin {
+                            SaveOrigin::Auto => AUTO_SAVE_WAITING_NOTICE,
+                            SaveOrigin::ManualDirect | SaveOrigin::ForceOverwrite => {
+                                SAVE_WAITING_NOTICE
+                            }
+                        });
+                        SaveAttemptResult::WaitingRetry
+                    } else {
+                        // `schedule_retry_with_formatted` preserved `pending` when retries expired.
+                        self.set_status_notice(match origin {
+                            SaveOrigin::Auto => format!("Auto-save failed: {err}"),
+                            SaveOrigin::ManualDirect | SaveOrigin::ForceOverwrite => {
+                                format!("Save failed: {err}")
+                            }
+                        });
+                        SaveAttemptResult::Failed
+                    }
                 } else {
-                    self.auto_save_scheduler.cancel(tab_id);
+                    self.auto_save_scheduler
+                        .stop_retrying_with_formatted(tab_id, pending);
                     self.set_status_notice(match origin {
                         SaveOrigin::Auto => format!("Auto-save failed: {err}"),
                         SaveOrigin::ManualDirect | SaveOrigin::ForceOverwrite => {
                             format!("Save failed: {err}")
                         }
                     });
+                    SaveAttemptResult::Failed
                 }
             }
         }
-        true
     }
 
     fn save_code_tab_inner(
@@ -2090,9 +2468,9 @@ impl OveWorkbench {
         force: bool,
         origin: SaveOrigin,
         cx: &mut Context<Self>,
-    ) {
+    ) -> SaveAttemptResult {
         let Some(editor) = self.code_editors.get(&tab_id) else {
-            return;
+            return SaveAttemptResult::Failed;
         };
         let raw_text = editor.read(cx).value().to_string();
         let meta = match self.tabs.tab_mut(tab_id) {
@@ -2113,30 +2491,29 @@ impl OveWorkbench {
         let Some((relative_path, path, eol, expected_snapshot, is_dirty, already_conflicted)) =
             meta
         else {
-            return;
+            return SaveAttemptResult::Failed;
         };
 
-        let was_retrying =
-            origin == SaveOrigin::Auto && self.auto_save_scheduler.retry_count(tab_id) > 0;
+        let was_retrying = self.auto_save_scheduler.retry_count(tab_id) > 0;
         if origin != SaveOrigin::Auto {
-            self.auto_save_scheduler.cancel(tab_id);
+            self.auto_save_scheduler.take_over_for_manual_save(tab_id);
         }
 
         if !force && already_conflicted {
-            self.auto_save_scheduler.cancel(tab_id);
-            if origin != SaveOrigin::Auto {
+            self.auto_save_scheduler.stop_retrying(tab_id);
+            if origin != SaveOrigin::Auto || self.close_intents.tracks_tab(tab_id) {
                 self.set_status_notice(
                     "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
                 );
                 cx.notify();
             }
-            return;
+            return SaveAttemptResult::DiskConflict;
         }
 
         // Preserve the file's original line-ending style (e.g. CRLF on Windows workspaces).
         let text = eol.apply(&raw_text);
 
-        match save_code_file_checked(&path, &text, &expected_snapshot, force) {
+        let result = match save_code_file_checked(&path, &text, &expected_snapshot, force) {
             Ok(SaveCheckOutcome::Saved) => {
                 self.auto_save_scheduler.cancel(tab_id);
                 let detected_eol = LineEnding::detect(&text);
@@ -2188,9 +2565,10 @@ impl OveWorkbench {
                     self.pending_close_window_dirty = false;
                 }
                 self.trigger_git_refresh(cx);
+                SaveAttemptResult::Saved
             }
             Ok(SaveCheckOutcome::DiskConflict) => {
-                self.auto_save_scheduler.cancel(tab_id);
+                self.auto_save_scheduler.stop_retrying(tab_id);
                 if let Some(tab) = self.tabs.tab_mut(tab_id)
                     && let TabKind::Code(code) = &mut tab.kind
                 {
@@ -2205,12 +2583,17 @@ impl OveWorkbench {
                     }
                 });
                 self.trigger_git_refresh(cx);
+                SaveAttemptResult::DiskConflict
             }
             Err(err) => {
-                if !force
+                let should_retry_lock = !force
                     && matches!(origin, SaveOrigin::Auto | SaveOrigin::ManualDirect)
-                    && is_dirty
-                    && is_transient_file_lock_error(&err)
+                    && (is_dirty
+                        || origin == SaveOrigin::ManualDirect
+                        || was_retrying
+                        || self.close_intents.tracks_tab(tab_id))
+                    && is_transient_file_lock_error(&err);
+                if should_retry_lock
                     && self
                         .auto_save_scheduler
                         .schedule_retry(tab_id, self.current_tick)
@@ -2221,18 +2604,21 @@ impl OveWorkbench {
                             SAVE_WAITING_NOTICE
                         }
                     });
+                    SaveAttemptResult::WaitingRetry
                 } else {
-                    self.auto_save_scheduler.cancel(tab_id);
+                    self.auto_save_scheduler.stop_retrying(tab_id);
                     self.set_status_notice(match origin {
                         SaveOrigin::Auto => format!("Auto-save failed: {err}"),
                         SaveOrigin::ManualDirect | SaveOrigin::ForceOverwrite => {
                             format!("Save failed: {err}")
                         }
                     });
+                    SaveAttemptResult::Failed
                 }
             }
-        }
+        };
         cx.notify();
+        result
     }
 
     pub fn open_web_tab(
@@ -2583,6 +2969,10 @@ impl OveWorkbench {
                 let ver = self.tab_edit_versions.entry(tab_id).or_insert(0);
                 *ver = ver.wrapping_add(1);
                 self.latest_format_seq.remove(&tab_id);
+                self.close_intents.cancel_for_tab(tab_id);
+                if self.pending_close_dirty_tab == Some(tab_id) {
+                    self.pending_close_dirty_tab = None;
+                }
                 self.pending_editor_history_op.remove(&tab_id);
                 self.code_savepoints
                     .entry(tab_id)
@@ -2690,21 +3080,22 @@ impl OveWorkbench {
         cx.notify();
     }
 
-    /// Returns `true` when `tab_id` has unsaved buffer edits OR a queued formatted save awaiting
-    /// disk retry after a transient file lock.
+    /// Returns `true` when `tab_id` has unsaved buffer edits, an in-flight format job, a cached
+    /// formatted save (awaiting retry or preserved after conflict/failure), or a scheduled save.
     pub fn tab_has_unsaved_changes(&self, tab_id: TabId) -> bool {
-        let buffer_dirty = self
-            .tabs
-            .tabs()
-            .iter()
-            .find(|t| t.id == tab_id)
-            .is_some_and(|t| t.is_dirty());
-        if buffer_dirty {
+        let Some(tab) = self.tabs.tabs().iter().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        let TabKind::Code(code) = &tab.kind else {
+            return false;
+        };
+        if code.dirty || code.disk_conflict || self.latest_format_seq.contains_key(&tab_id) {
             return true;
         }
         let current_edit_ver = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
         self.auto_save_scheduler
-            .has_pending_formatted_save(tab_id, current_edit_ver)
+            .has_pending_formatted_save(tab_id, current_edit_ver, &code.path)
+            || self.auto_save_scheduler.has_scheduled_save(tab_id)
     }
 
     pub fn has_dirty_tabs(&self) -> bool {
@@ -2714,7 +3105,26 @@ impl OveWorkbench {
             .any(|t| self.tab_has_unsaved_changes(t.id))
     }
 
+    pub fn waiting_quit_tab_count(&self) -> usize {
+        self.close_intents.waiting_quit_count()
+    }
+
+    pub fn waiting_close_tab(&self) -> Option<TabId> {
+        self.close_intents.waiting_close_tab(self.tabs.active_id())
+    }
+
+    pub fn is_waiting_to_close_tab(&self, tab_id: TabId) -> bool {
+        self.close_intents.is_waiting_to_close_tab(tab_id)
+    }
+
     pub fn request_close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_intents.is_waiting_to_close_tab(id) {
+            self.pending_close_dirty_tab = None;
+            self.pending_close_window_dirty = false;
+            self.activate_tab(id, window, cx);
+            cx.notify();
+            return;
+        }
         if self.tab_has_unsaved_changes(id) {
             self.pending_close_dirty_tab = Some(id);
             self.pending_close_window_dirty = false;
@@ -2725,15 +3135,25 @@ impl OveWorkbench {
         self.close_tab(id, window, cx);
     }
 
-    fn flush_tab_for_close(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+    fn flush_tab_for_close(
+        &mut self,
+        id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SaveAttemptResult {
+        if self.latest_format_seq.contains_key(&id) {
+            self.set_status_notice("Waiting for formatter to finish before closing…");
+            return SaveAttemptResult::WaitingRetry;
+        }
         let current_edit_ver = self.tab_edit_versions.get(&id).copied().unwrap_or(0);
-        if let Some(pending) = self
-            .auto_save_scheduler
-            .take_valid_pending_formatted(id, current_edit_ver)
+        if let Some(path) = self.code_tab_path(id)
+            && let Some(pending) = self
+                .auto_save_scheduler
+                .take_valid_pending_formatted(id, current_edit_ver, &path)
         {
-            let _ = self.commit_formatted_save(id, pending, SaveOrigin::ManualDirect, window, cx);
+            self.commit_formatted_save(id, pending, false, SaveOrigin::ManualDirect, window, cx)
         } else {
-            self.save_code_tab(id, cx);
+            self.save_code_tab_inner(id, false, SaveOrigin::ManualDirect, cx)
         }
     }
 
@@ -2743,12 +3163,21 @@ impl OveWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.flush_tab_for_close(id, window, cx);
-        if !self.tab_has_unsaved_changes(id) {
-            self.pending_close_dirty_tab = None;
-            self.close_tab(id, window, cx);
-        } else {
-            cx.notify();
+        let res = self.flush_tab_for_close(id, window, cx);
+        let action = self.close_intents.apply_single_tab_save_and_close(id, res);
+        self.pending_close_dirty_tab = None;
+        match action {
+            PostSaveCloseAction::CloseTab(tab_id) => {
+                self.close_tab(tab_id, window, cx);
+            }
+            PostSaveCloseAction::QuitWindow => {
+                self.pending_close_window_dirty = false;
+                self.shutdown_all_and_persist(cx);
+                window.remove_window();
+            }
+            PostSaveCloseAction::None => {
+                cx.notify();
+            }
         }
     }
 
@@ -2759,13 +3188,40 @@ impl OveWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.pending_close_dirty_tab = None;
+        self.close_intents.cancel_for_tab(id);
+        self.latest_format_seq.remove(&id);
+        self.auto_save_scheduler.cancel(id);
         self.close_tab(id, window, cx);
+    }
+
+    pub fn cancel_tab_close_intent(&mut self, id: TabId, cx: &mut Context<Self>) {
+        if self.pending_close_dirty_tab == Some(id) {
+            self.pending_close_dirty_tab = None;
+        }
+        self.close_intents.cancel_for_tab(id);
+        cx.notify();
     }
 
     pub fn cancel_dirty_close(&mut self, cx: &mut Context<Self>) {
         self.pending_close_dirty_tab = None;
         self.pending_close_window_dirty = false;
+        self.close_intents.cancel_all();
         cx.notify();
+    }
+
+    fn request_close_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.close_intents.is_waiting_to_quit() {
+            cx.notify();
+            return false;
+        }
+        if self.has_dirty_tabs() {
+            self.pending_close_window_dirty = true;
+            self.pending_close_dirty_tab = None;
+            cx.notify();
+            return false;
+        }
+        self.shutdown_all_and_persist(cx);
+        true
     }
 
     pub fn save_all_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2776,20 +3232,48 @@ impl OveWorkbench {
             .filter(|t| self.tab_has_unsaved_changes(t.id))
             .map(|t| t.id)
             .collect();
+        let mut outcomes = Vec::with_capacity(dirty_ids.len());
+        let mut first_problem: Option<(TabId, Option<String>)> = None;
         for id in dirty_ids {
-            self.flush_tab_for_close(id, window, cx);
+            let res = self.flush_tab_for_close(id, window, cx);
+            if matches!(
+                res,
+                SaveAttemptResult::DiskConflict | SaveAttemptResult::Failed
+            ) && first_problem.is_none()
+            {
+                first_problem = Some((id, self.last_status_notice.clone()));
+            }
+            outcomes.push((id, res));
         }
-        if !self.has_dirty_tabs() {
-            self.pending_close_window_dirty = false;
-            self.shutdown_all_and_persist(cx);
-            window.remove_window();
-        } else {
-            cx.notify();
+        let action = self
+            .close_intents
+            .begin_save_all_and_quit(&outcomes, self.has_dirty_tabs());
+        self.pending_close_window_dirty = false;
+        self.pending_close_dirty_tab = None;
+        match action {
+            PostSaveCloseAction::QuitWindow => {
+                self.shutdown_all_and_persist(cx);
+                window.remove_window();
+            }
+            PostSaveCloseAction::CloseTab(_) | PostSaveCloseAction::None => {
+                if let Some((problem_tab_id, problem_notice)) = first_problem {
+                    if let Some(notice) = problem_notice {
+                        self.set_status_notice(notice);
+                    }
+                    self.activate_tab(problem_tab_id, window, cx);
+                }
+                cx.notify();
+            }
         }
     }
 
     pub fn discard_all_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_close_window_dirty = false;
+        self.pending_close_dirty_tab = None;
+        self.close_intents.clear();
+        self.latest_format_seq.clear();
+        self.auto_save_scheduler.clear();
+        self.bg_format_results.lock().clear();
         self.shutdown_all_and_persist(cx);
         window.remove_window();
     }
@@ -2829,6 +3313,7 @@ impl OveWorkbench {
         self.auto_save_scheduler.cancel(id);
         self.tab_edit_versions.remove(&id);
         self.latest_format_seq.remove(&id);
+        self.close_intents.cancel_for_tab(id);
         self.diff_contents.remove(&id);
         self.diff_loading.remove(&id);
         self.diff_scheduler.cancel_tab(id);
@@ -2990,6 +3475,7 @@ impl OveWorkbench {
         self.tab_subscriptions.clear();
         self.pending_close_dirty_tab = None;
         self.pending_close_window_dirty = false;
+        self.close_intents.clear();
         self.web_url_inputs.clear();
         self.web_url_pending_sync.clear();
         self.web_zoom_toasts.clear();
@@ -3323,10 +3809,12 @@ impl OveWorkbench {
                         expand_ancestors(&mut self.collapsed_dirs, &new_rel);
                         self.selected_tree_path = Some(new_rel.clone());
                         self.rebuild_visible_tree_rows();
-                        // Update any open CodeTab referencing the renamed file or folder prefix.
+                        // Update any open CodeTab referencing the renamed file or folder prefix,
+                        // and invalidate any in-flight/cached formatting bound to the old path.
                         let prefix = format!("{target}/");
                         let ids: Vec<TabId> = self.tabs.tabs().iter().map(|t| t.id).collect();
                         for id in ids {
+                            let mut renamed_tab: Option<(bool, bool)> = None;
                             if let Some(tab) = self.tabs.tab_mut(id)
                                 && let TabKind::Code(code) = &mut tab.kind
                             {
@@ -3346,6 +3834,19 @@ impl OveWorkbench {
                                         .unwrap_or(&next_rel)
                                         .to_string();
                                     code.relative_path = next_rel;
+                                    renamed_tab = Some((code.dirty, code.disk_conflict));
+                                }
+                            }
+                            if let Some((is_dirty, is_conflicted)) = renamed_tab {
+                                self.latest_format_seq.remove(&id);
+                                self.close_intents.cancel_for_tab(id);
+                                if self.pending_close_dirty_tab == Some(id) {
+                                    self.pending_close_dirty_tab = None;
+                                }
+                                if is_dirty && !is_conflicted {
+                                    self.auto_save_scheduler.schedule(id, self.current_tick);
+                                } else {
+                                    self.auto_save_scheduler.cancel(id);
                                 }
                             }
                         }
@@ -4078,9 +4579,28 @@ impl OveWorkbench {
             .lock()
             .take_completed(self.workspace_generation);
         for item in disk_items {
-            let actions = self
+            let busy_tabs: HashSet<TabId> = self
                 .tabs
-                .notify_disk_content(&item.relative_path, &item.content);
+                .tabs()
+                .iter()
+                .filter_map(|t| match &t.kind {
+                    TabKind::Code(code) => {
+                        let ver = self.tab_edit_versions.get(&t.id).copied().unwrap_or(0);
+                        let busy = self.latest_format_seq.contains_key(&t.id)
+                            || self
+                                .auto_save_scheduler
+                                .has_pending_formatted_save(t.id, ver, &code.path)
+                            || self.close_intents.tracks_tab(t.id);
+                        busy.then_some(t.id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let actions = self.tabs.notify_disk_content_where_busy(
+                &item.relative_path,
+                &item.content,
+                |id| busy_tabs.contains(&id),
+            );
             for (tab_id, action) in actions {
                 match action {
                     DiskSyncAction::ReloadClean => {
@@ -4111,11 +4631,19 @@ impl OveWorkbench {
                         any_dirty = true;
                     }
                     DiskSyncAction::ConflictDirty => {
-                        self.auto_save_scheduler.cancel(tab_id);
+                        self.auto_save_scheduler.stop_retrying(tab_id);
                         self.set_status_notice(format!(
                             "External change in {} (unsaved buffer kept)",
                             item.relative_path
                         ));
+                        if self.apply_post_save_close_action(
+                            tab_id,
+                            SaveAttemptResult::DiskConflict,
+                            window,
+                            cx,
+                        ) {
+                            return;
+                        }
                         any_dirty = true;
                     }
                 }
@@ -4128,7 +4656,11 @@ impl OveWorkbench {
             std::mem::take(&mut *guard)
         };
         for res in format_results {
-            if self.finish_format_and_save_code_tab(res, window, cx) {
+            let (changed, window_closed) = self.finish_format_and_save_code_tab(res, window, cx);
+            if window_closed {
+                return;
+            }
+            if changed {
                 any_dirty = true;
             }
         }
@@ -4136,7 +4668,9 @@ impl OveWorkbench {
         // 3e. Fire debounced ~1s idle auto-saves and lock-backoff retries (including Ctrl+S retries).
         let due_auto_saves = self.auto_save_scheduler.take_due(tick_count);
         for tab_id in due_auto_saves {
-            self.auto_save_code_tab(tab_id, window, cx);
+            if self.auto_save_code_tab(tab_id, window, cx) {
+                return;
+            }
             any_dirty = true;
         }
 
@@ -4332,7 +4866,10 @@ impl OveWorkbench {
                 cx.stop_propagation();
                 return;
             }
-            if self.pending_close_dirty_tab.is_some() || self.pending_close_window_dirty {
+            if self.pending_close_dirty_tab.is_some()
+                || self.pending_close_window_dirty
+                || self.close_intents.has_any_waiting()
+            {
                 self.cancel_dirty_close(cx);
                 cx.stop_propagation();
                 return;
@@ -4598,14 +5135,9 @@ impl OveWorkbench {
                     .justify_center()
                     .hover(move |s| s.bg(p.close_red))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if this.has_dirty_tabs() && !this.pending_close_window_dirty {
-                            this.pending_close_window_dirty = true;
-                            this.pending_close_dirty_tab = None;
-                            cx.notify();
-                            return;
+                        if this.request_close_window(window, cx) {
+                            window.remove_window();
                         }
-                        this.shutdown_all_and_persist(cx);
-                        window.remove_window();
                     }))
                     .child(
                         svg()
@@ -6247,67 +6779,127 @@ mod web_focus_tests {
 
         // Ctrl+S takeover + cached formatted-save retry lifecycle:
         // 1) Auto-save is already retrying on a locked file.
+        let path_a = PathBuf::from("/repo/src/lib.rs");
+        let path_renamed = PathBuf::from("/repo/src/renamed.rs");
         assert!(sched.schedule_retry(5, 2_000));
         assert!(sched.schedule_retry(5, 2_016));
         assert_eq!(sched.retry_count(5), 2);
 
-        // 2) Ctrl+S takes over, formats edit_version 7, hits file lock, and queues retry with the
-        //    cached formatted text.
+        // 2) Ctrl+S takes over: cancels queued timer while PRESERVING retry_count progress,
+        //    then caches formatted text for (edit_version, target_path) on continued lock.
         sched.take_over_for_manual_save(5);
-        assert_eq!(sched.retry_count(5), 0);
+        assert_eq!(
+            sched.retry_count(5),
+            2,
+            "Ctrl+S takeover must preserve lock retry progress"
+        );
+        assert!(!sched.has_scheduled_save(5));
         assert!(sched.take_due(3_000).is_empty());
 
         let formatted = super::PendingFormattedSave {
             edit_version: 7,
+            target_path: path_a.clone(),
             candidate_raw: "fn main() {}\n".to_string(),
             formatted_by: Some("rustfmt"),
             skipped_formatter: None,
         };
         assert!(sched.schedule_retry_with_formatted(5, 2_050, formatted.clone()));
-        assert_eq!(sched.take_due(2_066), vec![5]);
-        // Retry reuses the cached formatted save when edit_version is unchanged (no re-formatting).
         assert_eq!(
-            sched.take_valid_pending_formatted(5, 7),
+            sched.retry_count(5),
+            3,
+            "retry after Ctrl+S takeover continues from prior attempt count"
+        );
+        // Attempt 3 uses 63-tick (~1s) backoff: 2050 + 63 = 2113.
+        assert!(sched.take_due(2_112).is_empty());
+        assert_eq!(sched.take_due(2_113), vec![5]);
+        // Retry reuses the cached formatted save when BOTH edit_version and target_path match.
+        assert_eq!(
+            sched.take_valid_pending_formatted(5, 7, &path_a),
             Some(formatted.clone())
         );
 
-        // 3) If still locked on retry #1, re-storing caches it for retry #2; if the user edits
-        //    meanwhile (`schedule`), the old formatted result is discarded and fresh auto-save is queued.
-        assert!(sched.schedule_retry_with_formatted(5, 2_066, formatted.clone()));
-        sched.schedule(5, 2_070);
+        // 3) If still locked on retry, re-storing caches it; if the user edits meanwhile
+        //    (`schedule`), the old formatted result is discarded and fresh auto-save is queued.
+        assert!(sched.schedule_retry_with_formatted(5, 2_113, formatted.clone()));
+        sched.schedule(5, 2_120);
         assert_eq!(sched.retry_count(5), 0);
-        assert_eq!(sched.take_valid_pending_formatted(5, 7), None);
-        assert_eq!(sched.take_valid_pending_formatted(5, 8), None);
-        assert!(sched.take_due(2_132).is_empty());
-        assert_eq!(sched.take_due(2_133), vec![5]);
+        assert_eq!(sched.take_valid_pending_formatted(5, 7, &path_a), None);
+        assert_eq!(sched.take_valid_pending_formatted(5, 8, &path_a), None);
+        assert!(sched.take_due(2_182).is_empty());
+        assert_eq!(sched.take_due(2_183), vec![5]);
 
         // 4) Pending formatted save marks the tab as having unsaved work for close guards
-        //    even when `code.dirty` is false, and stale edit_version or cancel clears it.
+        //    even when `code.dirty` is false, is invalidated on edit OR target_path rename,
+        //    and is PRESERVED on `stop_retrying` / retry exhaustion (cleared only on `cancel`).
         assert!(sched.schedule_retry_with_formatted(6, 2_200, formatted.clone()));
-        assert!(sched.has_pending_formatted_save(6, 7));
-        assert!(!sched.has_pending_formatted_save(6, 8));
-        assert_eq!(sched.take_valid_pending_formatted(6, 8), None);
-        assert!(!sched.has_pending_formatted_save(6, 7));
+        assert!(sched.has_pending_formatted_save(6, 7, &path_a));
+        assert!(!sched.has_pending_formatted_save(6, 8, &path_a));
+        assert!(
+            !sched.has_pending_formatted_save(6, 7, &path_renamed),
+            "renaming target path must invalidate cached formatted result"
+        );
+        assert_eq!(sched.take_valid_pending_formatted(6, 7, &path_renamed), None);
+        assert!(!sched.has_pending_formatted_save(6, 7, &path_a));
+
+        // Stopping retries (e.g. DiskConflict or write failure) preserves pending_formatted.
+        sched.stop_retrying_with_formatted(6, formatted.clone());
+        assert!(!sched.has_scheduled_save(6));
+        assert_eq!(sched.retry_count(6), 0);
+        assert!(
+            sched.has_pending_formatted_save(6, 7, &path_a),
+            "disk conflict / failure must preserve pending formatted result"
+        );
+
+        // Exhausting lock retries stops retrying while STILL preserving pending_formatted.
+        let mut ex_tick = 4_000;
+        for _ in 1..=super::AUTO_SAVE_MAX_LOCK_RETRIES {
+            assert!(sched.schedule_retry_with_formatted(7, ex_tick, formatted.clone()));
+            ex_tick += 200;
+            assert_eq!(sched.take_due(ex_tick), vec![7]);
+        }
+        assert!(!sched.schedule_retry_with_formatted(7, ex_tick, formatted.clone()));
+        assert_eq!(sched.retry_count(7), 0);
+        assert!(!sched.has_scheduled_save(7));
+        assert!(
+            sched.has_pending_formatted_save(7, 7, &path_a),
+            "retry exhaustion must preserve pending formatted result"
+        );
+        sched.cancel(7);
+        assert!(!sched.has_pending_formatted_save(7, 7, &path_a));
+
+        // Explicit cancel (e.g. Saved or Discard & Close) clears everything.
         assert!(sched.schedule_retry_with_formatted(6, 2_210, formatted));
-        assert!(sched.has_pending_formatted_save(6, 7));
+        assert!(sched.has_pending_formatted_save(6, 7, &path_a));
         sched.cancel(6);
-        assert!(!sched.has_pending_formatted_save(6, 7));
-        assert_eq!(sched.take_valid_pending_formatted(6, 7), None);
+        assert!(!sched.has_pending_formatted_save(6, 7, &path_a));
+        assert_eq!(sched.take_valid_pending_formatted(6, 7, &path_a), None);
         assert!(sched.take_due(3_000).is_empty());
 
-        // Format result guard accepts matching workspace/edit/seq and rejects stale ones.
-        assert!(super::should_apply_bg_format_result(1, 1, 5, 5, 10, Some(10)));
+        // Format result guard accepts matching workspace/edit/seq/path and rejects stale ones.
+        assert!(super::should_apply_bg_format_result(
+            1, 1, 5, 5, 10, Some(10), &path_a, &path_a
+        ));
         assert!(
-            !super::should_apply_bg_format_result(1, 2, 5, 5, 10, Some(10)),
+            !super::should_apply_bg_format_result(1, 2, 5, 5, 10, Some(10), &path_a, &path_a),
             "stale workspace generation"
         );
         assert!(
-            !super::should_apply_bg_format_result(1, 1, 5, 6, 10, Some(10)),
+            !super::should_apply_bg_format_result(1, 1, 5, 6, 10, Some(10), &path_a, &path_a),
             "user typed after Ctrl+S"
         );
         assert!(
-            !super::should_apply_bg_format_result(1, 1, 5, 5, 10, Some(11)),
+            !super::should_apply_bg_format_result(1, 1, 5, 5, 10, Some(11), &path_a, &path_a),
             "superseded by newer Ctrl+S"
+        );
+        assert!(
+            !super::should_apply_bg_format_result(1, 1, 5, 5, 10, None, &path_a, &path_a),
+            "invalidated by Discard & Close or edit"
+        );
+        assert!(
+            !super::should_apply_bg_format_result(
+                1, 1, 5, 5, 10, Some(10), &path_a, &path_renamed
+            ),
+            "file renamed while formatter was running"
         );
 
         // Cursor clamping stays safely within shortened formatted text.
@@ -6391,5 +6983,195 @@ mod web_focus_tests {
             formatted,
             LineEnding::Lf,
         ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn save_and_close_intent_tracker_covers_lock_retry_conflict_cancel_edit_and_quit_failure() {
+        use super::{CloseIntentTracker, PostSaveCloseAction, SaveAttemptResult};
+
+        let mut intents = CloseIntentTracker::default();
+
+        // Direct success on Save & Close immediately closes the tab.
+        assert_eq!(
+            intents.apply_single_tab_save_and_close(1, SaveAttemptResult::Saved),
+            PostSaveCloseAction::CloseTab(1)
+        );
+        assert!(!intents.is_waiting_to_close_tab(1));
+
+        // Scenario 1: File locked -> Save & Close stays open in WaitingRetry -> unlock Saved auto-closes.
+        assert_eq!(
+            intents.apply_single_tab_save_and_close(2, SaveAttemptResult::WaitingRetry),
+            PostSaveCloseAction::None
+        );
+        assert!(intents.is_waiting_to_close_tab(2));
+        assert!(intents.tracks_tab(2));
+        assert_eq!(intents.waiting_close_tab(Some(2)), Some(2));
+        assert_eq!(
+            intents.on_tab_save_attempt(2, SaveAttemptResult::WaitingRetry, true),
+            PostSaveCloseAction::None
+        );
+        assert!(intents.is_waiting_to_close_tab(2));
+        assert_eq!(
+            intents.on_tab_save_attempt(2, SaveAttemptResult::Saved, false),
+            PostSaveCloseAction::CloseTab(2)
+        );
+        assert!(!intents.is_waiting_to_close_tab(2));
+        assert!(!intents.has_any_waiting());
+
+        // Scenario 2a: Immediate DiskConflict on Save & Close keeps tab open and never registers auto-close.
+        assert_eq!(
+            intents.apply_single_tab_save_and_close(3, SaveAttemptResult::DiskConflict),
+            PostSaveCloseAction::None
+        );
+        assert!(!intents.is_waiting_to_close_tab(3));
+        assert_eq!(
+            intents.on_tab_save_attempt(3, SaveAttemptResult::Saved, false),
+            PostSaveCloseAction::None
+        );
+
+        // Scenario 2b: Waiting tab encounters DiskConflict or Failed upon unlock -> keeps tab open
+        // and cancels auto-close so a subsequent manual Overwrite does not auto-close.
+        assert_eq!(
+            intents.apply_single_tab_save_and_close(4, SaveAttemptResult::WaitingRetry),
+            PostSaveCloseAction::None
+        );
+        assert_eq!(
+            intents.on_tab_save_attempt(4, SaveAttemptResult::DiskConflict, true),
+            PostSaveCloseAction::None
+        );
+        assert!(!intents.is_waiting_to_close_tab(4));
+        assert_eq!(
+            intents.on_tab_save_attempt(4, SaveAttemptResult::Saved, false),
+            PostSaveCloseAction::None
+        );
+
+        // Scenario 2c: Retry exhaustion / permanent write failure cancels auto-close too.
+        assert_eq!(
+            intents.apply_single_tab_save_and_close(5, SaveAttemptResult::WaitingRetry),
+            PostSaveCloseAction::None
+        );
+        assert_eq!(
+            intents.on_tab_save_attempt(5, SaveAttemptResult::Failed, true),
+            PostSaveCloseAction::None
+        );
+        assert!(!intents.is_waiting_to_close_tab(5));
+
+        // Scenario 3a: Clicking Cancel during wait revokes close intent while save can still succeed.
+        assert_eq!(
+            intents.apply_single_tab_save_and_close(6, SaveAttemptResult::WaitingRetry),
+            PostSaveCloseAction::None
+        );
+        intents.cancel_all();
+        assert!(!intents.is_waiting_to_close_tab(6));
+        assert_eq!(
+            intents.on_tab_save_attempt(6, SaveAttemptResult::Saved, false),
+            PostSaveCloseAction::None
+        );
+
+        // Scenario 3b: Continued editing during wait revokes tab close (and any quit) intent.
+        assert_eq!(
+            intents.apply_single_tab_save_and_close(7, SaveAttemptResult::WaitingRetry),
+            PostSaveCloseAction::None
+        );
+        intents.cancel_for_tab(7);
+        assert!(!intents.is_waiting_to_close_tab(7));
+        assert_eq!(
+            intents.on_tab_save_attempt(7, SaveAttemptResult::Saved, false),
+            PostSaveCloseAction::None
+        );
+
+        // Scenario 4a: Save All & Quit with multiple files where one fails or conflicts keeps window open.
+        assert_eq!(
+            intents.begin_save_all_and_quit(
+                &[(10, SaveAttemptResult::Saved), (11, SaveAttemptResult::Failed)],
+                true,
+            ),
+            PostSaveCloseAction::None
+        );
+        assert!(!intents.is_waiting_to_quit());
+
+        assert_eq!(
+            intents.begin_save_all_and_quit(
+                &[
+                    (10, SaveAttemptResult::Saved),
+                    (11, SaveAttemptResult::WaitingRetry),
+                    (12, SaveAttemptResult::DiskConflict),
+                ],
+                true,
+            ),
+            PostSaveCloseAction::None
+        );
+        assert!(!intents.is_waiting_to_quit());
+
+        // Scenario 4b: Save All & Quit where two files wait, first succeeds, second fails -> window stays open.
+        assert_eq!(
+            intents.begin_save_all_and_quit(
+                &[
+                    (20, SaveAttemptResult::WaitingRetry),
+                    (21, SaveAttemptResult::WaitingRetry),
+                ],
+                true,
+            ),
+            PostSaveCloseAction::None
+        );
+        assert!(intents.is_waiting_to_quit());
+        assert_eq!(intents.waiting_quit_count(), 2);
+        assert_eq!(
+            intents.on_tab_save_attempt(20, SaveAttemptResult::Saved, true),
+            PostSaveCloseAction::None
+        );
+        assert_eq!(intents.waiting_quit_count(), 1);
+        assert_eq!(
+            intents.on_tab_save_attempt(21, SaveAttemptResult::Failed, true),
+            PostSaveCloseAction::None
+        );
+        assert!(!intents.is_waiting_to_quit());
+        assert_eq!(intents.waiting_quit_count(), 0);
+
+        // Scenario 4c: Save All & Quit where all waiting files confirm Saved -> quits only once all succeed.
+        assert_eq!(
+            intents.begin_save_all_and_quit(
+                &[
+                    (30, SaveAttemptResult::Saved),
+                    (31, SaveAttemptResult::WaitingRetry),
+                    (32, SaveAttemptResult::WaitingRetry),
+                ],
+                true,
+            ),
+            PostSaveCloseAction::None
+        );
+        assert_eq!(intents.waiting_quit_count(), 2);
+        assert_eq!(
+            intents.on_tab_save_attempt(31, SaveAttemptResult::Saved, true),
+            PostSaveCloseAction::None
+        );
+        assert_eq!(intents.waiting_quit_count(), 1);
+        assert_eq!(
+            intents.on_tab_save_attempt(32, SaveAttemptResult::Saved, false),
+            PostSaveCloseAction::QuitWindow
+        );
+        assert!(!intents.is_waiting_to_quit());
+
+        // Scenario 4d: Editing any tab while waiting to quit cancels auto-quit.
+        assert_eq!(
+            intents.begin_save_all_and_quit(&[(40, SaveAttemptResult::WaitingRetry)], true),
+            PostSaveCloseAction::None
+        );
+        intents.cancel_for_tab(40);
+        assert!(!intents.is_waiting_to_quit());
+        assert_eq!(
+            intents.on_tab_save_attempt(40, SaveAttemptResult::Saved, false),
+            PostSaveCloseAction::None
+        );
+
+        // Scenario 4e: Immediate all-Saved quits ONLY when no other dirty tabs remain.
+        assert_eq!(
+            intents.begin_save_all_and_quit(&[(50, SaveAttemptResult::Saved)], true),
+            PostSaveCloseAction::None
+        );
+        assert_eq!(
+            intents.begin_save_all_and_quit(&[(50, SaveAttemptResult::Saved)], false),
+            PostSaveCloseAction::QuitWindow
+        );
     }
 }
