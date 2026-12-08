@@ -336,11 +336,17 @@ fn find_executable_in_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
     }
 }
 
-fn configure_command(bin_path: &Path, args: &[String], cwd: &Path) -> Command {
+fn configure_command(
+    bin_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    #[cfg_attr(not(windows), allow(unused_variables))] spawn_suspended: bool,
+) -> Command {
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
         let is_batch = bin_path
             .extension()
             .and_then(OsStr::to_str)
@@ -352,7 +358,12 @@ fn configure_command(bin_path: &Path, args: &[String], cwd: &Path) -> Command {
         } else {
             Command::new(bin_path)
         };
-        c.creation_flags(CREATE_NO_WINDOW);
+        let flags = if spawn_suspended {
+            CREATE_NO_WINDOW | CREATE_SUSPENDED
+        } else {
+            CREATE_NO_WINDOW
+        };
+        c.creation_flags(flags);
         c
     };
 
@@ -381,47 +392,226 @@ fn configure_command(bin_path: &Path, args: &[String], cwd: &Path) -> Command {
     cmd
 }
 
-fn terminate_process_tree(child: &mut Child, child_pid: u32) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &child_pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        let _ = child.kill();
-        let _ = child.try_wait();
+#[cfg(windows)]
+struct WindowsFormatterJob {
+    job: windows_sys::Win32::Foundation::HANDLE,
+    assigned: bool,
+}
+
+#[cfg(windows)]
+impl WindowsFormatterJob {
+    fn create() -> Option<Self> {
+        use std::ptr;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // SAFETY: Standard Win32 Job Object creation with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+        unsafe {
+            let job = CreateJobObjectW(ptr::null(), ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self {
+                job,
+                assigned: false,
+            })
+        }
     }
 
-    #[cfg(unix)]
-    {
-        unsafe extern "C" {
-            #[link_name = "kill"]
-            fn posix_kill(pid: i32, sig: i32) -> i32;
+    fn assign(&mut self, child: &Child) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        let raw = child.as_raw_handle();
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return false;
         }
-        const SIGKILL: i32 = 9;
-        let _ = child.kill();
-        // Signal the isolated process group (`-pgid`, guaranteed <= -2) so grandchildren
-        // that inherited stdout/stderr pipes are terminated even if the wrapper exited.
-        if let Ok(pid) = i32::try_from(child_pid)
-            && pid > 1
-        {
+        // SAFETY: `self.job` is an owned Win32 Job Object and `raw` is the spawned child handle.
+        let ok = unsafe { AssignProcessToJobObject(self.job, raw) } != 0;
+        self.assigned = ok;
+        ok
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if self.assigned && !self.job.is_null() {
+            // SAFETY: Terminates the formatter and every descendant process still inside the Job
+            // Object—even if the initial wrapper process already exited.
             unsafe {
-                posix_kill(-pid, SIGKILL);
+                let _ = TerminateJobObject(self.job, 1);
             }
         }
-        let _ = child.try_wait();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsFormatterJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        if !self.job.is_null() && self.job != INVALID_HANDLE_VALUE {
+            // SAFETY: Closing a Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+            // terminates any remaining descendant processes and releases the handle.
+            unsafe {
+                CloseHandle(self.job);
+            }
+            self.job = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn resume_process_threads(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    // SAFETY: Standard Win32 ToolHelp thread enumeration + ResumeThread on our own suspended child.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut resumed_any = false;
+        if Thread32First(snapshot, &mut entry) != 0 {
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !thread.is_null() && thread != INVALID_HANDLE_VALUE {
+                        let prev = ResumeThread(thread);
+                        CloseHandle(thread);
+                        if prev != u32::MAX {
+                            resumed_any = true;
+                        }
+                    }
+                }
+                entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                if Thread32Next(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+        resumed_any
+    }
+}
+
+struct ProcessTreeGuard {
+    child_pid: u32,
+    #[cfg(windows)]
+    job: Option<WindowsFormatterJob>,
+}
+
+impl ProcessTreeGuard {
+    fn prepare() -> Self {
+        Self {
+            child_pid: 0,
+            #[cfg(windows)]
+            job: WindowsFormatterJob::create(),
+        }
     }
 
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = child_pid;
-        let _ = child.kill();
-        let _ = child.try_wait();
+    fn should_spawn_suspended(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.job.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Records the child PID, assigns the child to its Job Object on Windows, and resumes the
+    /// suspended primary thread if `was_suspended` is `true`. Returns `false` only if resuming a
+    /// suspended Windows process failed so the caller can terminate and respawn unsuspended.
+    fn attach_and_resume(
+        &mut self,
+        child: &Child,
+        #[cfg_attr(not(windows), allow(unused_variables))] was_suspended: bool,
+    ) -> bool {
+        self.child_pid = child.id();
+        #[cfg(windows)]
+        {
+            if let Some(job) = self.job.as_mut() {
+                job.assign(child);
+            }
+            if was_suspended {
+                return resume_process_threads(self.child_pid);
+            }
+        }
+        true
+    }
+
+    fn terminate(&self, child: &mut Child) {
+        #[cfg(windows)]
+        {
+            if let Some(job) = self.job.as_ref()
+                && job.assigned
+            {
+                job.terminate();
+            } else {
+                // Fallback when nested Job Object assignment is unavailable.
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &self.child_pid.to_string(), "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.try_wait();
+        }
+
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                #[link_name = "kill"]
+                fn posix_kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            let _ = child.kill();
+            // Signal the isolated process group (`-pgid`, guaranteed <= -2) so grandchildren
+            // that inherited stdout/stderr pipes are terminated even if the wrapper exited.
+            if let Ok(pid) = i32::try_from(self.child_pid)
+                && pid > 1
+            {
+                unsafe {
+                    posix_kill(-pid, SIGKILL);
+                }
+            }
+            let _ = child.try_wait();
+        }
+
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = self.child_pid;
+            let _ = child.kill();
+            let _ = child.try_wait();
+        }
     }
 }
 
@@ -443,8 +633,9 @@ fn run_formatter_process_with_timeout(
     content: &str,
     timeout: Duration,
 ) -> FormatOutcome {
-    let mut cmd = configure_command(bin_path, args, cwd);
-    let mut child = match cmd.spawn() {
+    let mut tree_guard = ProcessTreeGuard::prepare();
+    let spawn_suspended = tree_guard.should_spawn_suspended();
+    let mut child = match configure_command(bin_path, args, cwd, spawn_suspended).spawn() {
         Ok(c) => c,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return FormatOutcome::Unavailable;
@@ -456,7 +647,25 @@ fn run_formatter_process_with_timeout(
             };
         }
     };
-    let child_pid = child.id();
+    if !tree_guard.attach_and_resume(&child, spawn_suspended) {
+        // Rare Windows fallback (e.g., ToolHelp snapshot restricted): kill the still-suspended
+        // process cleanly and respawn normally without CREATE_SUSPENDED.
+        tree_guard.terminate(&mut child);
+        tree_guard = ProcessTreeGuard::prepare();
+        child = match configure_command(bin_path, args, cwd, false).spawn() {
+            Ok(c) => c,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return FormatOutcome::Unavailable;
+            }
+            Err(err) => {
+                return FormatOutcome::Failed {
+                    formatter: formatter_name,
+                    reason: err.to_string(),
+                };
+            }
+        };
+        let _ = tree_guard.attach_and_resume(&child, false);
+    }
 
     // Pipe stdin, stdout, and stderr concurrently so large buffers never deadlock.
     // Reader threads report over bounded channels so we NEVER block indefinitely in `.join()`
@@ -495,7 +704,7 @@ fn run_formatter_process_with_timeout(
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    terminate_process_tree(&mut child, child_pid);
+                    tree_guard.terminate(&mut child);
                     return FormatOutcome::Failed {
                         formatter: formatter_name,
                         reason: "Formatter timed out".to_string(),
@@ -518,14 +727,14 @@ fn run_formatter_process_with_timeout(
     };
 
     let Ok(stdout_bytes) = recv_until_deadline(stdout_rx) else {
-        terminate_process_tree(&mut child, child_pid);
+        tree_guard.terminate(&mut child);
         return FormatOutcome::Failed {
             formatter: formatter_name,
             reason: "Formatter timed out".to_string(),
         };
     };
     let Ok(stderr_bytes) = recv_until_deadline(stderr_rx) else {
-        terminate_process_tree(&mut child, child_pid);
+        tree_guard.terminate(&mut child);
         return FormatOutcome::Failed {
             formatter: formatter_name,
             reason: "Formatter timed out".to_string(),
@@ -535,6 +744,7 @@ fn run_formatter_process_with_timeout(
     let status = match status {
         Ok(s) => s,
         Err(reason) => {
+            tree_guard.terminate(&mut child);
             return FormatOutcome::Failed {
                 formatter: formatter_name,
                 reason,
@@ -665,11 +875,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Wrapper exits 0 immediately while a background grandchild still holds stdout/stderr open for 5s.
+        // Wrapper exits 0 immediately while a background grandchild still holds stdout/stderr open for 10s.
         let wrapper = dir.join("leaky-wrapper.sh");
+        let pid_file = dir.join("grandchild.pid");
         std::fs::write(
             &wrapper,
-            "#!/bin/sh\necho 'fn main() {}'\nsleep 5 &\nexit 0\n",
+            format!(
+                "#!/bin/sh\necho 'fn main() {{}}'\nsleep 10 &\necho $! > \"{}\"\nexit 0\n",
+                pid_file.display()
+            ),
         )
         .unwrap();
         let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
@@ -683,7 +897,7 @@ mod tests {
             &[],
             &dir,
             "fn main(){}\n",
-            Duration::from_millis(250),
+            Duration::from_millis(800),
         );
         let elapsed = started.elapsed();
 
@@ -695,13 +909,50 @@ mod tests {
             }
         );
         assert!(
-            elapsed < Duration::from_secs(2),
-            "expected hard timeout near 250ms, took {elapsed:?}"
+            elapsed < Duration::from_secs(4),
+            "expected hard timeout near 800ms, took {elapsed:?}"
         );
+
+        // Confirm the grandchild process itself was terminated (not left running).
+        let pid_str = std::fs::read_to_string(&pid_file)
+            .expect("wrapper should have recorded grandchild pid");
+        let gpid: i32 = pid_str
+            .trim()
+            .parse()
+            .expect("grandchild pid should be a valid integer");
+        let is_terminated = |pid: i32| -> bool {
+            unsafe extern "C" {
+                #[link_name = "kill"]
+                fn posix_kill(pid: i32, sig: i32) -> i32;
+            }
+            if unsafe { posix_kill(pid, 0) } != 0 {
+                return true;
+            }
+            // In PID namespaces (containers/sandboxes) where PID 1 does not immediately reap
+            // reparented orphans, a SIGKILL'd grandchild transitions to state 'Z' (zombie)
+            // with all FDs closed while `kill(pid, 0)` still returns 0.
+            #[cfg(target_os = "linux")]
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some((_, rest)) = stat.rsplit_once(')')
+                && rest.trim_start().starts_with('Z')
+            {
+                return true;
+            }
+            false
+        };
+        let mut dead = false;
+        for _ in 0..20 {
+            if is_terminated(gpid) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(dead, "grandchild pid {gpid} should have been terminated");
 
         // Directly hanging formatter also terminates strictly at the deadline.
         let hanger = dir.join("hang-wrapper.sh");
-        std::fs::write(&hanger, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::write(&hanger, "#!/bin/sh\nsleep 10\n").unwrap();
         let mut perms = std::fs::metadata(&hanger).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&hanger, perms).unwrap();
@@ -713,7 +964,7 @@ mod tests {
             &[],
             &dir,
             "fn main(){}\n",
-            Duration::from_millis(250),
+            Duration::from_millis(400),
         );
         let elapsed2 = started2.elapsed();
         assert_eq!(
@@ -724,8 +975,71 @@ mod tests {
             }
         );
         assert!(
-            elapsed2 < Duration::from_secs(2),
-            "expected hard timeout near 250ms for hanging child, took {elapsed2:?}"
+            elapsed2 < Duration::from_secs(4),
+            "expected hard timeout near 400ms for hanging child, took {elapsed2:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_formatter_job_terminates_grandchild_when_wrapper_exits_early() {
+        let dir = std::env::temp_dir().join(format!("ove_fmt_win_job_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let wrapper = dir.join("leaky-wrapper.cmd");
+        let lock_file = dir.join("grandchild-alive.lock");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "@echo off\r\necho fn main() {{}}\r\nstart /b \"\" ping -n 15 127.0.0.1 2>\"{}\"\r\nexit /b 0\r\n",
+                lock_file.display()
+            ),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let outcome = run_formatter_process_with_timeout(
+            "leaky-wrapper",
+            &wrapper,
+            &[],
+            &dir,
+            "fn main(){}\n",
+            Duration::from_secs(1),
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            outcome,
+            FormatOutcome::Failed {
+                formatter: "leaky-wrapper",
+                reason: "Formatter timed out".to_string(),
+            }
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "expected hard timeout near 1s, took {elapsed:?}"
+        );
+        assert!(
+            lock_file.exists(),
+            "grandchild should have opened the lock file before wrapper exited"
+        );
+
+        // Windows denies removing a file while a living process holds a redirection handle to it.
+        // Succeeding here proves the Job Object terminated the orphaned grandchild after wrapper exit.
+        let mut removed = false;
+        for _ in 0..30 {
+            if std::fs::remove_file(&lock_file).is_ok() {
+                removed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            removed,
+            "grandchild still held lock file open after formatter timeout"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
