@@ -548,16 +548,37 @@ fn format_display_host(url: &Url) -> String {
 /// so distinct pages on the same host (e.g. `github.com/tokove/ove` and
 /// `github.com/microsoft/vscode`) remain distinguishable when no unique page title is available.
 pub fn format_url_host_and_path(raw_url: &str) -> String {
+    format_url_host_and_path_inner(raw_url, false)
+}
+
+/// Same as [`format_url_host_and_path`], but preserves a non-root trailing slash (e.g.
+/// `docs.local/api` vs `docs.local/api/`) so colliding paths remain distinguishable.
+pub fn format_url_host_and_exact_path(raw_url: &str) -> String {
+    format_url_host_and_path_inner(raw_url, true)
+}
+
+fn format_url_host_and_path_inner(raw_url: &str, keep_trailing_slash: bool) -> String {
     let trimmed = raw_url.trim();
     let Ok(parsed) = Url::parse(trimmed) else {
-        return trimmed
+        let no_scheme = trimmed
             .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/')
-            .to_string();
+            .trim_start_matches("http://");
+        return if keep_trailing_slash {
+            no_scheme.to_string()
+        } else {
+            no_scheme.trim_end_matches('/').to_string()
+        };
     };
     let mut out = format_display_host(&parsed);
-    let path = parsed.path().trim_end_matches('/');
+    let path = if keep_trailing_slash {
+        if parsed.path() == "/" {
+            ""
+        } else {
+            parsed.path()
+        }
+    } else {
+        parsed.path().trim_end_matches('/')
+    };
     if !path.is_empty() {
         out.push_str(path);
     }
@@ -1424,6 +1445,22 @@ mod tests {
         assert_eq!(
             format_url_host_and_path("https://news.ycombinator.com/item?id=123#top"),
             "news.ycombinator.com/item?id=123#top"
+        );
+        assert_eq!(
+            format_url_host_and_exact_path("https://docs.local/api"),
+            "docs.local/api"
+        );
+        assert_eq!(
+            format_url_host_and_exact_path("https://docs.local/api/"),
+            "docs.local/api/"
+        );
+        assert_eq!(
+            format_url_host_and_exact_path("https://docs.local/api/?v=2"),
+            "docs.local/api/?v=2"
+        );
+        assert_eq!(
+            format_url_host_and_exact_path("https://docs.local/"),
+            "docs.local"
         );
     }
 

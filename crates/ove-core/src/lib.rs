@@ -25,8 +25,8 @@ pub use layout::{SplitAxis, TerminalLayoutNode, WorkspaceLayoutState};
 pub use search::{
     FileSearchIndex, SearchIntent, SearchMatch, TextSearchMatch, WebSearchTarget,
     build_web_search_url, classify_search_input, extract_web_search_query,
-    format_url_host_and_path, format_web_search_disambiguator, fuzzy_search_files,
-    parse_file_line_query, resolve_web_search_input, search_project_text,
+    format_url_host_and_exact_path, format_url_host_and_path, format_web_search_disambiguator,
+    fuzzy_search_files, parse_file_line_query, resolve_web_search_input, search_project_text,
     search_project_text_cancellable, web_search_page_key,
 };
 pub use tabs::{

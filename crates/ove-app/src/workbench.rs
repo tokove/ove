@@ -19,11 +19,11 @@ use ove_core::{
     SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
     TelemetryTracker, WebSearchTarget, WorkspaceLayoutState, WorkspaceWatcher,
     canonicalize_workspace_path, chunks_match_disk_snapshot, create_dir_in_workspace,
-    create_file_in_workspace, delete_in_workspace, format_code, format_url_host_and_path,
-    format_web_search_disambiguator, is_transient_file_lock_error, language_from_path,
-    language_has_formatter_candidates, logical_line_end_col_and_indent, parse_file_line_query,
-    read_code_file, rename_in_workspace, resolve_web_search_input, save_code_file_checked,
-    web_search_page_key,
+    create_file_in_workspace, delete_in_workspace, format_code, format_url_host_and_exact_path,
+    format_url_host_and_path, format_web_search_disambiguator, is_transient_file_lock_error,
+    language_from_path, language_has_formatter_candidates, logical_line_end_col_and_indent,
+    parse_file_line_query, read_code_file, rename_in_workspace, resolve_web_search_input,
+    save_code_file_checked, web_search_page_key,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -258,6 +258,8 @@ impl RecentHistory {
     /// - Regular pages prefer the webpage title when present and unique across `self.webs`.
     /// - When a title is missing or shared by another Recent entry, regular pages fall back to
     ///   `host[/path][?query][#fragment]` (e.g. `github.com/tokove/ove`).
+    /// - If two entries still collide (e.g. `/api` vs `/api/`, or `http://` vs `https://`),
+    ///   escalates to exact trailing-slash path and then full URL so distinct entries stay unique.
     pub fn web_display_labels(&self) -> Vec<String> {
         let mut label_counts: HashMap<String, usize> = HashMap::new();
         for entry in &self.webs {
@@ -273,7 +275,8 @@ impl RecentHistory {
                 *label_counts.entry(t.to_lowercase()).or_insert(0) += 1;
             }
         }
-        self.webs
+        let mut labels: Vec<String> = self
+            .webs
             .iter()
             .map(|entry| {
                 if let Some(q) = entry
@@ -296,7 +299,45 @@ impl RecentHistory {
                 }
                 format_url_host_and_path(&entry.url)
             })
-            .collect()
+            .collect();
+
+        // Pass 2: if non-search entries still collide (e.g. `docs.local/api` vs `docs.local/api/`),
+        // preserve exact non-root trailing slashes.
+        let mut pass2_counts: HashMap<String, usize> = HashMap::new();
+        for lbl in &labels {
+            *pass2_counts.entry(lbl.to_lowercase()).or_insert(0) += 1;
+        }
+        for (idx, entry) in self.webs.iter().enumerate() {
+            if entry.search_query.is_none()
+                && pass2_counts
+                    .get(&labels[idx].to_lowercase())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+            {
+                labels[idx] = format_url_host_and_exact_path(&entry.url);
+            }
+        }
+
+        // Pass 3: if non-search entries still collide after preserving trailing slashes (e.g.
+        // `http://docs.local/api` vs `https://docs.local/api`), show the full URL.
+        let mut pass3_counts: HashMap<String, usize> = HashMap::new();
+        for lbl in &labels {
+            *pass3_counts.entry(lbl.to_lowercase()).or_insert(0) += 1;
+        }
+        for (idx, entry) in self.webs.iter().enumerate() {
+            if entry.search_query.is_none()
+                && pass3_counts
+                    .get(&labels[idx].to_lowercase())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+            {
+                labels[idx] = entry.url.clone();
+            }
+        }
+
+        labels
     }
 
     pub fn remove_file(&mut self, rel_path: &str) -> bool {
@@ -5458,6 +5499,31 @@ mod web_focus_tests {
             Some("GitHub"),
         );
         assert_eq!(hist.webs.len(), 1);
+
+        // Two pages with identical titles whose paths differ only by a trailing slash (`/api` vs
+        // `/api/`) MUST remain visually distinct in Recent.
+        let mut slash_hist = super::RecentHistory::default();
+        slash_hist.record_web("https://docs.local/api".into(), Some("API Docs".into()));
+        slash_hist.record_web("https://docs.local/api/".into(), Some("API Docs".into()));
+        assert_eq!(
+            slash_hist.web_display_labels(),
+            vec!["docs.local/api/", "docs.local/api"]
+        );
+
+        // When only `/api/` remains (no collision) and no title is present, display stays compact.
+        assert!(slash_hist.remove_web("https://docs.local/api"));
+        let mut single_slash = super::RecentHistory::default();
+        single_slash.record_web("https://docs.local/api/".into(), None);
+        assert_eq!(single_slash.web_display_labels(), vec!["docs.local/api"]);
+
+        // Two pages differing only by scheme (`http://` vs `https://`) escalate to full URL.
+        let mut scheme_hist = super::RecentHistory::default();
+        scheme_hist.record_web("http://docs.local/api".into(), Some("API Docs".into()));
+        scheme_hist.record_web("https://docs.local/api".into(), Some("API Docs".into()));
+        assert_eq!(
+            scheme_hist.web_display_labels(),
+            vec!["https://docs.local/api", "http://docs.local/api"]
+        );
     }
 
     #[::core::prelude::v1::test]
