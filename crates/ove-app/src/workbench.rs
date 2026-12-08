@@ -19,10 +19,10 @@ use ove_core::{
     SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
     TelemetryTracker, WebSearchTarget, WorkspaceLayoutState, WorkspaceWatcher,
     canonicalize_workspace_path, chunks_match_disk_snapshot, create_dir_in_workspace,
-    create_file_in_workspace, delete_in_workspace, extract_web_search_query, format_code,
-    format_url_host_and_path, language_from_path, language_has_formatter_candidates,
+    create_file_in_workspace, delete_in_workspace, format_code, format_url_host_and_path,
+    format_web_search_disambiguator, language_from_path, language_has_formatter_candidates,
     logical_line_end_col_and_indent, parse_file_line_query, read_code_file, rename_in_workspace,
-    resolve_web_search_input, save_code_file_checked,
+    resolve_web_search_input, save_code_file_checked, web_search_page_key,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -146,22 +146,37 @@ impl RecentHistory {
         self.files.truncate(Self::MAX_PER_GROUP);
     }
 
-    /// Records or promotes a web URL in Recent history (keyed strictly by full URL for regular
-    /// pages, and by query for default search-engine results so search branding never leaks).
-    /// Preserves an existing non-empty page title when `title` is `None`.
+    /// Records or promotes a web URL in Recent history while always preserving the exact URL
+    /// (including pagination/query parameters and non-Google hosts like `google.local`).
+    /// For real HTTPS Google search URLs, collapses only identical search-page keys (same query
+    /// and meaningful params, ignoring ephemeral tracking params) so page 2 (`&start=10`) is
+    /// never overwritten by page 1.
     pub fn record_web(&mut self, url: String, title: Option<String>) {
-        let search_query = extract_web_search_query(&url);
-        if let Some(ref query) = search_query {
-            let canonical_url = ove_core::build_web_search_url(query).unwrap_or(url);
-            self.webs.retain(|w| {
-                w.url != canonical_url && w.search_query.as_deref() != Some(query.as_str())
-            });
+        if let Some(cur_key) = web_search_page_key(&url) {
+            let query = cur_key.0.clone();
+            // If an entry for the exact same search page (same query + pagination/filters) already
+            // exists, preserve its existing clean URL when the incoming URL only added tracking
+            // params; otherwise store the exact incoming URL verbatim.
+            let existing_pos = self
+                .webs
+                .iter()
+                .position(|w| w.url == url || web_search_page_key(&w.url).as_ref() == Some(&cur_key));
+            let preserved_url = if let Some(pos) = existing_pos {
+                let prev = self.webs.remove(pos);
+                if prev.url.len() <= url.len() {
+                    prev.url
+                } else {
+                    url
+                }
+            } else {
+                url
+            };
             self.webs.insert(
                 0,
                 RecentWebEntry {
-                    url: canonical_url,
+                    url: preserved_url,
                     title: None,
-                    search_query,
+                    search_query: Some(query),
                 },
             );
             self.webs.truncate(Self::MAX_PER_GROUP);
@@ -187,11 +202,11 @@ impl RecentHistory {
     }
 
     /// Updates Recent web history when a live WebView reports a title change or navigation.
-    /// - On the same URL (or same search query redirect), updates only an existing non-search
-    ///   entry (never resurrects deleted items and never overwrites search queries with engine
-    ///   titles like `"gpui editor - Google Search"`).
+    /// - On the same URL (or same search-page key with only tracking-param changes), updates only
+    ///   an existing non-search entry (never resurrects deleted items and never leaks `"Google"`).
     /// - On a trivial trailing-slash redirect for an untitled entry, upgrades its URL in place.
-    /// - On navigation to a distinct HTTP(S) URL, records the new page by full URL.
+    /// - On navigation to a distinct HTTP(S) URL (including Google search page 2 `&start=10`),
+    ///   records the new full URL verbatim.
     pub fn sync_web_navigation(
         &mut self,
         prev_url: &str,
@@ -201,9 +216,9 @@ impl RecentHistory {
         if !is_http_url(current_url) {
             return;
         }
-        let prev_query = extract_web_search_query(prev_url);
-        let cur_query = extract_web_search_query(current_url);
-        if prev_query.is_some() && prev_query == cur_query {
+        let prev_key = web_search_page_key(prev_url);
+        let cur_key = web_search_page_key(current_url);
+        if prev_key.is_some() && prev_key == cur_key {
             return;
         }
 
@@ -218,7 +233,7 @@ impl RecentHistory {
             return;
         }
 
-        if cur_query.is_none()
+        if cur_key.is_none()
             && prev_url.trim_end_matches('/') == current_url.trim_end_matches('/')
             && !self.webs.iter().any(|w| w.url == current_url)
             && let Some(entry) = self
@@ -237,7 +252,8 @@ impl RecentHistory {
     }
 
     /// Computes display labels for `self.webs`:
-    /// - Search-query entries always display only the bare query (e.g. `gpui editor`).
+    /// - Search-query entries display the bare query (e.g. `gpui editor`), adding a compact
+    ///   engine-free disambiguator (e.g. `(page 2)`) only when multiple entries share the query.
     /// - Regular pages prefer the webpage title when present and unique across `self.webs`.
     /// - When a title is missing or shared by another Recent entry, regular pages fall back to
     ///   `host[/path][?query][#fragment]` (e.g. `github.com/tokove/ove`).
@@ -265,6 +281,11 @@ impl RecentHistory {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    if label_counts.get(&q.to_lowercase()).copied().unwrap_or(0) > 1
+                        && let Some(extra) = format_web_search_disambiguator(&entry.url)
+                    {
+                        return format!("{q} ({extra})");
+                    }
                     return q.to_string();
                 }
                 if let Some(t) = entry.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -5427,6 +5448,33 @@ mod web_focus_tests {
         assert_eq!(
             hist.web_display_labels(),
             vec!["gpui editor", "tokove/ove"]
+        );
+
+        // Navigating to Google search page 2 (`&start=10`) MUST keep the exact paginated URL
+        // intact so clicking it reopens page 2 rather than page 1.
+        let page2_url = "https://www.google.com/search?q=gpui+editor&start=10".to_string();
+        hist.sync_web_navigation(
+            "https://www.google.com/search?q=gpui+editor&sca_esv=abc&sei=xyz",
+            &page2_url,
+            Some("gpui editor - Google Search"),
+        );
+        assert_eq!(hist.webs.len(), 3);
+        assert_eq!(hist.webs[0].url, page2_url);
+        assert_eq!(hist.webs[1].url, search_url);
+        assert_eq!(
+            hist.web_display_labels(),
+            vec!["gpui editor (page 2)", "gpui editor", "tokove/ove"]
+        );
+
+        // Local/internal domains like `http://google.local/search?q=project-index` must NEVER
+        // be rewritten to Google Search or stripped of their original URL.
+        let local_url = "http://google.local/search?q=project-index".to_string();
+        hist.record_web(local_url.clone(), None);
+        assert_eq!(hist.webs[0].url, local_url);
+        assert_eq!(hist.webs[0].search_query, None);
+        assert_eq!(
+            hist.web_display_labels()[0],
+            "google.local/search?q=project-index"
         );
     }
 

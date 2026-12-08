@@ -191,19 +191,33 @@ pub fn build_web_search_url(query: &str) -> Option<String> {
         .map(|u| u.to_string())
 }
 
-/// Extracts the user search query from a default search-engine URL (Google `/search?q=...`)
+fn is_real_google_search_host(host: &str) -> bool {
+    let bare = host.strip_prefix("www.").unwrap_or(host);
+    let Some(rest) = bare.strip_prefix("google.") else {
+        return false;
+    };
+    if rest == "com" {
+        return true;
+    }
+    if IANA_CCTLDS.binary_search(&rest).is_ok() {
+        return true;
+    }
+    if let Some((second, tld)) = rest.split_once('.') {
+        return matches!(second, "co" | "com") && IANA_CCTLDS.binary_search(&tld).is_ok();
+    }
+    false
+}
+
+/// Extracts the user search query from a real HTTPS Google `/search?q=...` URL
 /// so Recent history can display the bare keyword without leaking search-engine branding.
+/// Rejects local/dev hosts (such as `http://google.local/search?q=...`) and non-default ports.
 pub fn extract_web_search_query(raw_url: &str) -> Option<String> {
     let parsed = Url::parse(raw_url.trim()).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") {
+    if parsed.scheme() != "https" || parsed.port().is_some() || parsed.path() != "/search" {
         return None;
     }
     let host = parsed.host_str()?.to_ascii_lowercase();
-    let bare_host = host.strip_prefix("www.").unwrap_or(&host);
-    let is_google_host = bare_host
-        .strip_prefix("google.")
-        .is_some_and(|rest| !rest.is_empty() && rest.split('.').count() <= 2);
-    if !is_google_host || parsed.path() != "/search" {
+    if !is_real_google_search_host(&host) {
         return None;
     }
     parsed.query_pairs().find_map(|(k, v)| {
@@ -215,6 +229,92 @@ pub fn extract_web_search_query(raw_url: &str) -> Option<String> {
         }
         None
     })
+}
+
+const MEANINGFUL_GOOGLE_SEARCH_PARAMS: &[&str] = &[
+    "start",
+    "tbm",
+    "udm",
+    "tbs",
+    "lr",
+    "cr",
+    "safe",
+    "num",
+    "nfpr",
+    "as_qdr",
+    "as_sitesearch",
+    "filetype",
+];
+
+/// Returns a canonical page identity `(query, sorted_meaningful_params)` for real HTTPS Google
+/// search URLs. Ephemeral tracking parameters (e.g. `sca_esv`, `sei`, `ved`) are ignored while
+/// pagination (`start`), tabs (`udm`/`tbm`), and filters (`tbs`, etc.) are preserved.
+pub fn web_search_page_key(raw_url: &str) -> Option<(String, Vec<(String, String)>)> {
+    let query = extract_web_search_query(raw_url)?;
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let mut params: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter_map(|(k, v)| {
+            let key = k.as_ref();
+            let val = v.trim();
+            if MEANINGFUL_GOOGLE_SEARCH_PARAMS.contains(&key) && !val.is_empty() {
+                // `start=0` is equivalent to page 1 (no `start` param).
+                if key == "start" && val == "0" {
+                    return None;
+                }
+                Some((key.to_string(), val.to_string()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    params.sort();
+    params.dedup();
+    Some((query, params))
+}
+
+/// Formats a compact, engine-free disambiguator (such as `"page 2"`) when multiple Recent
+/// entries share the same search query but differ by pagination or filter parameters.
+pub fn format_web_search_disambiguator(raw_url: &str) -> Option<String> {
+    let (_, params) = web_search_page_key(raw_url)?;
+    if params.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for (k, v) in params {
+        match k.as_str() {
+            "start" => {
+                if let Ok(offset) = v.parse::<usize>()
+                    && offset > 0
+                {
+                    parts.push(format!("page {}", offset / 10 + 1));
+                } else {
+                    parts.push(format!("start={v}"));
+                }
+            }
+            "tbm" => match v.as_str() {
+                "isch" => parts.push("images".to_string()),
+                "nws" => parts.push("news".to_string()),
+                "vid" => parts.push("videos".to_string()),
+                "bks" => parts.push("books".to_string()),
+                "shop" => parts.push("shopping".to_string()),
+                other => parts.push(format!("tbm={other}")),
+            },
+            "udm" => match v.as_str() {
+                "2" => parts.push("images".to_string()),
+                "7" => parts.push("videos".to_string()),
+                "14" => parts.push("web".to_string()),
+                "28" => parts.push("shopping".to_string()),
+                other => parts.push(format!("udm={other}")),
+            },
+            _ => parts.push(format!("{k}={v}")),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
 }
 
 /// Resolves input entered in Search `Web` mode:
@@ -1263,9 +1363,42 @@ mod tests {
             extract_web_search_query("https://google.co.jp/search?hl=en&q=rust+wry"),
             Some("rust wry".into())
         );
+        // Non-Google or local/dev hosts and non-HTTPS/custom-port URLs must never be misclassified.
+        assert_eq!(
+            extract_web_search_query("http://google.local/search?q=project-index"),
+            None
+        );
+        assert_eq!(
+            extract_web_search_query("https://google.local/search?q=project-index"),
+            None
+        );
+        assert_eq!(
+            extract_web_search_query("https://google.com:8443/search?q=project-index"),
+            None
+        );
+        assert_eq!(
+            extract_web_search_query("http://www.google.com/search?q=project-index"),
+            None
+        );
         assert_eq!(
             extract_web_search_query("https://github.com/tokove/ove?q=gpui"),
             None
+        );
+        // Pagination and vertical-tab params stay distinct while tracking params collapse.
+        assert_eq!(
+            web_search_page_key("https://www.google.com/search?q=gpui+editor"),
+            web_search_page_key("https://www.google.com/search?q=gpui+editor&sca_esv=123&sei=abc")
+        );
+        assert_ne!(
+            web_search_page_key("https://www.google.com/search?q=gpui+editor"),
+            web_search_page_key("https://www.google.com/search?q=gpui+editor&start=10")
+        );
+        assert_eq!(
+            format_web_search_disambiguator(
+                "https://www.google.com/search?q=gpui+editor&start=10"
+            )
+            .as_deref(),
+            Some("page 2")
         );
     }
 
