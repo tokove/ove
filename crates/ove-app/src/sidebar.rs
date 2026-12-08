@@ -14,7 +14,7 @@ use ove_core::{
 use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_icon};
 use crate::workbench::{
     FileTreeAction, FilesContextMenuTarget, LeftTab, OveWorkbench, RecentHistory, SearchMode,
-    VisibleTreeRow, resolve_workbench_column_widths,
+    VisibleTreeRow,
 };
 
 pub fn render_left_sidebar(
@@ -83,6 +83,7 @@ fn render_segmented_bar(
             active == LeftTab::Diff,
             p,
             cx.listener(|this, _, _, cx| {
+                this.files_context_menu = None;
                 this.left_tab = LeftTab::Diff;
                 this.trigger_git_refresh(cx);
                 cx.notify();
@@ -169,11 +170,10 @@ fn seg_button(
 
 fn render_files_panel(
     wb: &OveWorkbench,
-    window: &mut Window,
+    _window: &mut Window,
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
-    let context_menu = wb.files_context_menu.clone();
     let confirm_delete_target = match &wb.file_action {
         Some(FileTreeAction::ConfirmDelete { target }) => Some(target.clone()),
         _ => None,
@@ -226,10 +226,6 @@ fn render_files_panel(
                 )
                 .child(Scrollbar::vertical(&wb.files_tree_scroll_handle)),
         )
-        // Floating Warm-Paper right-click context menu inside Files rail
-        .when_some(context_menu, |wrap, (target, pos)| {
-            wrap.child(render_files_context_menu(wb, target, pos, window, p, cx))
-        })
 }
 
 fn render_visible_tree_range(
@@ -1671,8 +1667,7 @@ pub(crate) fn compute_context_menu_origin(
     (left_px, top_px)
 }
 
-fn render_files_context_menu(
-    wb: &OveWorkbench,
+pub(crate) fn render_files_context_menu(
     target: FilesContextMenuTarget,
     pos: Point<Pixels>,
     window: &Window,
@@ -1687,20 +1682,13 @@ fn render_files_context_menu(
     let menu_w = 136.0_f32;
     let menu_h = (item_count as f32) * 26.0 + 10.0;
     let viewport = window.viewport_size();
-    let (effective_sidebar_w, _, _) = resolve_workbench_column_widths(
-        f32::from(viewport.width),
-        wb.show_sidebar,
-        wb.layout_state.sidebar_width,
-        wb.show_terminals,
-        wb.layout_state.terminal_dock_width,
-    );
-    let panel_w = effective_sidebar_w.max(190.0);
-    let panel_h = (f32::from(viewport.height) - 34.0 - 32.0 - 26.0).max(120.0);
+    let window_w = f32::from(viewport.width).max(menu_w + 16.0);
+    let window_h = f32::from(viewport.height).max(menu_h + 16.0);
     let (left_px, top_px) = compute_context_menu_origin(
         f32::from(pos.x),
-        f32::from(pos.y) - 66.0,
-        panel_w,
-        panel_h,
+        f32::from(pos.y),
+        window_w,
+        window_h,
         menu_w,
         menu_h,
     );
@@ -1822,7 +1810,7 @@ fn render_files_context_menu(
         }
     }
 
-    menu
+    deferred(menu).with_priority(1)
 }
 
 fn ctx_menu_row(
@@ -2115,18 +2103,21 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn context_menu_prefers_bottom_right_with_gap_and_flips_left_when_tight() {
-        // Plenty of room on right and bottom -> opens at cursor + 6px gap.
-        let (x, y) = compute_context_menu_origin(40.0, 80.0, 260.0, 500.0, 136.0, 114.0);
-        assert_eq!((x, y), (46.0, 86.0));
+        // Right-clicking near the right edge of a 240px Files sidebar inside a 1280px window
+        // must still open bottom-right of cursor (overlaying the center editor instead of
+        // being constrained to the sidebar width).
+        let (x, y) = compute_context_menu_origin(220.0, 140.0, 1280.0, 800.0, 136.0, 114.0);
+        assert_eq!((x, y), (226.0, 146.0));
+        assert!(x + 136.0 > 240.0);
 
-        // Near right edge (180 + 6 + 136 = 322 > 254) -> flips left of cursor with 6px gap.
-        let (x_left, y_down) = compute_context_menu_origin(180.0, 80.0, 260.0, 500.0, 136.0, 114.0);
-        assert_eq!((x_left, y_down), (38.0, 86.0));
-        assert!(x_left + 136.0 <= 180.0 - 6.0 + 0.01);
+        // Near window right edge (1200 + 6 + 136 = 1342 > 1274) -> flips left of cursor with 6px gap.
+        let (x_left, y_down) = compute_context_menu_origin(1200.0, 140.0, 1280.0, 800.0, 136.0, 114.0);
+        assert_eq!((x_left, y_down), (1058.0, 146.0));
+        assert!(x_left + 136.0 <= 1200.0 - 6.0 + 0.01);
 
-        // Near bottom edge -> flips above cursor with 6px gap.
-        let (x_ok, y_up) = compute_context_menu_origin(40.0, 440.0, 260.0, 500.0, 136.0, 114.0);
-        assert_eq!((x_ok, y_up), (46.0, 320.0));
+        // Near window bottom edge -> flips above cursor with 6px gap.
+        let (x_ok, y_up) = compute_context_menu_origin(220.0, 740.0, 1280.0, 800.0, 136.0, 114.0);
+        assert_eq!((x_ok, y_up), (226.0, 620.0));
     }
 
     #[::core::prelude::v1::test]

@@ -27,7 +27,7 @@ use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url
 use parking_lot::Mutex;
 
 use crate::center_stage::render_center_stage;
-use crate::sidebar::render_left_sidebar;
+use crate::sidebar::{render_files_context_menu, render_left_sidebar};
 use crate::terminal_dock::{TerminalPaneEvent, TerminalPaneView, render_terminal_split_tree};
 use crate::theme::{OvePalette, ove_custom_svg, ove_icon};
 
@@ -2010,6 +2010,9 @@ impl OveWorkbench {
     pub fn set_sidebar_visible(&mut self, visible: bool) {
         if self.show_sidebar != visible {
             self.show_sidebar = visible;
+            if !visible {
+                self.files_context_menu = None;
+            }
             self.main_columns_rev = self.main_columns_rev.wrapping_add(1);
         }
     }
@@ -2022,6 +2025,7 @@ impl OveWorkbench {
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.files_context_menu = None;
         self.set_sidebar_visible(true);
         self.left_tab = LeftTab::Search;
         self.release_all_webview_focus(cx);
@@ -4045,8 +4049,13 @@ impl Render for OveWorkbench {
                     .child(self.render_right_terminal_column(window, cx)),
             );
 
+        let files_context_menu = (show_sidebar && self.left_tab == LeftTab::Files)
+            .then(|| self.files_context_menu.clone())
+            .flatten();
+
         div()
             .id("ove-root")
+            .relative()
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(Self::handle_global_key_down))
             .on_mouse_down(
@@ -4070,6 +4079,10 @@ impl Render for OveWorkbench {
             .child(div().flex_1().min_h_0().w_full().child(main_columns))
             // 3. Quiet 26px Status Bar
             .child(self.render_status_bar(cx))
+            // 4. Window-anchored floating context menu (may overlay center editor stage)
+            .when_some(files_context_menu, |root, (target, pos)| {
+                root.child(render_files_context_menu(target, pos, window, p, cx))
+            })
     }
 }
 
