@@ -235,21 +235,35 @@ pub fn read_code_file_with_limit(path: &Path, limit_bytes: u64) -> anyhow::Resul
     }
 }
 
-/// Writes `new_text` to `path` only when the current on-disk bytes still match
-/// `expected_disk_snapshot` (unless `force` is `true`). Prevents `Ctrl+S` from silently
-/// clobbering external changes even if the background watcher has not ticked yet.
+/// Writes `new_text` to `path` only when the file still exists on disk and its current bytes
+/// match `expected_disk_snapshot` (unless `force` is `true`). Prevents auto-save and `Ctrl+S`
+/// from silently clobbering external edits or recreating externally deleted files.
 pub fn save_code_file_checked(
     path: &Path,
     new_text: &str,
     expected_disk_snapshot: &str,
     force: bool,
 ) -> anyhow::Result<SaveCheckOutcome> {
-    if !force && path.exists() {
-        let current_bytes = fs::read(path)
-            .with_context(|| format!("failed to read disk state of {}", path.display()))?;
-        if current_bytes != expected_disk_snapshot.as_bytes() {
-            return Ok(SaveCheckOutcome::DiskConflict);
+    if !force {
+        match fs::read(path) {
+            Ok(current_bytes) => {
+                if current_bytes != expected_disk_snapshot.as_bytes() {
+                    return Ok(SaveCheckOutcome::DiskConflict);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SaveCheckOutcome::DiskConflict);
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to read disk state of {}", path.display()));
+            }
         }
+    } else if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to recreate parent dir {}", parent.display()))?;
     }
     fs::write(path, new_text).with_context(|| format!("failed to write {}", path.display()))?;
     Ok(SaveCheckOutcome::Saved)
@@ -619,6 +633,28 @@ mod tests {
             SaveCheckOutcome::Saved
         );
         assert_eq!(fs::read_to_string(&file).unwrap(), "v3_editor\n");
+
+        // External deletion MUST report DiskConflict and MUST NOT recreate the deleted file
+        // on non-force saves (auto-save or Ctrl+S).
+        fs::remove_file(&file).unwrap();
+        assert_eq!(
+            save_code_file_checked(&file, "v4_editor\n", "v3_editor\n", false).unwrap(),
+            SaveCheckOutcome::DiskConflict
+        );
+        assert!(!file.exists(), "non-force save must not recreate deleted file");
+
+        // Explicit forced overwrite (Overwrite Disk) recreates even if parent dir was removed.
+        let nested = dir.join("removed_sub").join("nested.rs");
+        assert_eq!(
+            save_code_file_checked(&nested, "v1\n", "v0\n", false).unwrap(),
+            SaveCheckOutcome::DiskConflict
+        );
+        assert!(!nested.exists());
+        assert_eq!(
+            save_code_file_checked(&nested, "v1\n", "v0\n", true).unwrap(),
+            SaveCheckOutcome::Saved
+        );
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "v1\n");
 
         let _ = fs::remove_dir_all(&dir);
     }
