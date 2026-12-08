@@ -371,7 +371,7 @@ fn render_code_view(
                                     .text_color(p.accent2)
                                     .hover(|s| s.bg(p.hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.save_code_tab(tab_id, cx);
+                                        this.format_and_save_code_tab(tab_id, cx);
                                     }))
                                     .child("Save · Ctrl+S"),
                             )

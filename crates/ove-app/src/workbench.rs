@@ -15,13 +15,13 @@ use ove_core::git::{
 };
 use ove_core::{
     ChangedPathsBatch, CodeTab, DiffLine, DiffLineKind, DiffSourceKind, DiffTab, DiskSyncAction,
-    EditSavepointTracker, FileOpenResult, GitDiffSummary, LineEnding, ProjectIndex,
+    EditSavepointTracker, FileOpenResult, FormatOutcome, GitDiffSummary, LineEnding, ProjectIndex,
     SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
     TelemetryTracker, WebSearchTarget, WorkspaceLayoutState, WorkspaceWatcher,
-    canonicalize_workspace_path, chunks_match_disk_snapshot,
-    create_dir_in_workspace, create_file_in_workspace, delete_in_workspace, language_from_path,
-    logical_line_end_col_and_indent, parse_file_line_query, read_code_file, rename_in_workspace,
-    resolve_web_search_input, save_code_file_checked,
+    canonicalize_workspace_path, chunks_match_disk_snapshot, create_dir_in_workspace,
+    create_file_in_workspace, delete_in_workspace, format_code, language_from_path,
+    language_has_formatter_candidates, logical_line_end_col_and_indent, parse_file_line_query,
+    read_code_file, rename_in_workspace, resolve_web_search_input, save_code_file_checked,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -694,6 +694,104 @@ fn remove_pending_changed_path(pending: &mut HashSet<String>, relative_path: &st
     }
 }
 
+/// ~1.0 s idle delay (63 × 16 ms ticks) before auto-saving dirty code buffers, matching VS Code `afterDelay`.
+const AUTO_SAVE_DELAY_TICKS: u64 = 63;
+
+/// Per-tab debounced auto-save scheduler (VS Code `afterDelay` style).
+#[derive(Debug, Default)]
+pub(crate) struct AutoSaveScheduler {
+    due_ticks: HashMap<TabId, u64>,
+}
+
+impl AutoSaveScheduler {
+    pub fn schedule(&mut self, tab_id: TabId, now_tick: u64) {
+        self.due_ticks
+            .insert(tab_id, now_tick.saturating_add(AUTO_SAVE_DELAY_TICKS));
+    }
+
+    pub fn cancel(&mut self, tab_id: TabId) {
+        self.due_ticks.remove(&tab_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.due_ticks.clear();
+    }
+
+    pub fn take_due(&mut self, now_tick: u64) -> Vec<TabId> {
+        let mut ready = Vec::new();
+        self.due_ticks.retain(|&tab_id, &mut due| {
+            if now_tick >= due {
+                ready.push(tab_id);
+                false
+            } else {
+                true
+            }
+        });
+        ready.sort_unstable();
+        ready
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveOrigin {
+    Auto,
+    ManualDirect,
+    ForceOverwrite,
+}
+
+#[derive(Debug)]
+struct BgFormatResult {
+    tab_id: TabId,
+    workspace_gen: u64,
+    edit_version: u64,
+    format_seq: u64,
+    outcome: FormatOutcome,
+}
+
+pub(crate) fn should_apply_bg_format_result(
+    result_workspace_gen: u64,
+    current_workspace_gen: u64,
+    result_edit_version: u64,
+    current_edit_version: u64,
+    result_format_seq: u64,
+    latest_format_seq: Option<u64>,
+) -> bool {
+    result_workspace_gen == current_workspace_gen
+        && result_edit_version == current_edit_version
+        && latest_format_seq == Some(result_format_seq)
+}
+
+pub(crate) fn clamp_cursor_position(pos: Position, text: &str) -> Position {
+    let mut line_count = 0u32;
+    let mut target_line_len = 0u32;
+    for (idx, line) in text.split('\n').enumerate() {
+        let idx_u32 = idx as u32;
+        line_count = idx_u32 + 1;
+        if idx_u32 == pos.line {
+            target_line_len = line.trim_end_matches('\r').chars().count() as u32;
+        }
+    }
+    let max_line = line_count.saturating_sub(1);
+    if pos.line > max_line {
+        let last_len = text
+            .rsplit('\n')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('\r')
+            .chars()
+            .count() as u32;
+        Position {
+            line: max_line,
+            character: pos.character.min(last_len),
+        }
+    } else {
+        Position {
+            line: pos.line,
+            character: pos.character.min(target_line_len),
+        }
+    }
+}
+
 pub(crate) fn files_mode_search_intent(query: &str) -> SearchIntent {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -762,6 +860,11 @@ pub struct OveWorkbench {
     code_savepoints: HashMap<TabId, EditSavepointTracker>,
     pending_editor_history_op: HashMap<TabId, EditorHistoryOp>,
     suppress_editor_change_tab: Option<TabId>,
+    auto_save_scheduler: AutoSaveScheduler,
+    tab_edit_versions: HashMap<TabId, u64>,
+    latest_format_seq: HashMap<TabId, u64>,
+    next_format_seq: u64,
+    bg_format_results: Arc<Mutex<Vec<BgFormatResult>>>,
     pub web_lifecycle: Entity<WebLifecycleCoordinator>,
     pub web_hosts: HashMap<TabId, Entity<WebSurfaceHost>>,
     pub web_url_inputs: HashMap<TabId, Entity<InputState>>,
@@ -970,6 +1073,11 @@ impl OveWorkbench {
             code_savepoints: HashMap::new(),
             pending_editor_history_op: HashMap::new(),
             suppress_editor_change_tab: None,
+            auto_save_scheduler: AutoSaveScheduler::default(),
+            tab_edit_versions: HashMap::new(),
+            latest_format_seq: HashMap::new(),
+            next_format_seq: 0,
+            bg_format_results: Arc::new(Mutex::new(Vec::new())),
             web_lifecycle,
             web_hosts: HashMap::new(),
             web_url_inputs: HashMap::new(),
@@ -1253,6 +1361,13 @@ impl OveWorkbench {
                     {
                         code.dirty = is_dirty;
                     }
+                    let ver = this.tab_edit_versions.entry(tab_id).or_insert(0);
+                    *ver = ver.wrapping_add(1);
+                    if is_dirty {
+                        this.auto_save_scheduler.schedule(tab_id, this.current_tick);
+                    } else {
+                        this.auto_save_scheduler.cancel(tab_id);
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter {
@@ -1330,14 +1445,244 @@ impl OveWorkbench {
     }
 
     pub fn save_code_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        self.save_code_tab_inner(tab_id, false, cx);
+        self.save_code_tab_inner(tab_id, false, SaveOrigin::ManualDirect, cx);
     }
 
     pub fn force_save_code_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        self.save_code_tab_inner(tab_id, true, cx);
+        self.save_code_tab_inner(tab_id, true, SaveOrigin::ForceOverwrite, cx);
     }
 
-    fn save_code_tab_inner(&mut self, tab_id: TabId, force: bool, cx: &mut Context<Self>) {
+    /// VS Code style `Ctrl+S`: formats with an available formatter and saves to disk even if
+    /// the buffer was just auto-saved. Falls back to direct save when no formatter is available,
+    /// and preserves the editor buffer with a conflict notice on disk conflict.
+    pub fn format_and_save_code_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let Some(editor) = self.code_editors.get(&tab_id) else {
+            return;
+        };
+        let meta = match self.tabs.tabs().iter().find(|t| t.id == tab_id) {
+            Some(tab) => match &tab.kind {
+                TabKind::Code(code) => Some((
+                    code.path.clone(),
+                    code.language.clone(),
+                    code.disk_conflict,
+                )),
+                _ => None,
+            },
+            None => None,
+        };
+        let Some((path, language, already_conflicted)) = meta else {
+            return;
+        };
+
+        self.auto_save_scheduler.cancel(tab_id);
+
+        if already_conflicted {
+            self.set_status_notice(
+                "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
+            );
+            cx.notify();
+            return;
+        }
+
+        if !language_has_formatter_candidates(&language) {
+            self.save_code_tab_inner(tab_id, false, SaveOrigin::ManualDirect, cx);
+            return;
+        }
+
+        let raw_text = editor.read(cx).value().to_string();
+        let edit_version = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
+        self.next_format_seq = self.next_format_seq.wrapping_add(1);
+        let format_seq = self.next_format_seq;
+        self.latest_format_seq.insert(tab_id, format_seq);
+
+        let workspace_root = self.workspace_root.clone();
+        let workspace_gen = self.workspace_generation;
+        let results_slot = self.bg_format_results.clone();
+
+        let spawn_res = std::thread::Builder::new()
+            .name("ove-format".to_string())
+            .spawn(move || {
+                let outcome = format_code(&workspace_root, &path, &language, &raw_text);
+                results_slot.lock().push(BgFormatResult {
+                    tab_id,
+                    workspace_gen,
+                    edit_version,
+                    format_seq,
+                    outcome,
+                });
+            });
+        if spawn_res.is_err() {
+            self.latest_format_seq.remove(&tab_id);
+            self.save_code_tab_inner(tab_id, false, SaveOrigin::ManualDirect, cx);
+        }
+    }
+
+    pub fn format_and_save_active_code_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.tabs.active_id()
+            && self.code_editors.contains_key(&id)
+        {
+            self.format_and_save_code_tab(id, cx);
+        }
+    }
+
+    fn auto_save_code_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let should_run = self.tabs.tabs().iter().find(|t| t.id == tab_id).is_some_and(
+            |t| matches!(&t.kind, TabKind::Code(code) if code.dirty && !code.disk_conflict),
+        );
+        if !should_run {
+            return;
+        }
+        self.save_code_tab_inner(tab_id, false, SaveOrigin::Auto, cx);
+    }
+
+    fn finish_format_and_save_code_tab(
+        &mut self,
+        result: BgFormatResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let current_edit_ver = self
+            .tab_edit_versions
+            .get(&result.tab_id)
+            .copied()
+            .unwrap_or(0);
+        if !should_apply_bg_format_result(
+            result.workspace_gen,
+            self.workspace_generation,
+            result.edit_version,
+            current_edit_ver,
+            result.format_seq,
+            self.latest_format_seq.get(&result.tab_id).copied(),
+        ) {
+            return false;
+        }
+        self.latest_format_seq.remove(&result.tab_id);
+
+        let tab_id = result.tab_id;
+        let Some(editor) = self.code_editors.get(&tab_id).cloned() else {
+            return false;
+        };
+        let meta = match self.tabs.tab_mut(tab_id) {
+            Some(tab) => match &tab.kind {
+                TabKind::Code(code) => Some((
+                    code.relative_path.clone(),
+                    code.path.clone(),
+                    code.eol,
+                    code.disk_snapshot.clone(),
+                    code.disk_conflict,
+                )),
+                _ => None,
+            },
+            None => None,
+        };
+        let Some((relative_path, path, eol, expected_snapshot, already_conflicted)) = meta else {
+            return false;
+        };
+
+        if already_conflicted {
+            self.set_status_notice(
+                "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
+            );
+            return true;
+        }
+
+        let current_raw = editor.read(cx).value().to_string();
+        let (candidate_raw, formatted_by, skipped_formatter) = match result.outcome {
+            FormatOutcome::Formatted { text, formatter } => (text, Some(formatter), None),
+            FormatOutcome::Unchanged { .. } | FormatOutcome::Unavailable => {
+                (current_raw, None, None)
+            }
+            FormatOutcome::Failed { formatter, .. } => (current_raw, None, Some(formatter)),
+        };
+
+        // Check & write disk BEFORE mutating the editor buffer so a disk conflict never alters
+        // or discards the user's edited content.
+        let final_text = eol.apply(&candidate_raw);
+        match save_code_file_checked(&path, &final_text, &expected_snapshot, false) {
+            Ok(SaveCheckOutcome::Saved) => {
+                self.auto_save_scheduler.cancel(tab_id);
+                let detected_eol = LineEnding::detect(&final_text);
+                let saved_disk_bytes = final_text.len();
+
+                let saved_buf_bytes = if formatted_by.is_some() {
+                    let prev_cursor = editor.read(cx).cursor_position();
+                    let clamped_cursor = clamp_cursor_position(prev_cursor, &candidate_raw);
+                    self.suppress_editor_change_tab = Some(tab_id);
+                    editor.update(cx, |s, cx| {
+                        s.set_value(candidate_raw.clone(), window, cx);
+                        s.set_cursor_position(clamped_cursor, window, cx);
+                    });
+                    self.suppress_editor_change_tab = None;
+                    let ver = self.tab_edit_versions.entry(tab_id).or_insert(0);
+                    *ver = ver.wrapping_add(1);
+                    self.pending_editor_history_op.remove(&tab_id);
+                    let bytes = editor.read(cx).text().len();
+                    self.code_savepoints
+                        .entry(tab_id)
+                        .or_insert_with(|| EditSavepointTracker::clean(bytes, saved_disk_bytes))
+                        .reset_clean(bytes, saved_disk_bytes);
+                    bytes
+                } else {
+                    let bytes = editor.read(cx).text().len();
+                    self.code_savepoints
+                        .entry(tab_id)
+                        .or_insert_with(|| EditSavepointTracker::clean(bytes, saved_disk_bytes))
+                        .mark_saved(bytes, saved_disk_bytes);
+                    bytes
+                };
+                let _ = saved_buf_bytes;
+
+                if let Some(tab) = self.tabs.tab_mut(tab_id)
+                    && let TabKind::Code(code) = &mut tab.kind
+                {
+                    code.eol = if eol == LineEnding::Crlf && !final_text.contains('\n') {
+                        LineEnding::Crlf
+                    } else {
+                        detected_eol
+                    };
+                    code.dirty = false;
+                    code.disk_conflict = false;
+                    code.disk_snapshot = final_text;
+                }
+                self.bg_disk_sync_state
+                    .lock()
+                    .invalidate_path(&relative_path);
+                remove_pending_changed_path(&mut self.pending_changed_paths, &relative_path);
+                if let Some(fmt) = formatted_by {
+                    self.set_status_notice(format!("Formatted & saved ({fmt})"));
+                } else if let Some(fmt) = skipped_formatter {
+                    self.set_status_notice(format!("Saved ({fmt} skipped)"));
+                } else {
+                    self.set_status_notice("Saved");
+                }
+                self.pending_diff_tabs_refresh = true;
+                self.trigger_git_refresh(cx);
+            }
+            Ok(SaveCheckOutcome::DiskConflict) => {
+                if let Some(tab) = self.tabs.tab_mut(tab_id)
+                    && let TabKind::Code(code) = &mut tab.kind
+                {
+                    code.disk_conflict = true;
+                }
+                self.set_status_notice(
+                    "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
+                );
+                self.trigger_git_refresh(cx);
+            }
+            Err(err) => {
+                self.set_status_notice(format!("Save failed: {err}"));
+            }
+        }
+        true
+    }
+
+    fn save_code_tab_inner(
+        &mut self,
+        tab_id: TabId,
+        force: bool,
+        origin: SaveOrigin,
+        cx: &mut Context<Self>,
+    ) {
         let Some(editor) = self.code_editors.get(&tab_id) else {
             return;
         };
@@ -1360,11 +1705,15 @@ impl OveWorkbench {
             return;
         };
 
+        self.auto_save_scheduler.cancel(tab_id);
+
         if !force && already_conflicted {
-            self.set_status_notice(
-                "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
-            );
-            cx.notify();
+            if origin != SaveOrigin::Auto {
+                self.set_status_notice(
+                    "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
+                );
+                cx.notify();
+            }
             return;
         }
 
@@ -1400,7 +1749,11 @@ impl OveWorkbench {
                     .lock()
                     .invalidate_path(&relative_path);
                 remove_pending_changed_path(&mut self.pending_changed_paths, &relative_path);
-                self.set_status_notice(if force { "Overwrote disk" } else { "Saved" });
+                match origin {
+                    SaveOrigin::Auto => {}
+                    SaveOrigin::ManualDirect => self.set_status_notice("Saved"),
+                    SaveOrigin::ForceOverwrite => self.set_status_notice("Overwrote disk"),
+                }
                 self.pending_diff_tabs_refresh = true;
                 self.trigger_git_refresh(cx);
             }
@@ -1410,24 +1763,26 @@ impl OveWorkbench {
                 {
                     code.disk_conflict = true;
                 }
-                self.set_status_notice(
-                    "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
-                );
+                self.set_status_notice(match origin {
+                    SaveOrigin::Auto => {
+                        "Auto-save paused: file changed on disk (Compare, Reload, or Overwrite)"
+                    }
+                    SaveOrigin::ManualDirect | SaveOrigin::ForceOverwrite => {
+                        "Save blocked: file changed on disk (Compare, Reload, or Overwrite)"
+                    }
+                });
                 self.trigger_git_refresh(cx);
             }
             Err(err) => {
-                self.set_status_notice(format!("Save failed: {err}"));
+                self.set_status_notice(match origin {
+                    SaveOrigin::Auto => format!("Auto-save failed: {err}"),
+                    SaveOrigin::ManualDirect | SaveOrigin::ForceOverwrite => {
+                        format!("Save failed: {err}")
+                    }
+                });
             }
         }
         cx.notify();
-    }
-
-    pub fn save_active_code_tab(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.tabs.active_id()
-            && self.code_editors.contains_key(&id)
-        {
-            self.save_code_tab(id, cx);
-        }
     }
 
     pub fn open_web_tab(
@@ -1767,6 +2122,10 @@ impl OveWorkbench {
                     self.suppress_editor_change_tab = None;
                     buf_bytes = editor.read(cx).text().len();
                 }
+                self.auto_save_scheduler.cancel(tab_id);
+                let ver = self.tab_edit_versions.entry(tab_id).or_insert(0);
+                *ver = ver.wrapping_add(1);
+                self.latest_format_seq.remove(&tab_id);
                 self.pending_editor_history_op.remove(&tab_id);
                 self.code_savepoints
                     .entry(tab_id)
@@ -1986,6 +2345,9 @@ impl OveWorkbench {
         self.code_editors.remove(&id);
         self.code_savepoints.remove(&id);
         self.pending_editor_history_op.remove(&id);
+        self.auto_save_scheduler.cancel(id);
+        self.tab_edit_versions.remove(&id);
+        self.latest_format_seq.remove(&id);
         self.diff_contents.remove(&id);
         self.diff_loading.remove(&id);
         self.diff_scheduler.cancel_tab(id);
@@ -2154,6 +2516,10 @@ impl OveWorkbench {
         self.code_savepoints.clear();
         self.pending_editor_history_op.clear();
         self.suppress_editor_change_tab = None;
+        self.auto_save_scheduler.clear();
+        self.tab_edit_versions.clear();
+        self.latest_format_seq.clear();
+        self.bg_format_results.lock().clear();
         self.diff_contents.clear();
         self.diff_loading.clear();
         self.diff_scheduler.clear();
@@ -3221,6 +3587,10 @@ impl OveWorkbench {
             for (tab_id, action) in actions {
                 match action {
                     DiskSyncAction::ReloadClean => {
+                        self.auto_save_scheduler.cancel(tab_id);
+                        let ver = self.tab_edit_versions.entry(tab_id).or_insert(0);
+                        *ver = ver.wrapping_add(1);
+                        self.latest_format_seq.remove(&tab_id);
                         if let Some(tab) = self.tabs.tab_mut(tab_id)
                             && let TabKind::Code(code) = &mut tab.kind
                         {
@@ -3244,6 +3614,7 @@ impl OveWorkbench {
                         any_dirty = true;
                     }
                     DiskSyncAction::ConflictDirty => {
+                        self.auto_save_scheduler.cancel(tab_id);
                         self.set_status_notice(format!(
                             "External change in {} (unsaved buffer kept)",
                             item.relative_path
@@ -3252,6 +3623,24 @@ impl OveWorkbench {
                     }
                 }
             }
+        }
+
+        // 3d. Apply completed off-UI-thread Ctrl+S format-and-save jobs.
+        let format_results: Vec<BgFormatResult> = {
+            let mut guard = self.bg_format_results.lock();
+            std::mem::take(&mut *guard)
+        };
+        for res in format_results {
+            if self.finish_format_and_save_code_tab(res, window, cx) {
+                any_dirty = true;
+            }
+        }
+
+        // 3e. Fire debounced ~1s idle auto-saves (VS Code afterDelay style).
+        let due_auto_saves = self.auto_save_scheduler.take_due(tick_count);
+        for tab_id in due_auto_saves {
+            self.auto_save_code_tab(tab_id, cx);
+            any_dirty = true;
         }
 
         // 4. Drain real-time OS filesystem watcher with ~96ms quiet debounce to coalesce bursts.
@@ -3522,7 +3911,7 @@ impl OveWorkbench {
                 cx.stop_propagation();
             }
             "s" => {
-                self.save_active_code_tab(cx);
+                self.format_and_save_active_code_tab(cx);
                 cx.stop_propagation();
             }
             "w" => {
@@ -5176,5 +5565,60 @@ mod web_focus_tests {
             None,
             ""
         ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn auto_save_scheduler_debounces_1s_idle_and_format_guard_drops_stale_results() {
+        let mut sched = super::AutoSaveScheduler::default();
+
+        // Typing at tick 10 schedules auto-save at 10 + 63 = 73 (~1.0 s).
+        sched.schedule(1, 10);
+        assert!(sched.take_due(50).is_empty());
+
+        // Continued typing at tick 50 resets the ~1s idle deadline to 113.
+        sched.schedule(1, 50);
+        assert!(sched.take_due(73).is_empty());
+        assert!(sched.take_due(112).is_empty());
+        assert_eq!(sched.take_due(113), vec![1]);
+        assert!(sched.take_due(200).is_empty());
+
+        // Cancelling (e.g. undo back to savepoint or manual Ctrl+S) prevents firing.
+        sched.schedule(2, 200);
+        sched.cancel(2);
+        assert!(sched.take_due(300).is_empty());
+
+        // Format result guard accepts matching workspace/edit/seq and rejects stale ones.
+        assert!(super::should_apply_bg_format_result(1, 1, 5, 5, 10, Some(10)));
+        assert!(
+            !super::should_apply_bg_format_result(1, 2, 5, 5, 10, Some(10)),
+            "stale workspace generation"
+        );
+        assert!(
+            !super::should_apply_bg_format_result(1, 1, 5, 6, 10, Some(10)),
+            "user typed after Ctrl+S"
+        );
+        assert!(
+            !super::should_apply_bg_format_result(1, 1, 5, 5, 10, Some(11)),
+            "superseded by newer Ctrl+S"
+        );
+
+        // Cursor clamping stays safely within shortened formatted text.
+        let pos = super::Position {
+            line: 5,
+            character: 20,
+        };
+        let clamped = super::clamp_cursor_position(pos, "fn main() {}\n");
+        assert_eq!(clamped.line, 1);
+        assert_eq!(clamped.character, 0);
+
+        let mid = super::clamp_cursor_position(
+            super::Position {
+                line: 0,
+                character: 50,
+            },
+            "fn main() {}\nlet x = 1;",
+        );
+        assert_eq!(mid.line, 0);
+        assert_eq!(mid.character, 12);
     }
 }

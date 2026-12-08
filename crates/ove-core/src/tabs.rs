@@ -432,7 +432,7 @@ impl TabManager {
                 && code.relative_path == relative_path
                 && code.disk_snapshot != disk_content
             {
-                if code.dirty {
+                if code.dirty || code.disk_conflict {
                     code.disk_conflict = true;
                     actions.push((tab.id, DiskSyncAction::ConflictDirty));
                 } else {

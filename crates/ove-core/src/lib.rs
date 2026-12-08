@@ -1,4 +1,5 @@
 pub mod files;
+pub mod format;
 pub mod git;
 pub mod layout;
 pub mod search;
@@ -12,6 +13,7 @@ pub use files::{
     delete_in_workspace, language_from_path, logical_line_end_col_and_indent, read_code_file,
     rename_in_workspace, save_code_file_checked, strip_windows_verbatim_prefix,
 };
+pub use format::{FormatOutcome, format_code, language_has_formatter_candidates};
 pub use git::{
     DiffLine, DiffLineKind, FileChangeKind, GitDiffSummary, GitFileStat, GitPatchResult,
     compute_hunk_diff, compute_line_diff, git_checkout_branch, git_commit, git_list_branches,
