@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::input::{Escape as InputEscape, Input, Textarea};
 use gpui_kit::component::scroll::{ScrollableElement, Scrollbar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -84,6 +84,7 @@ fn render_segmented_bar(
             p,
             cx.listener(|this, _, _, cx| {
                 this.files_context_menu = None;
+                this.dismiss_blank_create_action_if_empty(cx);
                 this.left_tab = LeftTab::Diff;
                 this.trigger_git_refresh(cx);
                 cx.notify();
@@ -348,6 +349,7 @@ fn render_visible_tree_range(
                         action_focused,
                         action_error.is_some(),
                         p,
+                        cx,
                     )
                     .into_any_element(),
                 );
@@ -1844,6 +1846,7 @@ fn render_inline_tree_input(
     focused: bool,
     has_err: bool,
     p: OvePalette,
+    cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
     let icon_asset = if is_dir {
         "ove-icons/folder.svg"
@@ -1859,6 +1862,16 @@ fn render_inline_tree_input(
         .pr(px(8.))
         .flex()
         .items_center()
+        .capture_action(cx.listener(|this, _: &InputEscape, _, cx| {
+            this.cancel_file_tree_action(cx);
+            cx.stop_propagation();
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, _| {
+                this.suppress_blank_create_mouse_up = true;
+            }),
+        )
         .children((0..depth).map(|_| {
             div()
                 .w(px(14.))

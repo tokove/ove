@@ -742,6 +742,7 @@ pub struct OveWorkbench {
     pub file_action: Option<FileTreeAction>,
     pub file_action_error: Option<String>,
     pub file_action_input: Entity<InputState>,
+    pub(crate) suppress_blank_create_mouse_up: bool,
     pub recent_history: RecentHistory,
 
     // Git diff
@@ -894,7 +895,9 @@ impl OveWorkbench {
                     this.set_focus_zone(FocusZone::Search);
                     cx.notify();
                 }
-                _ => {}
+                InputEvent::Blur => {
+                    this.dismiss_blank_create_action_if_empty(cx);
+                }
             },
         ));
 
@@ -951,6 +954,7 @@ impl OveWorkbench {
             file_action: None,
             file_action_error: None,
             file_action_input,
+            suppress_blank_create_mouse_up: false,
             recent_history,
             git_summary: GitDiffSummary::default(),
             git_file_status_map: HashMap::new(),
@@ -2239,6 +2243,7 @@ impl OveWorkbench {
         pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_blank_create_action_if_empty(cx);
         self.selected_tree_path = match &target {
             FilesContextMenuTarget::Root => None,
             FilesContextMenuTarget::Dir(rel) | FilesContextMenuTarget::File(rel) => {
@@ -2290,6 +2295,7 @@ impl OveWorkbench {
             expand_dir_and_ancestors(&mut self.collapsed_dirs, dir);
         }
         self.file_action = Some(FileTreeAction::NewFile { parent_dir });
+        self.suppress_blank_create_mouse_up = true;
         self.rebuild_visible_tree_rows();
         self.scroll_inline_tree_input_into_view();
         self.file_action_input.update(cx, |s, cx| {
@@ -2314,6 +2320,7 @@ impl OveWorkbench {
             expand_dir_and_ancestors(&mut self.collapsed_dirs, dir);
         }
         self.file_action = Some(FileTreeAction::NewFolder { parent_dir });
+        self.suppress_blank_create_mouse_up = true;
         self.rebuild_visible_tree_rows();
         self.scroll_inline_tree_input_into_view();
         self.file_action_input.update(cx, |s, cx| {
@@ -2361,8 +2368,16 @@ impl OveWorkbench {
     pub fn cancel_file_tree_action(&mut self, cx: &mut Context<Self>) {
         self.file_action = None;
         self.file_action_error = None;
+        self.suppress_blank_create_mouse_up = false;
         self.rebuild_visible_tree_rows();
         cx.notify();
+    }
+
+    pub fn dismiss_blank_create_action_if_empty(&mut self, cx: &mut Context<Self>) {
+        let raw_val = self.file_action_input.read(cx).value().to_string();
+        if should_dismiss_file_action_on_outside_click(self.file_action.as_ref(), &raw_val) {
+            self.cancel_file_tree_action(cx);
+        }
     }
 
     pub fn submit_file_tree_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4061,9 +4076,19 @@ impl Render for OveWorkbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.suppress_blank_create_mouse_up = false;
                     if this.files_context_menu.take().is_some() {
                         cx.notify();
                     }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if std::mem::take(&mut this.suppress_blank_create_mouse_up) {
+                        return;
+                    }
+                    this.dismiss_blank_create_action_if_empty(cx);
                 }),
             )
             .size_full()
@@ -4147,6 +4172,16 @@ pub(crate) fn resolve_workbench_column_widths(
         }
     }
     (sb, tm, true)
+}
+
+pub(crate) fn should_dismiss_file_action_on_outside_click(
+    action: Option<&FileTreeAction>,
+    input_value: &str,
+) -> bool {
+    matches!(
+        action,
+        Some(FileTreeAction::NewFile { .. } | FileTreeAction::NewFolder { .. })
+    ) && input_value.trim().is_empty()
 }
 
 pub(crate) fn join_create_path(parent_dir: Option<&str>, name: &str) -> Result<String, &'static str> {
@@ -5105,5 +5140,41 @@ mod web_focus_tests {
         let hits = index.search(&paths, "release.dev", 50);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "config/release.dev");
+    }
+
+    #[::core::prelude::v1::test]
+    fn blank_create_input_dismisses_on_outside_click_only_when_empty_or_whitespace() {
+        let new_file = super::FileTreeAction::NewFile {
+            parent_dir: Some("src".into()),
+        };
+        let new_folder = super::FileTreeAction::NewFolder { parent_dir: None };
+        let rename = super::FileTreeAction::Rename {
+            target: "src/main.rs".into(),
+        };
+
+        assert!(super::should_dismiss_file_action_on_outside_click(
+            Some(&new_file),
+            ""
+        ));
+        assert!(super::should_dismiss_file_action_on_outside_click(
+            Some(&new_file),
+            "   \t  "
+        ));
+        assert!(super::should_dismiss_file_action_on_outside_click(
+            Some(&new_folder),
+            "  "
+        ));
+        assert!(!super::should_dismiss_file_action_on_outside_click(
+            Some(&new_file),
+            "mod.rs"
+        ));
+        assert!(!super::should_dismiss_file_action_on_outside_click(
+            Some(&rename),
+            ""
+        ));
+        assert!(!super::should_dismiss_file_action_on_outside_click(
+            None,
+            ""
+        ));
     }
 }
