@@ -426,6 +426,38 @@ fn format_display_host(url: &Url) -> String {
     }
 }
 
+/// Formats a URL as `host[:port][/path][?query][#fragment]` without scheme or trailing slash
+/// so distinct pages on the same host (e.g. `github.com/tokove/ove` and
+/// `github.com/microsoft/vscode`) remain distinguishable when no unique page title is available.
+pub fn format_url_host_and_path(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return trimmed
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string();
+    };
+    let mut out = format_display_host(&parsed);
+    let path = parsed.path().trim_end_matches('/');
+    if !path.is_empty() {
+        out.push_str(path);
+    }
+    if let Some(q) = parsed.query()
+        && !q.is_empty()
+    {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = parsed.fragment()
+        && !f.is_empty()
+    {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
 fn looks_like_code_filename(token: &str) -> bool {
     if let Some((_, ext)) = token.rsplit_once('.') {
         CODE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
@@ -1200,6 +1232,31 @@ mod tests {
                 url: "https://www.google.com/search?q=a%2Bb+%26+c".into(),
                 engine_name: "Google",
             }
+        );
+    }
+
+    #[test]
+    fn formats_url_host_and_path_for_same_site_disambiguation() {
+        assert_eq!(
+            format_url_host_and_path("https://github.com/tokove/ove"),
+            "github.com/tokove/ove"
+        );
+        assert_eq!(
+            format_url_host_and_path("https://github.com/microsoft/vscode/"),
+            "github.com/microsoft/vscode"
+        );
+        assert_eq!(format_url_host_and_path("https://github.com/"), "github.com");
+        assert_eq!(
+            format_url_host_and_path("http://localhost:3000/"),
+            "localhost:3000"
+        );
+        assert_eq!(
+            format_url_host_and_path("http://localhost:3000/spa/view-b"),
+            "localhost:3000/spa/view-b"
+        );
+        assert_eq!(
+            format_url_host_and_path("https://news.ycombinator.com/item?id=123#top"),
+            "news.ycombinator.com/item?id=123#top"
         );
     }
 

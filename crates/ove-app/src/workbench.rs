@@ -19,9 +19,10 @@ use ove_core::{
     SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
     TelemetryTracker, WebSearchTarget, WorkspaceLayoutState, WorkspaceWatcher,
     canonicalize_workspace_path, chunks_match_disk_snapshot, create_dir_in_workspace,
-    create_file_in_workspace, delete_in_workspace, format_code, language_from_path,
-    language_has_formatter_candidates, logical_line_end_col_and_indent, parse_file_line_query,
-    read_code_file, rename_in_workspace, resolve_web_search_input, save_code_file_checked,
+    create_file_in_workspace, delete_in_workspace, format_code, format_url_host_and_path,
+    language_from_path, language_has_formatter_candidates, logical_line_end_col_and_indent,
+    parse_file_line_query, read_code_file, rename_in_workspace, resolve_web_search_input,
+    save_code_file_checked,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -115,13 +116,24 @@ pub(crate) fn derive_web_tab_title(document_title: Option<&str>, url: &str) -> S
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentWebEntry {
     pub url: String,
-    pub display_host: String,
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RecentHistory {
     pub files: Vec<String>,
     pub webs: Vec<RecentWebEntry>,
+}
+
+fn normalize_recent_title(title: Option<&str>) -> Option<String> {
+    title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(ToString::to_string)
+}
+
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
 }
 
 impl RecentHistory {
@@ -133,10 +145,88 @@ impl RecentHistory {
         self.files.truncate(Self::MAX_PER_GROUP);
     }
 
-    pub fn record_web(&mut self, url: String, display_host: String) {
+    /// Records or promotes a web URL in Recent history (keyed strictly by full URL).
+    /// Preserves an existing non-empty page title when `title` is `None`.
+    pub fn record_web(&mut self, url: String, title: Option<String>) {
+        let existing_title = self
+            .webs
+            .iter()
+            .find(|w| w.url == url)
+            .and_then(|w| w.title.clone());
+        let resolved_title = normalize_recent_title(title.as_deref()).or(existing_title);
         self.webs.retain(|w| w.url != url);
-        self.webs.insert(0, RecentWebEntry { url, display_host });
+        self.webs.insert(
+            0,
+            RecentWebEntry {
+                url,
+                title: resolved_title,
+            },
+        );
         self.webs.truncate(Self::MAX_PER_GROUP);
+    }
+
+    /// Updates Recent web history when a live WebView reports a title change or navigation.
+    /// - On the same URL, updates only an existing entry (never resurrects deleted items).
+    /// - On a trivial trailing-slash redirect for an untitled entry, upgrades its URL in place.
+    /// - On navigation to a distinct HTTP(S) URL, records the new page by full URL.
+    pub fn sync_web_navigation(
+        &mut self,
+        prev_url: &str,
+        current_url: &str,
+        document_title: Option<&str>,
+    ) {
+        if !is_http_url(current_url) {
+            return;
+        }
+        let clean_title = normalize_recent_title(document_title);
+        if current_url == prev_url {
+            if let Some(entry) = self.webs.iter_mut().find(|w| w.url == current_url)
+                && let Some(t) = clean_title
+            {
+                entry.title = Some(t);
+            }
+            return;
+        }
+
+        if prev_url.trim_end_matches('/') == current_url.trim_end_matches('/')
+            && !self.webs.iter().any(|w| w.url == current_url)
+            && let Some(entry) = self
+                .webs
+                .iter_mut()
+                .find(|w| w.url == prev_url && w.title.is_none())
+        {
+            entry.url = current_url.to_string();
+            if let Some(t) = clean_title {
+                entry.title = Some(t);
+            }
+            return;
+        }
+
+        self.record_web(current_url.to_string(), clean_title);
+    }
+
+    /// Computes display labels for `self.webs`:
+    /// - Prefers the webpage title when present and unique across `self.webs`.
+    /// - Falls back to `host[/path][?query][#fragment]` (e.g. `github.com/tokove/ove`) whenever
+    ///   the title is missing or shared by another Recent entry.
+    pub fn web_display_labels(&self) -> Vec<String> {
+        let mut title_counts: HashMap<String, usize> = HashMap::new();
+        for entry in &self.webs {
+            if let Some(t) = entry.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                *title_counts.entry(t.to_lowercase()).or_insert(0) += 1;
+            }
+        }
+        self.webs
+            .iter()
+            .map(|entry| {
+                if let Some(t) = entry.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && title_counts.get(&t.to_lowercase()).copied().unwrap_or(0) == 1
+                {
+                    return t.to_string();
+                }
+                format_url_host_and_path(&entry.url)
+            })
+            .collect()
     }
 
     pub fn remove_file(&mut self, rel_path: &str) -> bool {
@@ -1881,7 +1971,14 @@ impl OveWorkbench {
             self.web_zoom_toasts.init_tab(tab_id);
         }
 
-        self.record_recent_web(url, display_host);
+        let live_title = if newly_created {
+            None
+        } else {
+            self.web_hosts
+                .get(&tab_id)
+                .and_then(|h| h.read(cx).snapshot().document_title)
+        };
+        self.record_recent_web(url, live_title);
         self.scroll_active_tab_into_view();
         self.sync_webview_visibility(cx);
         self.set_focus_zone(FocusZone::WebView);
@@ -1955,8 +2052,8 @@ impl OveWorkbench {
             web.url = url.clone();
             let host = derive_web_tab_title(None, &url);
             web.title = host.clone();
-            tab.title = host.clone();
-            self.record_recent_web(url, host);
+            tab.title = host;
+            self.record_recent_web(url, None);
         }
         cx.notify();
     }
@@ -3490,12 +3587,21 @@ impl OveWorkbench {
             let snap = host.read(cx).snapshot();
             pending_new_tabs.extend(host.read(cx).take_new_window_requests());
             let title = derive_web_tab_title(snap.document_title.as_deref(), &snap.current_url);
+            let mut prev_url = None;
             if let Some(tab) = self.tabs.tab_mut(tab_id)
                 && let TabKind::Web(web) = &mut tab.kind
             {
+                prev_url = Some(web.url.clone());
                 web.url = snap.current_url.clone();
                 web.title = title.clone();
                 tab.title = title;
+            }
+            if let Some(prev_url) = prev_url {
+                self.recent_history.sync_web_navigation(
+                    &prev_url,
+                    &snap.current_url,
+                    snap.document_title.as_deref(),
+                );
             }
             self.web_zoom_toasts
                 .on_zoom_observed(tab_id, snap.zoom_percent, tick_count);
@@ -3834,8 +3940,8 @@ impl OveWorkbench {
         self.recent_history.record_file(rel_path);
     }
 
-    fn record_recent_web(&mut self, url: String, display_host: String) {
-        self.recent_history.record_web(url, display_host);
+    fn record_recent_web(&mut self, url: String, title: Option<String>) {
+        self.recent_history.record_web(url, title);
     }
 
     pub fn remove_recent_file(&mut self, rel_path: &str, cx: &mut Context<Self>) {
@@ -5143,10 +5249,14 @@ mod web_focus_tests {
         hist.record_file("src/a.rs");
         assert_eq!(hist.files, vec!["src/a.rs", "src/b.rs"]);
 
-        hist.record_web("https://docs.rs/gpui".into(), "docs.rs".into());
-        hist.record_web("http://localhost:3000/".into(), "localhost:3000".into());
+        hist.record_web("https://docs.rs/gpui".into(), None);
+        hist.record_web("http://localhost:3000/".into(), None);
         assert_eq!(hist.webs.len(), 2);
         assert_eq!(hist.webs[0].url, "http://localhost:3000/");
+        assert_eq!(
+            hist.web_display_labels(),
+            vec!["localhost:3000", "docs.rs/gpui"]
+        );
 
         assert!(hist.remove_file("src/a.rs"));
         assert_eq!(hist.files, vec!["src/b.rs"]);
@@ -5155,6 +5265,77 @@ mod web_focus_tests {
         assert!(hist.remove_web("http://localhost:3000/"));
         assert_eq!(hist.webs.len(), 1);
         assert_eq!(hist.webs[0].url, "https://docs.rs/gpui");
+    }
+
+    #[::core::prelude::v1::test]
+    fn recent_web_disambiguates_same_site_pages_by_title_or_host_and_path() {
+        let mut hist = super::RecentHistory::default();
+        hist.record_web("https://github.com/tokove/ove".into(), None);
+        hist.record_web("https://github.com/microsoft/vscode".into(), None);
+
+        // Two pages on the same host remain distinct entries keyed by full URL.
+        assert_eq!(hist.webs.len(), 2);
+        // Without titles, host + path distinguishes them.
+        assert_eq!(
+            hist.web_display_labels(),
+            vec!["github.com/microsoft/vscode", "github.com/tokove/ove"]
+        );
+
+        // Unique titles take precedence once WebView reports document_title.
+        hist.sync_web_navigation(
+            "https://github.com/tokove/ove",
+            "https://github.com/tokove/ove",
+            Some("tokove/ove: Desktop code editor"),
+        );
+        hist.sync_web_navigation(
+            "https://github.com/microsoft/vscode",
+            "https://github.com/microsoft/vscode",
+            Some("microsoft/vscode: Visual Studio Code"),
+        );
+        assert_eq!(
+            hist.web_display_labels(),
+            vec![
+                "microsoft/vscode: Visual Studio Code",
+                "tokove/ove: Desktop code editor",
+            ]
+        );
+
+        // Re-opening an already-titled entry with `None` preserves its stored title.
+        hist.record_web("https://github.com/tokove/ove".into(), None);
+        assert_eq!(
+            hist.web_display_labels(),
+            vec![
+                "tokove/ove: Desktop code editor",
+                "microsoft/vscode: Visual Studio Code",
+            ]
+        );
+
+        // When two entries share the exact same title, both fall back to host + path.
+        hist.sync_web_navigation(
+            "https://github.com/tokove/ove",
+            "https://github.com/tokove/ove",
+            Some("GitHub"),
+        );
+        hist.sync_web_navigation(
+            "https://github.com/microsoft/vscode",
+            "https://github.com/microsoft/vscode",
+            Some("GitHub"),
+        );
+        assert_eq!(
+            hist.web_display_labels(),
+            vec!["github.com/tokove/ove", "github.com/microsoft/vscode"]
+        );
+
+        // Removing one colliding entry lets the remaining entry display its title again,
+        // and subsequent same-URL title ticks never resurrect a deleted entry.
+        assert!(hist.remove_web("https://github.com/microsoft/vscode"));
+        assert_eq!(hist.web_display_labels(), vec!["GitHub"]);
+        hist.sync_web_navigation(
+            "https://github.com/microsoft/vscode",
+            "https://github.com/microsoft/vscode",
+            Some("GitHub"),
+        );
+        assert_eq!(hist.webs.len(), 1);
     }
 
     #[::core::prelude::v1::test]

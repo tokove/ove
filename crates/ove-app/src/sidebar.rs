@@ -8,7 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ove_core::{
     FileChangeKind, GitDiffSummary, SearchIntent, SearchMatch, WebSearchTarget,
-    parse_file_line_query,
+    format_url_host_and_path, parse_file_line_query,
 };
 
 use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_icon};
@@ -1087,6 +1087,8 @@ fn render_search_panel(
                 WebSearchTarget::DirectUrl { url, display_host } => {
                     let url_click = url.clone();
                     let host_click = display_host.clone();
+                    let preview_label = format_url_host_and_path(&url);
+                    let tip_url = url.clone();
                     div()
                         .flex_1()
                         .min_h_0()
@@ -1113,6 +1115,9 @@ fn render_search_panel(
                                 .flex()
                                 .items_center()
                                 .gap(px(7.))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip_url.clone()).build(window, cx)
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_web_tab(
                                         url_click.clone(),
@@ -1130,7 +1135,7 @@ fn render_search_panel(
                                         .text_size(px(12.5))
                                         .text_color(p.text)
                                         .truncate()
-                                        .child(display_host),
+                                        .child(preview_label),
                                 )
                                 .child(
                                     div()
@@ -1580,64 +1585,78 @@ fn render_recent_list(
                             .child("No recent pages"),
                     )
                 })
-                .children(recent.webs.iter().enumerate().map(|(idx, entry)| {
-                    let u = entry.url.clone();
-                    let u_rm = entry.url.clone();
-                    let h = entry.display_host.clone();
-                    let tip_url = entry.url.clone();
-                    let group_name = SharedString::from(format!("recent-web-{idx}"));
+                .children({
+                    let web_labels = recent.web_display_labels();
+                    recent
+                        .webs
+                        .iter()
+                        .zip(web_labels)
+                        .enumerate()
+                        .map(|(idx, (entry, label))| {
+                            let u = entry.url.clone();
+                            let u_rm = entry.url.clone();
+                            let open_title = entry
+                                .title
+                                .clone()
+                                .unwrap_or_else(|| label.clone());
+                            let tip_url = entry.url.clone();
+                            let group_name = SharedString::from(format!("recent-web-{idx}"));
 
-                    div()
-                        .id(("recent-web-row", idx))
-                        .group(group_name.clone())
-                        .h(px(24.))
-                        .w_full()
-                        .pl(px(12.))
-                        .pr(px(6.))
-                        .overflow_hidden()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .tooltip(move |window, cx| Tooltip::new(tip_url.clone()).build(window, cx))
-                        .hover(|s| s.bg(p.hover))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_web_tab(u.clone(), h.clone(), window, cx);
-                        }))
-                        .child(ove_color_icon("ove-icons/globe.svg"))
-                        .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.5))
-                                .text_color(p.text)
-                                .truncate()
-                                .child(entry.display_host.clone()),
-                        )
-                        .child(
-                            div()
-                                .id(("recent-web-rm", idx))
-                                .w(px(18.))
-                                .h(px(18.))
-                                .flex_none()
-                                .rounded(px(4.))
+                                .id(("recent-web-row", idx))
+                                .group(group_name.clone())
+                                .h(px(24.))
+                                .w_full()
+                                .pl(px(12.))
+                                .pr(px(6.))
+                                .overflow_hidden()
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .opacity(0.0)
-                                .group_hover(group_name, |s| s.opacity(1.0))
-                                .hover(move |s| s.bg(p.border))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Remove from recent").build(window, cx)
+                                .gap(px(6.))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip_url.clone()).build(window, cx)
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.remove_recent_web(&u_rm, cx);
+                                .hover(|s| s.bg(p.hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_web_tab(u.clone(), open_title.clone(), window, cx);
                                 }))
-                                .child(ove_icon(IconName::X, 11., p.dim)),
-                        )
-                })),
+                                .child(ove_color_icon("ove-icons/globe.svg"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.5))
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .id(("recent-web-rm", idx))
+                                        .w(px(18.))
+                                        .h(px(18.))
+                                        .flex_none()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(0.0)
+                                        .group_hover(group_name, |s| s.opacity(1.0))
+                                        .hover(move |s| s.bg(p.border))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Remove from recent").build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.remove_recent_web(&u_rm, cx);
+                                        }))
+                                        .child(ove_icon(IconName::X, 11., p.dim)),
+                                )
+                        })
+                        .collect::<Vec<_>>()
+                }),
         )
 }
 
