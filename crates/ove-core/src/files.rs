@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
@@ -237,36 +237,134 @@ pub fn read_code_file_with_limit(path: &Path, limit_bytes: u64) -> anyhow::Resul
 
 /// Writes `new_text` to `path` only when the file still exists on disk and its current bytes
 /// match `expected_disk_snapshot` (unless `force` is `true`). Prevents auto-save and `Ctrl+S`
-/// from silently clobbering external edits or recreating externally deleted files.
+/// from silently clobbering external edits or recreating externally deleted files—even if the
+/// file is deleted or atomically replaced between reading and writing.
 pub fn save_code_file_checked(
     path: &Path,
     new_text: &str,
     expected_disk_snapshot: &str,
     force: bool,
 ) -> anyhow::Result<SaveCheckOutcome> {
-    if !force {
-        match fs::read(path) {
-            Ok(current_bytes) => {
-                if current_bytes != expected_disk_snapshot.as_bytes() {
-                    return Ok(SaveCheckOutcome::DiskConflict);
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(SaveCheckOutcome::DiskConflict);
-            }
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed to read disk state of {}", path.display()));
-            }
+    save_code_file_checked_inner(path, new_text, expected_disk_snapshot, force, || {})
+}
+
+fn save_code_file_checked_inner(
+    path: &Path,
+    new_text: &str,
+    expected_disk_snapshot: &str,
+    force: bool,
+    before_write: impl FnOnce(),
+) -> anyhow::Result<SaveCheckOutcome> {
+    if force {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to recreate parent dir {}", parent.display()))?;
         }
-    } else if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to recreate parent dir {}", parent.display()))?;
+        fs::write(path, new_text).with_context(|| format!("failed to write {}", path.display()))?;
+        return Ok(SaveCheckOutcome::Saved);
     }
-    fs::write(path, new_text).with_context(|| format!("failed to write {}", path.display()))?;
+
+    // Open WITHOUT `.create(true)` (`O_RDWR` on Unix / `OPEN_EXISTING` on Windows) so a
+    // non-force save can NEVER create a new directory entry for an externally deleted file.
+    let mut file = match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SaveCheckOutcome::DiskConflict);
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to open {} for checked save", path.display()));
+        }
+    };
+
+    let mut current_bytes = Vec::new();
+    file.read_to_end(&mut current_bytes)
+        .with_context(|| format!("failed to read disk state of {}", path.display()))?;
+    if current_bytes != expected_disk_snapshot.as_bytes() {
+        return Ok(SaveCheckOutcome::DiskConflict);
+    }
+
+    before_write();
+
+    // Verify the open handle is still linked at `path` (catches external unlink or atomic
+    // rename-replace racing between read and write).
+    if !handle_still_linked_at_path(&file, path)? {
+        return Ok(SaveCheckOutcome::DiskConflict);
+    }
+
+    file.set_len(0)
+        .with_context(|| format!("failed to truncate {}", path.display()))?;
+    file.seek(SeekFrom::Start(0))
+        .with_context(|| format!("failed to seek {}", path.display()))?;
+    file.write_all(new_text.as_bytes())
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    file.flush()
+        .with_context(|| format!("failed to flush {}", path.display()))?;
+
+    let still_linked = handle_still_linked_at_path(&file, path)?;
+    drop(file);
+    if !still_linked {
+        return Ok(SaveCheckOutcome::DiskConflict);
+    }
+    #[cfg(windows)]
+    {
+        // On Windows, a delete-pending file disappears once our handle closes.
+        if matches!(
+            fs::metadata(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return Ok(SaveCheckOutcome::DiskConflict);
+        }
+    }
+
     Ok(SaveCheckOutcome::Saved)
+}
+
+fn handle_still_linked_at_path(file: &fs::File, path: &Path) -> anyhow::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let fd_meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat open handle for {}", path.display()))?;
+        if fd_meta.nlink() == 0 {
+            return Ok(false);
+        }
+        match fs::metadata(path) {
+            Ok(path_meta) => {
+                Ok(path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err)
+                .with_context(|| format!("failed to stat {} during checked save", path.display())),
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = file;
+        match fs::metadata(path) {
+            Ok(_) => Ok(true),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err)
+                .with_context(|| format!("failed to stat {} during checked save", path.display())),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(path.exists())
+    }
 }
 
 /// Strips the Windows extended-length verbatim path prefix (`\\?\` or `\\?\UNC\`)
@@ -655,6 +753,44 @@ mod tests {
             SaveCheckOutcome::Saved
         );
         assert_eq!(fs::read_to_string(&nested).unwrap(), "v1\n");
+
+        // Race test 1: file is deleted AFTER read+snapshot verification and BEFORE write.
+        // Checked save MUST return DiskConflict and MUST NOT recreate the deleted file.
+        let race_del = dir.join("race_deleted.rs");
+        fs::write(&race_del, "v1\n").unwrap();
+        let race_del_hook = race_del.clone();
+        assert_eq!(
+            save_code_file_checked_inner(&race_del, "v2_editor\n", "v1\n", false, move || {
+                fs::remove_file(&race_del_hook).unwrap();
+            })
+            .unwrap(),
+            SaveCheckOutcome::DiskConflict
+        );
+        assert!(
+            !race_del.exists(),
+            "file deleted between read and write must never be recreated"
+        );
+
+        // Race test 2 (Unix): file is atomically unlinked & replaced by a different inode
+        // between read and write; checked save MUST detect conflict and leave replacement intact.
+        #[cfg(unix)]
+        {
+            let race_rep = dir.join("race_replaced.rs");
+            fs::write(&race_rep, "v1\n").unwrap();
+            let race_rep_hook = race_rep.clone();
+            assert_eq!(
+                save_code_file_checked_inner(&race_rep, "v2_editor\n", "v1\n", false, move || {
+                    fs::remove_file(&race_rep_hook).unwrap();
+                    fs::write(&race_rep_hook, "v_replaced_external\n").unwrap();
+                })
+                .unwrap(),
+                SaveCheckOutcome::DiskConflict
+            );
+            assert_eq!(
+                fs::read_to_string(&race_rep).unwrap(),
+                "v_replaced_external\n"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
