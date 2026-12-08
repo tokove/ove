@@ -1146,13 +1146,10 @@ fn render_search_panel(
                         )
                         .into_any_element()
                 }
-                WebSearchTarget::SearchQuery {
-                    query,
-                    url,
-                    engine_name,
-                } => {
+                WebSearchTarget::SearchQuery { query, url } => {
                     let url_click = url.clone();
-                    let title_click = format!("{query} — {engine_name}");
+                    let title_click = query.clone();
+                    let row_label = format_web_search_row_label(&query);
                     div()
                         .flex_1()
                         .min_h_0()
@@ -1196,7 +1193,7 @@ fn render_search_panel(
                                         .text_size(px(12.5))
                                         .text_color(p.text)
                                         .truncate()
-                                        .child(format!("Search {engine_name} for \"{query}\"")),
+                                        .child(row_label),
                                 )
                                 .child(
                                     div()
@@ -1596,9 +1593,11 @@ fn render_recent_list(
                             let u = entry.url.clone();
                             let u_rm = entry.url.clone();
                             let open_title = entry
-                                .title
+                                .search_query
                                 .clone()
+                                .or_else(|| entry.title.clone())
                                 .unwrap_or_else(|| label.clone());
+                            let is_search = entry.search_query.is_some();
                             let tip_url = entry.url.clone();
                             let group_name = SharedString::from(format!("recent-web-{idx}"));
 
@@ -1621,7 +1620,19 @@ fn render_recent_list(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_web_tab(u.clone(), open_title.clone(), window, cx);
                                 }))
-                                .child(ove_color_icon("ove-icons/globe.svg"))
+                                .child(if is_search {
+                                    div()
+                                        .w(px(14.))
+                                        .h(px(14.))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(ove_icon(IconName::Search, 12.5, p.dim))
+                                        .into_any_element()
+                                } else {
+                                    ove_color_icon("ove-icons/globe.svg").into_any_element()
+                                })
                                 .child(
                                     div()
                                         .flex_1()
@@ -1658,6 +1669,10 @@ fn render_recent_list(
                         .collect::<Vec<_>>()
                 }),
         )
+}
+
+pub(crate) fn format_web_search_row_label(query: &str) -> String {
+    format!("Search \u{201C}{query}\u{201D}")
 }
 
 pub(crate) fn compute_context_menu_origin(
@@ -2131,7 +2146,16 @@ pub(crate) fn middle_elide_with_indices(
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_context_menu_origin, middle_elide_with_indices};
+    use super::{
+        compute_context_menu_origin, format_web_search_row_label, middle_elide_with_indices,
+    };
+
+    #[::core::prelude::v1::test]
+    fn web_search_row_label_omits_search_engine_name() {
+        let label = format_web_search_row_label("gpui editor");
+        assert_eq!(label, "Search \u{201C}gpui editor\u{201D}");
+        assert!(!label.to_lowercase().contains("google"));
+    }
 
     #[::core::prelude::v1::test]
     fn context_menu_prefers_bottom_right_with_gap_and_flips_left_when_tight() {

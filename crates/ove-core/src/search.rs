@@ -176,15 +176,8 @@ pub fn classify_search_input(input: &str) -> SearchIntent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebSearchTarget {
     Empty,
-    DirectUrl {
-        url: String,
-        display_host: String,
-    },
-    SearchQuery {
-        query: String,
-        url: String,
-        engine_name: &'static str,
-    },
+    DirectUrl { url: String, display_host: String },
+    SearchQuery { query: String, url: String },
 }
 
 /// Builds a default search-engine URL (Google) for free-form web keywords.
@@ -196,6 +189,32 @@ pub fn build_web_search_url(query: &str) -> Option<String> {
     Url::parse_with_params("https://www.google.com/search", &[("q", trimmed)])
         .ok()
         .map(|u| u.to_string())
+}
+
+/// Extracts the user search query from a default search-engine URL (Google `/search?q=...`)
+/// so Recent history can display the bare keyword without leaking search-engine branding.
+pub fn extract_web_search_query(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let bare_host = host.strip_prefix("www.").unwrap_or(&host);
+    let is_google_host = bare_host
+        .strip_prefix("google.")
+        .is_some_and(|rest| !rest.is_empty() && rest.split('.').count() <= 2);
+    if !is_google_host || parsed.path() != "/search" {
+        return None;
+    }
+    parsed.query_pairs().find_map(|(k, v)| {
+        if k == "q" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    })
 }
 
 /// Resolves input entered in Search `Web` mode:
@@ -217,7 +236,6 @@ pub fn resolve_web_search_input(input: &str) -> WebSearchTarget {
         Some(url) => WebSearchTarget::SearchQuery {
             query: trimmed.to_string(),
             url,
-            engine_name: "Google",
         },
         None => WebSearchTarget::Empty,
     }
@@ -1222,7 +1240,6 @@ mod tests {
             WebSearchTarget::SearchQuery {
                 query: "rust gpui uniform_list".into(),
                 url: "https://www.google.com/search?q=rust+gpui+uniform_list".into(),
-                engine_name: "Google",
             }
         );
         assert_eq!(
@@ -1230,8 +1247,25 @@ mod tests {
             WebSearchTarget::SearchQuery {
                 query: "a+b & c".into(),
                 url: "https://www.google.com/search?q=a%2Bb+%26+c".into(),
-                engine_name: "Google",
             }
+        );
+        assert_eq!(
+            extract_web_search_query("https://www.google.com/search?q=gpui+editor"),
+            Some("gpui editor".into())
+        );
+        assert_eq!(
+            extract_web_search_query(
+                "https://www.google.com/search?q=gpui+editor&sca_esv=123&sei=abc"
+            ),
+            Some("gpui editor".into())
+        );
+        assert_eq!(
+            extract_web_search_query("https://google.co.jp/search?hl=en&q=rust+wry"),
+            Some("rust wry".into())
+        );
+        assert_eq!(
+            extract_web_search_query("https://github.com/tokove/ove?q=gpui"),
+            None
         );
     }
 

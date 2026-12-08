@@ -19,10 +19,10 @@ use ove_core::{
     SaveCheckOutcome, SearchIntent, SearchMatch, SplitAxis, TabId, TabKind, TabManager,
     TelemetryTracker, WebSearchTarget, WorkspaceLayoutState, WorkspaceWatcher,
     canonicalize_workspace_path, chunks_match_disk_snapshot, create_dir_in_workspace,
-    create_file_in_workspace, delete_in_workspace, format_code, format_url_host_and_path,
-    language_from_path, language_has_formatter_candidates, logical_line_end_col_and_indent,
-    parse_file_line_query, read_code_file, rename_in_workspace, resolve_web_search_input,
-    save_code_file_checked,
+    create_file_in_workspace, delete_in_workspace, extract_web_search_query, format_code,
+    format_url_host_and_path, language_from_path, language_has_formatter_candidates,
+    logical_line_end_col_and_indent, parse_file_line_query, read_code_file, rename_in_workspace,
+    resolve_web_search_input, save_code_file_checked,
 };
 use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url};
 use parking_lot::Mutex;
@@ -117,6 +117,7 @@ pub(crate) fn derive_web_tab_title(document_title: Option<&str>, url: &str) -> S
 pub struct RecentWebEntry {
     pub url: String,
     pub title: Option<String>,
+    pub search_query: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -145,9 +146,28 @@ impl RecentHistory {
         self.files.truncate(Self::MAX_PER_GROUP);
     }
 
-    /// Records or promotes a web URL in Recent history (keyed strictly by full URL).
+    /// Records or promotes a web URL in Recent history (keyed strictly by full URL for regular
+    /// pages, and by query for default search-engine results so search branding never leaks).
     /// Preserves an existing non-empty page title when `title` is `None`.
     pub fn record_web(&mut self, url: String, title: Option<String>) {
+        let search_query = extract_web_search_query(&url);
+        if let Some(ref query) = search_query {
+            let canonical_url = ove_core::build_web_search_url(query).unwrap_or(url);
+            self.webs.retain(|w| {
+                w.url != canonical_url && w.search_query.as_deref() != Some(query.as_str())
+            });
+            self.webs.insert(
+                0,
+                RecentWebEntry {
+                    url: canonical_url,
+                    title: None,
+                    search_query,
+                },
+            );
+            self.webs.truncate(Self::MAX_PER_GROUP);
+            return;
+        }
+
         let existing_title = self
             .webs
             .iter()
@@ -160,13 +180,16 @@ impl RecentHistory {
             RecentWebEntry {
                 url,
                 title: resolved_title,
+                search_query: None,
             },
         );
         self.webs.truncate(Self::MAX_PER_GROUP);
     }
 
     /// Updates Recent web history when a live WebView reports a title change or navigation.
-    /// - On the same URL, updates only an existing entry (never resurrects deleted items).
+    /// - On the same URL (or same search query redirect), updates only an existing non-search
+    ///   entry (never resurrects deleted items and never overwrites search queries with engine
+    ///   titles like `"gpui editor - Google Search"`).
     /// - On a trivial trailing-slash redirect for an untitled entry, upgrades its URL in place.
     /// - On navigation to a distinct HTTP(S) URL, records the new page by full URL.
     pub fn sync_web_navigation(
@@ -178,9 +201,16 @@ impl RecentHistory {
         if !is_http_url(current_url) {
             return;
         }
+        let prev_query = extract_web_search_query(prev_url);
+        let cur_query = extract_web_search_query(current_url);
+        if prev_query.is_some() && prev_query == cur_query {
+            return;
+        }
+
         let clean_title = normalize_recent_title(document_title);
         if current_url == prev_url {
             if let Some(entry) = self.webs.iter_mut().find(|w| w.url == current_url)
+                && entry.search_query.is_none()
                 && let Some(t) = clean_title
             {
                 entry.title = Some(t);
@@ -188,12 +218,13 @@ impl RecentHistory {
             return;
         }
 
-        if prev_url.trim_end_matches('/') == current_url.trim_end_matches('/')
+        if cur_query.is_none()
+            && prev_url.trim_end_matches('/') == current_url.trim_end_matches('/')
             && !self.webs.iter().any(|w| w.url == current_url)
             && let Some(entry) = self
                 .webs
                 .iter_mut()
-                .find(|w| w.url == prev_url && w.title.is_none())
+                .find(|w| w.url == prev_url && w.title.is_none() && w.search_query.is_none())
         {
             entry.url = current_url.to_string();
             if let Some(t) = clean_title {
@@ -206,21 +237,38 @@ impl RecentHistory {
     }
 
     /// Computes display labels for `self.webs`:
-    /// - Prefers the webpage title when present and unique across `self.webs`.
-    /// - Falls back to `host[/path][?query][#fragment]` (e.g. `github.com/tokove/ove`) whenever
-    ///   the title is missing or shared by another Recent entry.
+    /// - Search-query entries always display only the bare query (e.g. `gpui editor`).
+    /// - Regular pages prefer the webpage title when present and unique across `self.webs`.
+    /// - When a title is missing or shared by another Recent entry, regular pages fall back to
+    ///   `host[/path][?query][#fragment]` (e.g. `github.com/tokove/ove`).
     pub fn web_display_labels(&self) -> Vec<String> {
-        let mut title_counts: HashMap<String, usize> = HashMap::new();
+        let mut label_counts: HashMap<String, usize> = HashMap::new();
         for entry in &self.webs {
-            if let Some(t) = entry.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                *title_counts.entry(t.to_lowercase()).or_insert(0) += 1;
+            if let Some(q) = entry
+                .search_query
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                *label_counts.entry(q.to_lowercase()).or_insert(0) += 1;
+            } else if let Some(t) = entry.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                *label_counts.entry(t.to_lowercase()).or_insert(0) += 1;
             }
         }
         self.webs
             .iter()
             .map(|entry| {
+                if let Some(q) = entry
+                    .search_query
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return q.to_string();
+                }
                 if let Some(t) = entry.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                    && title_counts.get(&t.to_lowercase()).copied().unwrap_or(0) == 1
+                    && label_counts.get(&t.to_lowercase()).copied().unwrap_or(0) == 1
                 {
                     return t.to_string();
                 }
@@ -3262,12 +3310,8 @@ impl OveWorkbench {
                     self.open_web_tab(url, display_host, window, cx);
                     self.clear_search_query(window, cx);
                 }
-                WebSearchTarget::SearchQuery {
-                    query,
-                    url,
-                    engine_name,
-                } => {
-                    self.open_web_tab(url, format!("{query} — {engine_name}"), window, cx);
+                WebSearchTarget::SearchQuery { query, url } => {
+                    self.open_web_tab(url, query, window, cx);
                     self.clear_search_query(window, cx);
                 }
                 WebSearchTarget::Empty => {}
@@ -5336,6 +5380,54 @@ mod web_focus_tests {
             Some("GitHub"),
         );
         assert_eq!(hist.webs.len(), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn recent_web_search_entries_display_only_query_without_google_branding() {
+        let mut hist = super::RecentHistory::default();
+        let search_url = "https://www.google.com/search?q=gpui+editor".to_string();
+        hist.record_web(search_url.clone(), None);
+        assert_eq!(hist.web_display_labels(), vec!["gpui editor"]);
+        assert_eq!(hist.webs[0].url, search_url);
+
+        // Google's document title (`... - Google Search`) and tracking query redirects
+        // must never leak "Google" into Recent or create duplicate search entries.
+        hist.sync_web_navigation(
+            &search_url,
+            &search_url,
+            Some("gpui editor - Google Search"),
+        );
+        hist.sync_web_navigation(
+            &search_url,
+            "https://www.google.com/search?q=gpui+editor&sca_esv=abc&sei=xyz",
+            Some("gpui editor - Google Search"),
+        );
+        assert_eq!(hist.webs.len(), 1);
+        assert_eq!(hist.web_display_labels(), vec!["gpui editor"]);
+
+        // Navigating to a result page records that destination page normally, while
+        // navigating back to the redirected Google results reuses the existing query entry.
+        hist.sync_web_navigation(
+            "https://www.google.com/search?q=gpui+editor&sca_esv=abc&sei=xyz",
+            "https://github.com/tokove/ove",
+            Some("tokove/ove"),
+        );
+        assert_eq!(hist.webs.len(), 2);
+        assert_eq!(
+            hist.web_display_labels(),
+            vec!["tokove/ove", "gpui editor"]
+        );
+
+        hist.sync_web_navigation(
+            "https://github.com/tokove/ove",
+            "https://www.google.com/search?q=gpui+editor&sca_esv=abc&sei=xyz",
+            Some("gpui editor - Google Search"),
+        );
+        assert_eq!(hist.webs.len(), 2);
+        assert_eq!(
+            hist.web_display_labels(),
+            vec!["gpui editor", "tokove/ove"]
+        );
     }
 
     #[::core::prelude::v1::test]
