@@ -249,9 +249,11 @@ fn try_parse_web_mode_url(trimmed: &str) -> Option<Url> {
 
     let lower_auth = authority.to_ascii_lowercase();
 
-    // 3. localhost or IPv4 address (with optional `:port`).
+    // 3. localhost (including FQDN `localhost.`) or IPv4 address (with optional `:port`).
     if lower_auth == "localhost"
+        || lower_auth == "localhost."
         || lower_auth.starts_with("localhost:")
+        || lower_auth.starts_with("localhost.:")
         || looks_like_ipv4_host(&lower_auth)
     {
         return Url::parse(&format!("http://{trimmed}"))
@@ -259,7 +261,7 @@ fn try_parse_web_mode_url(trimmed: &str) -> Option<Url> {
             .filter(|u| u.host_str().is_some());
     }
 
-    // 4. Explicit `host:port` (e.g., `my-dev.local:3000`, `app:8080/health`, `example.ch:8443`).
+    // 4. Explicit `host:port` (e.g., `my-dev.local:3000`, `app:8080/health`, `example.com.:8443`).
     if let Some((host, port_str)) = authority.split_once(':') {
         if !port_str.is_empty()
             && port_str.chars().all(|c| c.is_ascii_digit())
@@ -274,7 +276,8 @@ fn try_parse_web_mode_url(trimmed: &str) -> Option<Url> {
         return None;
     }
 
-    // 5. Bare domain name with any syntactically valid TLD (ccTLD, gTLD, punycode, or IDN).
+    // 5. Bare domain name (including FQDN trailing root dot like `example.com.`) with any
+    // syntactically valid TLD, while excluding non-TLD file extensions such as `Cargo.toml`.
     if is_valid_domain_host(authority) {
         return Url::parse(&format!("https://{trimmed}"))
             .ok()
@@ -283,6 +286,49 @@ fn try_parse_web_mode_url(trimmed: &str) -> Option<Url> {
 
     None
 }
+
+/// Official active 2-letter IANA ccTLDs (sorted for binary search) so any country-code domain
+/// (e.g. `www.example.ch`, `docs.rs`, `bun.sh`) opens directly while non-TLD 2-letter code
+/// extensions (e.g. `.go`, `.ts`, `.js`, `.kt`, `.rb`, `.cs`) fall back to web search.
+const IANA_CCTLDS: &[&str] = &[
+    "ac", "ad", "ae", "af", "ag", "ai", "al", "am", "ao", "aq", "ar", "as", "at", "au", "aw",
+    "ax", "az", "ba", "bb", "bd", "be", "bf", "bg", "bh", "bi", "bj", "bm", "bn", "bo", "br",
+    "bs", "bt", "bv", "bw", "by", "bz", "ca", "cc", "cd", "cf", "cg", "ch", "ci", "ck", "cl",
+    "cm", "cn", "co", "cr", "cu", "cv", "cw", "cx", "cy", "cz", "de", "dj", "dk", "dm", "do",
+    "dz", "ec", "ee", "eg", "er", "es", "et", "eu", "fi", "fj", "fk", "fm", "fo", "fr", "ga",
+    "gb", "gd", "ge", "gf", "gg", "gh", "gi", "gl", "gm", "gn", "gp", "gq", "gr", "gs", "gt",
+    "gu", "gw", "gy", "hk", "hm", "hn", "hr", "ht", "hu", "id", "ie", "il", "im", "in", "io",
+    "iq", "ir", "is", "it", "je", "jm", "jo", "jp", "ke", "kg", "kh", "ki", "km", "kn", "kp",
+    "kr", "kw", "ky", "kz", "la", "lb", "lc", "li", "lk", "lr", "ls", "lt", "lu", "lv", "ly",
+    "ma", "mc", "md", "me", "mg", "mh", "mk", "ml", "mm", "mn", "mo", "mp", "mq", "mr", "ms",
+    "mt", "mu", "mv", "mw", "mx", "my", "mz", "na", "nc", "ne", "nf", "ng", "ni", "nl", "no",
+    "np", "nr", "nu", "nz", "om", "pa", "pe", "pf", "pg", "ph", "pk", "pl", "pm", "pn", "pr",
+    "ps", "pt", "pw", "py", "qa", "re", "ro", "rs", "ru", "rw", "sa", "sb", "sc", "sd", "se",
+    "sg", "sh", "si", "sj", "sk", "sl", "sm", "sn", "so", "sr", "ss", "st", "su", "sv", "sx",
+    "sy", "sz", "tc", "td", "tf", "tg", "th", "tj", "tk", "tl", "tm", "tn", "to", "tr", "tt",
+    "tv", "tw", "tz", "ua", "ug", "uk", "us", "uy", "uz", "va", "vc", "ve", "vg", "vi", "vn",
+    "vu", "wf", "ws", "ye", "yt", "za", "zm", "zw",
+];
+
+/// Common 3+ letter source, config, and asset file extensions that are NOT IANA TLDs
+/// (sorted for binary search), so queries like `Cargo.toml`, `package.json`, `index.html`
+/// go to the search engine instead of trying to navigate to `https://Cargo.toml/`.
+const NON_TLD_FILE_EXTENSIONS: &[&str] = &[
+    "adoc", "apk", "asc", "avi", "avif", "bak", "bash", "bat", "bib", "bin", "bmp", "bz2", "cer",
+    "cfg", "cjs", "class", "cmake", "cmd", "conf", "config", "cpp", "crate", "crt", "csproj",
+    "css", "csv", "cxx", "dart", "deb", "diff", "dll", "dmg", "doc", "docx", "ear", "egg", "elf",
+    "env", "eot", "exe", "fish", "flac", "fsproj", "gem", "gif", "gql", "gradle", "graphql",
+    "groovy", "hcl", "hpp", "htm", "html", "hxx", "ico", "ini", "ipa", "jar", "java", "jpeg",
+    "jpg", "json", "json5", "jsonc", "jsx", "less", "lib", "lock", "log", "lua", "md5", "mdb",
+    "mdx", "mjs", "mkv", "mp3", "mp4", "msi", "nix", "nupkg", "obj", "ogg", "orig", "otf", "out",
+    "patch", "pbxproj", "pdb", "pdf", "pem", "perl", "php", "pkg", "png", "pptx", "prisma",
+    "proto", "ps1", "psm1", "pyc", "pyo", "rar", "rej", "rlib", "rmeta", "rpm", "rst", "rtf",
+    "sass", "scala", "scss", "sha256", "sig", "sln", "sql", "sqlite", "sqlite3", "svelte", "svg",
+    "swift", "swo", "swp", "tar", "temp", "tex", "text", "tfvars", "tgz", "tif", "tiff", "tmp",
+    "toml", "tsv", "tsx", "ttf", "txt", "vbproj", "vcxproj", "vue", "war", "wasm", "wat", "wav",
+    "webm", "webp", "whl", "woff", "woff2", "xcodeproj", "xhtml", "xls", "xlsx", "xml", "xsl",
+    "xslt", "yaml", "yml", "zig", "zsh",
+];
 
 fn is_valid_dns_label(label: &str) -> bool {
     let char_count = label.chars().count();
@@ -302,10 +348,13 @@ fn is_valid_dns_label(label: &str) -> bool {
 
 fn is_valid_tld_label(tld: &str) -> bool {
     if tld.is_ascii() {
-        if tld.len() >= 2 && tld.len() <= 63 && tld.bytes().all(|b| b.is_ascii_alphabetic()) {
-            return true;
-        }
         let lower = tld.to_ascii_lowercase();
+        if lower.len() == 2 {
+            return IANA_CCTLDS.binary_search(&lower.as_str()).is_ok();
+        }
+        if lower.len() >= 3 && lower.len() <= 63 && lower.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return NON_TLD_FILE_EXTENSIONS.binary_search(&lower.as_str()).is_err();
+        }
         if lower.starts_with("xn--")
             && lower.len() >= 6
             && lower.len() <= 63
@@ -324,10 +373,15 @@ fn is_valid_tld_label(tld: &str) -> bool {
 }
 
 fn is_valid_domain_host(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+    let clean_host = host.strip_suffix('.').unwrap_or(host);
+    if clean_host.is_empty()
+        || clean_host.ends_with('.')
+        || clean_host.len() > 253
+        || !clean_host.contains('.')
+    {
         return false;
     }
-    let labels: Vec<&str> = host.split('.').collect();
+    let labels: Vec<&str> = clean_host.split('.').collect();
     if labels.len() < 2 {
         return false;
     }
@@ -1054,12 +1108,28 @@ mod tests {
                 display_host: "docs.rs".into(),
             }
         );
-        // Arbitrary valid ccTLDs, gTLDs, and punycode TLDs open directly without a hardcoded list.
+        // Arbitrary valid ccTLDs, gTLDs, FQDNs (trailing root dot), and punycode TLDs open directly.
+        assert!(IANA_CCTLDS.windows(2).all(|w| w[0] < w[1]));
+        assert!(NON_TLD_FILE_EXTENSIONS.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(
             resolve_web_search_input("www.example.ch"),
             WebSearchTarget::DirectUrl {
                 url: "https://www.example.ch/".into(),
                 display_host: "www.example.ch".into(),
+            }
+        );
+        assert_eq!(
+            resolve_web_search_input("example.com."),
+            WebSearchTarget::DirectUrl {
+                url: "https://example.com./".into(),
+                display_host: "example.com.".into(),
+            }
+        );
+        assert_eq!(
+            resolve_web_search_input("example.com./docs"),
+            WebSearchTarget::DirectUrl {
+                url: "https://example.com./docs".into(),
+                display_host: "example.com.".into(),
             }
         );
         assert_eq!(
@@ -1090,8 +1160,17 @@ mod tests {
                 display_host: "192.168.1.10:8080".into(),
             }
         );
-        // Keywords, versions, emails, paths, and identifiers go to the default search engine.
+        // Keywords, code/config filenames, malformed dots, versions, emails, and paths go to Google.
         for kw in [
+            "Cargo.toml",
+            "package.json",
+            "index.html",
+            "styles.css",
+            "main.go",
+            "app.ts",
+            "index.js",
+            "example.com..",
+            "com.",
             "rust",
             "v1.2.3",
             "0.11.0",
