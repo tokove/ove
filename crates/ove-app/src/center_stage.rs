@@ -24,7 +24,9 @@ pub fn render_center_stage(
             .map(|t| (dirty_id, t.title.clone()))
     });
     let dirty_window_count = if wb.pending_close_window_dirty {
-        tabs.iter().filter(|t| t.is_dirty()).count()
+        tabs.iter()
+            .filter(|t| wb.tab_has_unsaved_changes(t.id))
+            .count()
     } else {
         0
     };
@@ -38,6 +40,7 @@ pub fn render_center_stage(
         .bg(p.bg)
         // Unified tab bar (32px, `--panel` `#F3F1EA`, seamless active tab overlap)
         .child(render_unified_tab_bar(
+            wb,
             &tabs,
             active_id,
             &wb.tab_bar_scroll_handle,
@@ -150,6 +153,7 @@ pub fn render_center_stage(
 }
 
 fn render_unified_tab_bar(
+    wb: &OveWorkbench,
     tabs: &[Tab],
     active_id: Option<u64>,
     scroll_handle: &ScrollHandle,
@@ -193,7 +197,7 @@ fn render_unified_tab_bar(
                 .children(tabs.iter().map(|tab| {
                     let id = tab.id;
                     let is_active = active_id == Some(id);
-                    let is_dirty = tab.is_dirty();
+                    let is_dirty = wb.tab_has_unsaved_changes(id);
 
                     let (icon_asset, label, suffix, tooltip_text) = match &tab.kind {
                         TabKind::Code(c) => {
@@ -306,7 +310,7 @@ fn render_code_view(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
     let icon_asset = file_icon_asset(&filename, ext.as_deref(), false, false);
-    let is_dirty = code.dirty;
+    let is_dirty = wb.tab_has_unsaved_changes(tab_id);
     let has_conflict = code.disk_conflict;
     let rel_for_compare = code.relative_path.clone();
 

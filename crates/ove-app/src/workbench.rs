@@ -944,6 +944,15 @@ impl AutoSaveScheduler {
         }
     }
 
+    /// Returns `true` if `tab_id` has a cached formatted save awaiting retry for its current
+    /// `edit_version` (even when `code.dirty` is `false` because the pre-format buffer was already
+    /// auto-saved).
+    pub fn has_pending_formatted_save(&self, tab_id: TabId, current_edit_version: u64) -> bool {
+        self.pending_formatted
+            .get(&tab_id)
+            .is_some_and(|p| p.edit_version == current_edit_version)
+    }
+
     pub fn discard_pending_formatted(&mut self, tab_id: TabId) {
         self.pending_formatted.remove(&tab_id);
     }
@@ -2020,6 +2029,12 @@ impl OveWorkbench {
                     self.set_status_notice("Saved");
                 }
                 self.pending_diff_tabs_refresh = true;
+                if self.pending_close_dirty_tab == Some(tab_id) {
+                    self.pending_close_dirty_tab = None;
+                }
+                if self.pending_close_window_dirty && !self.has_dirty_tabs() {
+                    self.pending_close_window_dirty = false;
+                }
                 self.trigger_git_refresh(cx);
             }
             Ok(SaveCheckOutcome::DiskConflict) => {
@@ -2166,6 +2181,12 @@ impl OveWorkbench {
                     SaveOrigin::ForceOverwrite => self.set_status_notice("Overwrote disk"),
                 }
                 self.pending_diff_tabs_refresh = true;
+                if self.pending_close_dirty_tab == Some(tab_id) {
+                    self.pending_close_dirty_tab = None;
+                }
+                if self.pending_close_window_dirty && !self.has_dirty_tabs() {
+                    self.pending_close_window_dirty = false;
+                }
                 self.trigger_git_refresh(cx);
             }
             Ok(SaveCheckOutcome::DiskConflict) => {
@@ -2669,18 +2690,32 @@ impl OveWorkbench {
         cx.notify();
     }
 
-    pub fn has_dirty_tabs(&self) -> bool {
-        self.tabs.tabs().iter().any(|t| t.is_dirty())
-    }
-
-    pub fn request_close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        let is_dirty = self
+    /// Returns `true` when `tab_id` has unsaved buffer edits OR a queued formatted save awaiting
+    /// disk retry after a transient file lock.
+    pub fn tab_has_unsaved_changes(&self, tab_id: TabId) -> bool {
+        let buffer_dirty = self
             .tabs
             .tabs()
             .iter()
-            .find(|t| t.id == id)
+            .find(|t| t.id == tab_id)
             .is_some_and(|t| t.is_dirty());
-        if is_dirty {
+        if buffer_dirty {
+            return true;
+        }
+        let current_edit_ver = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
+        self.auto_save_scheduler
+            .has_pending_formatted_save(tab_id, current_edit_ver)
+    }
+
+    pub fn has_dirty_tabs(&self) -> bool {
+        self.tabs
+            .tabs()
+            .iter()
+            .any(|t| self.tab_has_unsaved_changes(t.id))
+    }
+
+    pub fn request_close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_has_unsaved_changes(id) {
             self.pending_close_dirty_tab = Some(id);
             self.pending_close_window_dirty = false;
             self.activate_tab(id, window, cx);
@@ -2690,22 +2725,30 @@ impl OveWorkbench {
         self.close_tab(id, window, cx);
     }
 
+    fn flush_tab_for_close(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let current_edit_ver = self.tab_edit_versions.get(&id).copied().unwrap_or(0);
+        if let Some(pending) = self
+            .auto_save_scheduler
+            .take_valid_pending_formatted(id, current_edit_ver)
+        {
+            let _ = self.commit_formatted_save(id, pending, SaveOrigin::ManualDirect, window, cx);
+        } else {
+            self.save_code_tab(id, cx);
+        }
+    }
+
     pub fn confirm_save_and_close_tab(
         &mut self,
         id: TabId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.save_code_tab(id, cx);
-        let still_dirty = self
-            .tabs
-            .tabs()
-            .iter()
-            .find(|t| t.id == id)
-            .is_some_and(|t| t.is_dirty());
-        if !still_dirty {
+        self.flush_tab_for_close(id, window, cx);
+        if !self.tab_has_unsaved_changes(id) {
             self.pending_close_dirty_tab = None;
             self.close_tab(id, window, cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -2730,16 +2773,18 @@ impl OveWorkbench {
             .tabs
             .tabs()
             .iter()
-            .filter(|t| t.is_dirty())
+            .filter(|t| self.tab_has_unsaved_changes(t.id))
             .map(|t| t.id)
             .collect();
         for id in dirty_ids {
-            self.save_code_tab(id, cx);
+            self.flush_tab_for_close(id, window, cx);
         }
         if !self.has_dirty_tabs() {
             self.pending_close_window_dirty = false;
             self.shutdown_all_and_persist(cx);
             window.remove_window();
+        } else {
+            cx.notify();
         }
     }
 
@@ -3164,7 +3209,21 @@ impl OveWorkbench {
     }
 
     pub fn dirty_tabs_for_delete_target(&self, target: &str) -> Vec<(TabId, String)> {
-        collect_dirty_tabs_under_target(self.tabs.tabs(), target)
+        let mut hits = collect_dirty_tabs_under_target(self.tabs.tabs(), target);
+        let norm = target.trim().trim_matches('/');
+        if !norm.is_empty() {
+            let prefix = format!("{norm}/");
+            for tab in self.tabs.tabs() {
+                if let TabKind::Code(code) = &tab.kind
+                    && !code.dirty
+                    && self.tab_has_unsaved_changes(tab.id)
+                    && (code.relative_path == norm || code.relative_path.starts_with(&prefix))
+                {
+                    hits.push((tab.id, code.relative_path.clone()));
+                }
+            }
+        }
+        hits
     }
 
     pub fn cancel_file_tree_action(&mut self, cx: &mut Context<Self>) {
@@ -6222,11 +6281,17 @@ mod web_focus_tests {
         assert!(sched.take_due(2_132).is_empty());
         assert_eq!(sched.take_due(2_133), vec![5]);
 
-        // 4) Stale edit_version or cancel (e.g. disk conflict / delete) immediately drops cached result.
+        // 4) Pending formatted save marks the tab as having unsaved work for close guards
+        //    even when `code.dirty` is false, and stale edit_version or cancel clears it.
         assert!(sched.schedule_retry_with_formatted(6, 2_200, formatted.clone()));
+        assert!(sched.has_pending_formatted_save(6, 7));
+        assert!(!sched.has_pending_formatted_save(6, 8));
         assert_eq!(sched.take_valid_pending_formatted(6, 8), None);
+        assert!(!sched.has_pending_formatted_save(6, 7));
         assert!(sched.schedule_retry_with_formatted(6, 2_210, formatted));
+        assert!(sched.has_pending_formatted_save(6, 7));
         sched.cancel(6);
+        assert!(!sched.has_pending_formatted_save(6, 7));
         assert_eq!(sched.take_valid_pending_formatted(6, 7), None);
         assert!(sched.take_due(3_000).is_empty());
 
