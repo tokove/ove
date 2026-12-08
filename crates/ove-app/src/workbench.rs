@@ -901,20 +901,44 @@ const AUTO_SAVE_DELAY_TICKS: u64 = 63;
 /// sharing violation while an external tool briefly holds a write handle). Covers ~27s total.
 const AUTO_SAVE_MAX_LOCK_RETRIES: u32 = 20;
 const AUTO_SAVE_WAITING_NOTICE: &str = "Auto-save waiting: file is busy, retrying…";
+const SAVE_WAITING_NOTICE: &str = "Save waiting: file is busy, retrying…";
+
+/// Cached `Ctrl+S` formatted buffer awaiting disk write retry after a transient file lock.
+/// Reused across lock retries while `edit_version` is unchanged so retries only perform disk
+/// verification + write without re-running the external formatter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingFormattedSave {
+    pub edit_version: u64,
+    pub candidate_raw: String,
+    pub formatted_by: Option<&'static str>,
+    pub skipped_formatter: Option<&'static str>,
+}
 
 /// Per-tab debounced auto-save scheduler (VS Code `afterDelay` style) with bounded backoff retries
-/// for transient OS file locks.
+/// for transient OS file locks and cached `Ctrl+S` formatted-save takeover.
 #[derive(Debug, Default)]
 pub(crate) struct AutoSaveScheduler {
     due_ticks: HashMap<TabId, u64>,
     retry_counts: HashMap<TabId, u32>,
+    pending_formatted: HashMap<TabId, PendingFormattedSave>,
 }
 
 impl AutoSaveScheduler {
+    /// Schedules a ~1s idle auto-save after a user edit, discarding any cached formatted result
+    /// computed for an earlier buffer version.
     pub fn schedule(&mut self, tab_id: TabId, now_tick: u64) {
         self.retry_counts.remove(&tab_id);
+        self.pending_formatted.remove(&tab_id);
         self.due_ticks
             .insert(tab_id, now_tick.saturating_add(AUTO_SAVE_DELAY_TICKS));
+    }
+
+    /// Cancels any queued auto-save timer when `Ctrl+S` takes over saving a tab, while leaving
+    /// `pending_formatted` inspectable so `Ctrl+S` can reuse a valid cached formatted result if
+    /// the buffer has not changed.
+    pub fn take_over_for_manual_save(&mut self, tab_id: TabId) {
+        self.due_ticks.remove(&tab_id);
+        self.retry_counts.remove(&tab_id);
     }
 
     /// Re-schedules auto-save after a transient file lock (such as Windows sharing violation)
@@ -922,8 +946,7 @@ impl AutoSaveScheduler {
     pub fn schedule_retry(&mut self, tab_id: TabId, now_tick: u64) -> bool {
         let attempt = self.retry_counts.get(&tab_id).copied().unwrap_or(0) + 1;
         if attempt > AUTO_SAVE_MAX_LOCK_RETRIES {
-            self.retry_counts.remove(&tab_id);
-            self.due_ticks.remove(&tab_id);
+            self.cancel(tab_id);
             return false;
         }
         let delay_ticks = match attempt {
@@ -938,6 +961,41 @@ impl AutoSaveScheduler {
         true
     }
 
+    /// Schedules a lock retry while caching a pre-computed `Ctrl+S` formatted save so retries
+    /// reuse the formatted text without re-invoking the external formatter.
+    pub fn schedule_retry_with_formatted(
+        &mut self,
+        tab_id: TabId,
+        now_tick: u64,
+        pending: PendingFormattedSave,
+    ) -> bool {
+        if self.schedule_retry(tab_id, now_tick) {
+            self.pending_formatted.insert(tab_id, pending);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Takes a cached formatted save if and only if its `edit_version` matches the tab's current
+    /// buffer version; stale entries are discarded.
+    pub fn take_valid_pending_formatted(
+        &mut self,
+        tab_id: TabId,
+        current_edit_version: u64,
+    ) -> Option<PendingFormattedSave> {
+        let pending = self.pending_formatted.remove(&tab_id)?;
+        if pending.edit_version == current_edit_version {
+            Some(pending)
+        } else {
+            None
+        }
+    }
+
+    pub fn discard_pending_formatted(&mut self, tab_id: TabId) {
+        self.pending_formatted.remove(&tab_id);
+    }
+
     pub fn retry_count(&self, tab_id: TabId) -> u32 {
         self.retry_counts.get(&tab_id).copied().unwrap_or(0)
     }
@@ -945,11 +1003,13 @@ impl AutoSaveScheduler {
     pub fn cancel(&mut self, tab_id: TabId) {
         self.due_ticks.remove(&tab_id);
         self.retry_counts.remove(&tab_id);
+        self.pending_formatted.remove(&tab_id);
     }
 
     pub fn clear(&mut self) {
         self.due_ticks.clear();
         self.retry_counts.clear();
+        self.pending_formatted.clear();
     }
 
     pub fn take_due(&mut self, now_tick: u64) -> Vec<TabId> {
@@ -1725,10 +1785,16 @@ impl OveWorkbench {
         self.save_code_tab_inner(tab_id, true, SaveOrigin::ForceOverwrite, cx);
     }
 
-    /// VS Code style `Ctrl+S`: formats with an available formatter and saves to disk even if
-    /// the buffer was just auto-saved. Falls back to direct save when no formatter is available,
-    /// and preserves the editor buffer with a conflict notice on disk conflict.
-    pub fn format_and_save_code_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+    /// VS Code style `Ctrl+S`: takes over any pending auto-save task for the tab, formats with an
+    /// available formatter (or reuses an already-computed formatted result if the buffer hasn't
+    /// changed), and writes to disk. If disk write hits a transient OS file lock, retries with
+    /// stepped backoff until the handle is released (or stops immediately on disk conflict).
+    pub fn format_and_save_code_tab(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(editor) = self.code_editors.get(&tab_id) else {
             return;
         };
@@ -1747,14 +1813,30 @@ impl OveWorkbench {
             return;
         };
 
-        self.auto_save_scheduler.cancel(tab_id);
+        self.auto_save_scheduler.take_over_for_manual_save(tab_id);
 
         if already_conflicted {
+            self.auto_save_scheduler.cancel(tab_id);
             self.set_status_notice(
                 "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
             );
             cx.notify();
             return;
+        }
+
+        let edit_version = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
+        if let Some(cached) = self
+            .auto_save_scheduler
+            .take_valid_pending_formatted(tab_id, edit_version)
+        {
+            if cached.skipped_formatter.is_none() {
+                self.latest_format_seq.remove(&tab_id);
+                if self.commit_formatted_save(tab_id, cached, SaveOrigin::ManualDirect, window, cx)
+                {
+                    cx.notify();
+                }
+                return;
+            }
         }
 
         if !language_has_formatter_candidates(&language) {
@@ -1763,7 +1845,6 @@ impl OveWorkbench {
         }
 
         let raw_text = editor.read(cx).value().to_string();
-        let edit_version = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
         self.next_format_seq = self.next_format_seq.wrapping_add(1);
         let format_seq = self.next_format_seq;
         self.latest_format_seq.insert(tab_id, format_seq);
@@ -1790,15 +1871,28 @@ impl OveWorkbench {
         }
     }
 
-    pub fn format_and_save_active_code_tab(&mut self, cx: &mut Context<Self>) {
+    pub fn format_and_save_active_code_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(id) = self.tabs.active_id()
             && self.code_editors.contains_key(&id)
         {
-            self.format_and_save_code_tab(id, cx);
+            self.format_and_save_code_tab(id, window, cx);
         }
     }
 
-    fn auto_save_code_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+    fn auto_save_code_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let current_edit_ver = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
+        if let Some(pending) = self
+            .auto_save_scheduler
+            .take_valid_pending_formatted(tab_id, current_edit_ver)
+        {
+            let _ = self.commit_formatted_save(tab_id, pending, SaveOrigin::Auto, window, cx);
+            return;
+        }
+
         let should_run = self.tabs.tabs().iter().find(|t| t.id == tab_id).is_some_and(
             |t| matches!(&t.kind, TabKind::Code(code) if code.dirty && !code.disk_conflict),
         );
@@ -1836,6 +1930,42 @@ impl OveWorkbench {
         let Some(editor) = self.code_editors.get(&tab_id).cloned() else {
             return false;
         };
+        let current_raw = editor.read(cx).value().to_string();
+        let (candidate_raw, formatted_by, skipped_formatter) = match result.outcome {
+            FormatOutcome::Formatted { text, formatter } => (text, Some(formatter), None),
+            FormatOutcome::Unchanged { .. } | FormatOutcome::Unavailable => {
+                (current_raw, None, None)
+            }
+            FormatOutcome::Failed { formatter, .. } => (current_raw, None, Some(formatter)),
+        };
+
+        let pending = PendingFormattedSave {
+            edit_version: current_edit_ver,
+            candidate_raw,
+            formatted_by,
+            skipped_formatter,
+        };
+        self.commit_formatted_save(tab_id, pending, SaveOrigin::ManualDirect, window, cx)
+    }
+
+    fn commit_formatted_save(
+        &mut self,
+        tab_id: TabId,
+        pending: PendingFormattedSave,
+        origin: SaveOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let current_edit_ver = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
+        if pending.edit_version != current_edit_ver {
+            self.auto_save_scheduler.discard_pending_formatted(tab_id);
+            return false;
+        }
+
+        let Some(editor) = self.code_editors.get(&tab_id).cloned() else {
+            self.auto_save_scheduler.cancel(tab_id);
+            return false;
+        };
         let meta = match self.tabs.tab_mut(tab_id) {
             Some(tab) => match &tab.kind {
                 TabKind::Code(code) => Some((
@@ -1843,47 +1973,47 @@ impl OveWorkbench {
                     code.path.clone(),
                     code.eol,
                     code.disk_snapshot.clone(),
+                    code.dirty,
                     code.disk_conflict,
                 )),
                 _ => None,
             },
             None => None,
         };
-        let Some((relative_path, path, eol, expected_snapshot, already_conflicted)) = meta else {
+        let Some((relative_path, path, eol, expected_snapshot, is_dirty, already_conflicted)) =
+            meta
+        else {
+            self.auto_save_scheduler.cancel(tab_id);
             return false;
         };
 
         if already_conflicted {
-            self.set_status_notice(
-                "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
-            );
+            self.auto_save_scheduler.cancel(tab_id);
+            if origin != SaveOrigin::Auto {
+                self.set_status_notice(
+                    "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
+                );
+            }
             return true;
         }
 
         let current_raw = editor.read(cx).value().to_string();
-        let (candidate_raw, formatted_by, skipped_formatter) = match result.outcome {
-            FormatOutcome::Formatted { text, formatter } => (text, Some(formatter), None),
-            FormatOutcome::Unchanged { .. } | FormatOutcome::Unavailable => {
-                (current_raw.clone(), None, None)
-            }
-            FormatOutcome::Failed { formatter, .. } => (current_raw.clone(), None, Some(formatter)),
-        };
 
-        // Check & write disk BEFORE mutating the editor buffer so a disk conflict never alters
-        // or discards the user's edited content.
-        let final_text = eol.apply(&candidate_raw);
+        // Check & write disk BEFORE mutating the editor buffer so a disk conflict or transient
+        // lock never alters or discards the user's edited content.
+        let final_text = eol.apply(&pending.candidate_raw);
         match save_code_file_checked(&path, &final_text, &expected_snapshot, false) {
             Ok(SaveCheckOutcome::Saved) => {
                 self.auto_save_scheduler.cancel(tab_id);
                 let detected_eol = LineEnding::detect(&final_text);
                 let saved_disk_bytes = final_text.len();
 
-                if formatted_by.is_some()
+                if pending.formatted_by.is_some()
                     && let Some((range_utf16, replacement)) =
-                        compute_minimal_utf16_edit(&current_raw, &candidate_raw)
+                        compute_minimal_utf16_edit(&current_raw, &pending.candidate_raw)
                 {
                     let prev_cursor = editor.read(cx).cursor_position();
-                    let clamped_cursor = clamp_cursor_position(prev_cursor, &candidate_raw);
+                    let clamped_cursor = clamp_cursor_position(prev_cursor, &pending.candidate_raw);
                     self.suppress_editor_change_tab = Some(tab_id);
                     editor.update(cx, |s, cx| {
                         <EditorState as EntityInputHandler>::replace_text_in_range(
@@ -1930,9 +2060,9 @@ impl OveWorkbench {
                     .lock()
                     .invalidate_path(&relative_path);
                 remove_pending_changed_path(&mut self.pending_changed_paths, &relative_path);
-                if let Some(fmt) = formatted_by {
+                if let Some(fmt) = pending.formatted_by {
                     self.set_status_notice(format!("Formatted & saved ({fmt})"));
-                } else if let Some(fmt) = skipped_formatter {
+                } else if let Some(fmt) = pending.skipped_formatter {
                     self.set_status_notice(format!("Saved ({fmt} skipped)"));
                 } else {
                     self.set_status_notice("Saved");
@@ -1941,18 +2071,47 @@ impl OveWorkbench {
                 self.trigger_git_refresh(cx);
             }
             Ok(SaveCheckOutcome::DiskConflict) => {
+                self.auto_save_scheduler.cancel(tab_id);
                 if let Some(tab) = self.tabs.tab_mut(tab_id)
                     && let TabKind::Code(code) = &mut tab.kind
                 {
                     code.disk_conflict = true;
                 }
-                self.set_status_notice(
-                    "Save blocked: file changed on disk (Compare, Reload, or Overwrite)",
-                );
+                self.set_status_notice(match origin {
+                    SaveOrigin::Auto => {
+                        "Auto-save paused: file changed on disk (Compare, Reload, or Overwrite)"
+                    }
+                    SaveOrigin::ManualDirect | SaveOrigin::ForceOverwrite => {
+                        "Save blocked: file changed on disk (Compare, Reload, or Overwrite)"
+                    }
+                });
                 self.trigger_git_refresh(cx);
             }
             Err(err) => {
-                self.set_status_notice(format!("Save failed: {err}"));
+                let has_unsaved_payload = is_dirty || pending.formatted_by.is_some();
+                if has_unsaved_payload
+                    && is_transient_file_lock_error(&err)
+                    && self.auto_save_scheduler.schedule_retry_with_formatted(
+                        tab_id,
+                        self.current_tick,
+                        pending,
+                    )
+                {
+                    self.set_status_notice(match origin {
+                        SaveOrigin::Auto => AUTO_SAVE_WAITING_NOTICE,
+                        SaveOrigin::ManualDirect | SaveOrigin::ForceOverwrite => {
+                            SAVE_WAITING_NOTICE
+                        }
+                    });
+                } else {
+                    self.auto_save_scheduler.cancel(tab_id);
+                    self.set_status_notice(match origin {
+                        SaveOrigin::Auto => format!("Auto-save failed: {err}"),
+                        SaveOrigin::ManualDirect | SaveOrigin::ForceOverwrite => {
+                            format!("Save failed: {err}")
+                        }
+                    });
+                }
             }
         }
         true
@@ -1976,6 +2135,7 @@ impl OveWorkbench {
                     code.path.clone(),
                     code.eol,
                     code.disk_snapshot.clone(),
+                    code.dirty,
                     code.disk_conflict,
                 )),
                 _ => None,
@@ -1983,7 +2143,9 @@ impl OveWorkbench {
             None => None,
         };
 
-        let Some((relative_path, path, eol, expected_snapshot, already_conflicted)) = meta else {
+        let Some((relative_path, path, eol, expected_snapshot, is_dirty, already_conflicted)) =
+            meta
+        else {
             return;
         };
 
@@ -2040,7 +2202,10 @@ impl OveWorkbench {
                 match origin {
                     SaveOrigin::Auto => {
                         if was_retrying
-                            && self.last_status_notice.as_deref() == Some(AUTO_SAVE_WAITING_NOTICE)
+                            && matches!(
+                                self.last_status_notice.as_deref(),
+                                Some(AUTO_SAVE_WAITING_NOTICE | SAVE_WAITING_NOTICE)
+                            )
                         {
                             self.last_status_notice = None;
                         }
@@ -2069,11 +2234,20 @@ impl OveWorkbench {
                 self.trigger_git_refresh(cx);
             }
             Err(err) => {
-                if origin == SaveOrigin::Auto
+                if !force
+                    && matches!(origin, SaveOrigin::Auto | SaveOrigin::ManualDirect)
+                    && is_dirty
                     && is_transient_file_lock_error(&err)
-                    && self.auto_save_scheduler.schedule_retry(tab_id, self.current_tick)
+                    && self
+                        .auto_save_scheduler
+                        .schedule_retry(tab_id, self.current_tick)
                 {
-                    self.set_status_notice(AUTO_SAVE_WAITING_NOTICE);
+                    self.set_status_notice(match origin {
+                        SaveOrigin::Auto => AUTO_SAVE_WAITING_NOTICE,
+                        SaveOrigin::ManualDirect | SaveOrigin::ForceOverwrite => {
+                            SAVE_WAITING_NOTICE
+                        }
+                    });
                 } else {
                     self.auto_save_scheduler.cancel(tab_id);
                     self.set_status_notice(match origin {
@@ -3951,10 +4125,10 @@ impl OveWorkbench {
             }
         }
 
-        // 3e. Fire debounced ~1s idle auto-saves (VS Code afterDelay style).
+        // 3e. Fire debounced ~1s idle auto-saves and lock-backoff retries (including Ctrl+S retries).
         let due_auto_saves = self.auto_save_scheduler.take_due(tick_count);
         for tab_id in due_auto_saves {
-            self.auto_save_code_tab(tab_id, cx);
+            self.auto_save_code_tab(tab_id, window, cx);
             any_dirty = true;
         }
 
@@ -4226,7 +4400,7 @@ impl OveWorkbench {
                 cx.stop_propagation();
             }
             "s" => {
-                self.format_and_save_active_code_tab(cx);
+                self.format_and_save_active_code_tab(window, cx);
                 cx.stop_propagation();
             }
             "w" => {
@@ -6105,6 +6279,50 @@ mod web_focus_tests {
         assert!(!sched.schedule_retry(4, tick));
         assert_eq!(sched.retry_count(4), 0);
         assert!(sched.take_due(tick + 500).is_empty());
+
+        // Ctrl+S takeover + cached formatted-save retry lifecycle:
+        // 1) Auto-save is already retrying on a locked file.
+        assert!(sched.schedule_retry(5, 2_000));
+        assert!(sched.schedule_retry(5, 2_016));
+        assert_eq!(sched.retry_count(5), 2);
+
+        // 2) Ctrl+S takes over, formats edit_version 7, hits file lock, and queues retry with the
+        //    cached formatted text.
+        sched.take_over_for_manual_save(5);
+        assert_eq!(sched.retry_count(5), 0);
+        assert!(sched.take_due(3_000).is_empty());
+
+        let formatted = super::PendingFormattedSave {
+            edit_version: 7,
+            candidate_raw: "fn main() {}\n".to_string(),
+            formatted_by: Some("rustfmt"),
+            skipped_formatter: None,
+        };
+        assert!(sched.schedule_retry_with_formatted(5, 2_050, formatted.clone()));
+        assert_eq!(sched.take_due(2_066), vec![5]);
+        // Retry reuses the cached formatted save when edit_version is unchanged (no re-formatting).
+        assert_eq!(
+            sched.take_valid_pending_formatted(5, 7),
+            Some(formatted.clone())
+        );
+
+        // 3) If still locked on retry #1, re-storing caches it for retry #2; if the user edits
+        //    meanwhile (`schedule`), the old formatted result is discarded and fresh auto-save is queued.
+        assert!(sched.schedule_retry_with_formatted(5, 2_066, formatted.clone()));
+        sched.schedule(5, 2_070);
+        assert_eq!(sched.retry_count(5), 0);
+        assert_eq!(sched.take_valid_pending_formatted(5, 7), None);
+        assert_eq!(sched.take_valid_pending_formatted(5, 8), None);
+        assert!(sched.take_due(2_132).is_empty());
+        assert_eq!(sched.take_due(2_133), vec![5]);
+
+        // 4) Stale edit_version or cancel (e.g. disk conflict / delete) immediately drops cached result.
+        assert!(sched.schedule_retry_with_formatted(6, 2_200, formatted.clone()));
+        assert_eq!(sched.take_valid_pending_formatted(6, 8), None);
+        assert!(sched.schedule_retry_with_formatted(6, 2_210, formatted));
+        sched.cancel(6);
+        assert_eq!(sched.take_valid_pending_formatted(6, 7), None);
+        assert!(sched.take_due(3_000).is_empty());
 
         // Format result guard accepts matching workspace/edit/seq and rejects stale ones.
         assert!(super::should_apply_bg_format_result(1, 1, 5, 5, 10, Some(10)));
