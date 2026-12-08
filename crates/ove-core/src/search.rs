@@ -231,83 +231,86 @@ pub fn extract_web_search_query(raw_url: &str) -> Option<String> {
     })
 }
 
-const MEANINGFUL_GOOGLE_SEARCH_PARAMS: &[&str] = &[
-    "start",
-    "tbm",
-    "udm",
-    "tbs",
-    "lr",
-    "cr",
-    "safe",
-    "num",
-    "nfpr",
-    "as_qdr",
-    "as_sitesearch",
-    "filetype",
+const GOOGLE_TELEMETRY_QUERY_PARAMS: &[&str] = &[
+    "sca_esv", "sei", "ei", "ved", "oq", "gs_lcrp", "gs_lp", "sclient", "source", "sourceid",
+    "rlz", "bih", "biw", "dpr", "uact", "iflsig", "aqs", "ie", "oe", "client", "pc", "sa", "rct",
+    "usg", "sxsrf", "stick", "psi",
 ];
 
-/// Returns a canonical page identity `(query, sorted_meaningful_params)` for real HTTPS Google
-/// search URLs. Ephemeral tracking parameters (e.g. `sca_esv`, `sei`, `ved`) are ignored while
-/// pagination (`start`), tabs (`udm`/`tbm`), and filters (`tbs`, etc.) are preserved.
-pub fn web_search_page_key(raw_url: &str) -> Option<(String, Vec<(String, String)>)> {
-    let query = extract_web_search_query(raw_url)?;
-    let parsed = Url::parse(raw_url.trim()).ok()?;
-    let mut params: Vec<(String, String)> = parsed
-        .query_pairs()
-        .filter_map(|(k, v)| {
-            let key = k.as_ref();
-            let val = v.trim();
-            if MEANINGFUL_GOOGLE_SEARCH_PARAMS.contains(&key) && !val.is_empty() {
-                // `start=0` is equivalent to page 1 (no `start` param).
-                if key == "start" && val == "0" {
-                    return None;
-                }
-                Some((key.to_string(), val.to_string()))
+fn format_google_search_param(key: &str, val: &str) -> String {
+    match key {
+        "start" => {
+            if let Ok(offset) = val.parse::<usize>()
+                && offset > 0
+            {
+                format!("page {}", offset / 10 + 1)
             } else {
-                None
+                format!("start={val}")
             }
-        })
-        .collect();
-    params.sort();
-    params.dedup();
-    Some((query, params))
+        }
+        "tbm" => match val {
+            "isch" => "images".to_string(),
+            "nws" => "news".to_string(),
+            "vid" => "videos".to_string(),
+            "bks" => "books".to_string(),
+            "shop" => "shopping".to_string(),
+            other => format!("tbm={other}"),
+        },
+        "udm" => match val {
+            "2" => "images".to_string(),
+            "7" => "videos".to_string(),
+            "14" => "web".to_string(),
+            "28" => "shopping".to_string(),
+            other => format!("udm={other}"),
+        },
+        _ => format!("{key}={val}"),
+    }
 }
 
-/// Formats a compact, engine-free disambiguator (such as `"page 2"`) when multiple Recent
-/// entries share the same search query but differ by pagination or filter parameters.
+/// Formats a compact, engine-free disambiguator (such as `"page 2"` or `"as_epq=ownership"`)
+/// for display when multiple Recent entries share the same search query.
+/// Includes every non-`q` query parameter except known telemetry/session noise so arbitrary
+/// filters (such as `as_epq=ownership`) are always surfaced without a brittle allowlist.
 pub fn format_web_search_disambiguator(raw_url: &str) -> Option<String> {
-    let (_, params) = web_search_page_key(raw_url)?;
-    if params.is_empty() {
-        return None;
-    }
+    extract_web_search_query(raw_url)?;
+    let parsed = Url::parse(raw_url.trim()).ok()?;
     let mut parts = Vec::new();
-    for (k, v) in params {
-        match k.as_str() {
-            "start" => {
-                if let Ok(offset) = v.parse::<usize>()
-                    && offset > 0
-                {
-                    parts.push(format!("page {}", offset / 10 + 1));
-                } else {
-                    parts.push(format!("start={v}"));
-                }
-            }
-            "tbm" => match v.as_str() {
-                "isch" => parts.push("images".to_string()),
-                "nws" => parts.push("news".to_string()),
-                "vid" => parts.push("videos".to_string()),
-                "bks" => parts.push("books".to_string()),
-                "shop" => parts.push("shopping".to_string()),
-                other => parts.push(format!("tbm={other}")),
-            },
-            "udm" => match v.as_str() {
-                "2" => parts.push("images".to_string()),
-                "7" => parts.push("videos".to_string()),
-                "14" => parts.push("web".to_string()),
-                "28" => parts.push("shopping".to_string()),
-                other => parts.push(format!("udm={other}")),
-            },
-            _ => parts.push(format!("{k}={v}")),
+    for (k, v) in parsed.query_pairs() {
+        let key = k.as_ref();
+        let val = v.trim();
+        if key == "q" || val.is_empty() || GOOGLE_TELEMETRY_QUERY_PARAMS.contains(&key) {
+            continue;
+        }
+        if key == "start" && val == "0" {
+            continue;
+        }
+        let formatted = format_google_search_param(key, val);
+        if !parts.contains(&formatted) {
+            parts.push(formatted);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+/// Secondary engine-free disambiguator including all non-`q` query parameters (used only if two
+/// distinct search URLs still display identically after [`format_web_search_disambiguator`]).
+pub fn format_web_search_all_extra_params(raw_url: &str) -> Option<String> {
+    extract_web_search_query(raw_url)?;
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let mut parts = Vec::new();
+    for (k, v) in parsed.query_pairs() {
+        let key = k.as_ref();
+        let val = v.trim();
+        if key == "q" || val.is_empty() {
+            continue;
+        }
+        let formatted = format_google_search_param(key, val);
+        if !parts.contains(&formatted) {
+            parts.push(formatted);
         }
     }
     if parts.is_empty() {
@@ -1405,21 +1408,27 @@ mod tests {
             extract_web_search_query("https://github.com/tokove/ove?q=gpui"),
             None
         );
-        // Pagination and vertical-tab params stay distinct while tracking params collapse.
+        // Disambiguator surfaces pagination and arbitrary filter parameters (like `as_epq`)
+        // without mentioning the search engine name.
         assert_eq!(
-            web_search_page_key("https://www.google.com/search?q=gpui+editor"),
-            web_search_page_key("https://www.google.com/search?q=gpui+editor&sca_esv=123&sei=abc")
-        );
-        assert_ne!(
-            web_search_page_key("https://www.google.com/search?q=gpui+editor"),
-            web_search_page_key("https://www.google.com/search?q=gpui+editor&start=10")
+            format_web_search_disambiguator(
+                "https://www.google.com/search?q=rust&sca_esv=123&sei=abc"
+            ),
+            None
         );
         assert_eq!(
             format_web_search_disambiguator(
-                "https://www.google.com/search?q=gpui+editor&start=10"
+                "https://www.google.com/search?q=rust&start=10"
             )
             .as_deref(),
             Some("page 2")
+        );
+        assert_eq!(
+            format_web_search_disambiguator(
+                "https://www.google.com/search?q=rust&as_epq=ownership"
+            )
+            .as_deref(),
+            Some("as_epq=ownership")
         );
     }
 

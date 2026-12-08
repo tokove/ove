@@ -15,6 +15,14 @@ use gpui_webview::WebView;
 use crate::lifecycle::InitResolution;
 use crate::lifecycle::WebLifecycleCoordinator;
 
+/// A committed web navigation emitted once per completed load (after any HTTP redirects)
+/// or same-document SPA route transition, carrying the final full URL and current title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedNavigation {
+    pub url: String,
+    pub title: Option<String>,
+}
+
 /// Latest navigation metadata synchronized from the embedded browser engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebNavSnapshot {
@@ -98,6 +106,7 @@ struct SharedNavInner {
 pub(crate) struct SharedNavState {
     inner: Arc<Mutex<SharedNavInner>>,
     pending_new_windows: Arc<Mutex<Vec<String>>>,
+    pending_completed_navs: Arc<Mutex<Vec<CompletedNavigation>>>,
     dirty: Arc<AtomicBool>,
 }
 
@@ -130,8 +139,25 @@ impl SharedNavState {
                 preserve_zoom_during_nav: false,
             })),
             pending_new_windows: Arc::new(Mutex::new(Vec::new())),
+            pending_completed_navs: Arc::new(Mutex::new(Vec::new())),
             dirty: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn take_completed_navigations(&self) -> Vec<CompletedNavigation> {
+        let mut guard = self.pending_completed_navs.lock();
+        std::mem::take(&mut *guard)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn record_completed_navigation(&self, url: String, title: Option<String>) {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        self.pending_completed_navs
+            .lock()
+            .push(CompletedNavigation { url, title });
+        self.mark_dirty();
     }
 
     pub fn snapshot(&self) -> WebNavSnapshot {
@@ -218,11 +244,26 @@ impl SharedNavState {
 
     /// Processes `NavigationCompleted`, ignoring stale completions from superseded navigations.
     /// Returns `true` if this completion belonged to the active navigation and updated state.
+    #[cfg(test)]
     pub fn on_navigation_completed_with_id(
         &self,
         nav_id: Option<u64>,
         success: bool,
         error_label: Option<&str>,
+    ) -> bool {
+        self.on_navigation_completed_with_url(nav_id, success, error_label, None, None)
+    }
+
+    /// Processes `NavigationCompleted` together with the post-redirect final URL and document
+    /// title, emitting exactly one [`CompletedNavigation`] per committed load so redirects within
+    /// the same navigation never produce duplicate history entries.
+    pub fn on_navigation_completed_with_url(
+        &self,
+        nav_id: Option<u64>,
+        success: bool,
+        error_label: Option<&str>,
+        final_url: Option<String>,
+        document_title: Option<String>,
     ) -> bool {
         let mut guard = self.inner.lock();
         if let Some(finished_id) = nav_id {
@@ -240,18 +281,61 @@ impl SharedNavState {
         guard.active_navigation_id = None;
         guard.superseded_up_to = None;
         guard.preserve_zoom_during_nav = false;
+
+        let mut url_changed = false;
+        if let Some(url) = final_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty() && u != "about:blank")
+            && guard.snapshot.current_url != url
+        {
+            guard.snapshot.current_url = url;
+            url_changed = true;
+        }
+        let clean_title = document_title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let mut title_changed = false;
+        if let Some(t) = clean_title {
+            if guard.snapshot.document_title.as_deref() != Some(t.as_str()) {
+                guard.snapshot.document_title = Some(t);
+                title_changed = true;
+            }
+        } else if url_changed && guard.snapshot.document_title.is_some() {
+            guard.snapshot.document_title = None;
+            title_changed = true;
+        }
+
         let next_error = if success {
             None
         } else {
             error_label.map(ToString::to_string)
         };
-        let changed = guard.snapshot.is_loading || guard.snapshot.last_nav_error != next_error;
+        let changed = guard.snapshot.is_loading
+            || guard.snapshot.last_nav_error != next_error
+            || url_changed
+            || title_changed;
         guard.snapshot.is_loading = false;
         if success || error_label.is_some() {
             guard.snapshot.last_nav_error = next_error;
         }
+        let completed = if success {
+            let url = guard.snapshot.current_url.clone();
+            if url.starts_with("http://") || url.starts_with("https://") {
+                Some(CompletedNavigation {
+                    url,
+                    title: guard.snapshot.document_title.clone(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         drop(guard);
-        if changed {
+        if let Some(nav) = completed {
+            self.pending_completed_navs.lock().push(nav);
+            self.mark_dirty();
+        } else if changed {
             self.mark_dirty();
         }
         true
@@ -332,11 +416,34 @@ impl SharedNavState {
         std::mem::take(&mut *guard)
     }
 
+    #[cfg(test)]
     pub fn on_source_changed(&self, url: String) {
+        self.on_source_changed_with_kind(url, false);
+    }
+
+    /// Updates the live address bar URL on native `SourceChanged`.
+    /// Only same-document SPA transitions (`!is_new_document` while not loading a full document)
+    /// emit a [`CompletedNavigation`] directly; full document loads and HTTP redirects wait for
+    /// `NavigationCompleted` so pre-redirect URLs are never recorded as duplicate Recent items.
+    pub fn on_source_changed_with_kind(&self, url: String, is_new_document: bool) {
         let mut guard = self.inner.lock();
         if guard.snapshot.current_url != url {
-            guard.snapshot.current_url = url;
+            guard.snapshot.current_url = url.clone();
+            let spa_completed = if !is_new_document
+                && !guard.snapshot.is_loading
+                && (url.starts_with("http://") || url.starts_with("https://"))
+            {
+                Some(CompletedNavigation {
+                    url,
+                    title: guard.snapshot.document_title.clone(),
+                })
+            } else {
+                None
+            };
             drop(guard);
+            if let Some(nav) = spa_completed {
+                self.pending_completed_navs.lock().push(nav);
+            }
             self.mark_dirty();
         }
     }
@@ -433,6 +540,8 @@ pub struct WebSurfaceHost {
 impl WebSurfaceHost {
     pub fn new(host_id: u64, initial_url: String) -> Self {
         let nav = SharedNavState::new(initial_url.clone());
+        #[cfg(not(target_os = "windows"))]
+        nav.record_completed_navigation(initial_url.clone(), None);
 
         Self {
             host_id,
@@ -467,6 +576,12 @@ impl WebSurfaceHost {
     /// so the workbench can open them as new shared tabs.
     pub fn take_new_window_requests(&self) -> Vec<String> {
         self.nav.take_new_windows()
+    }
+
+    /// Drains completed full navigations (post-redirect final URLs) and committed SPA route
+    /// changes so Recent history keys entries strictly by navigation-completed full URLs.
+    pub fn take_completed_navigations(&self) -> Vec<CompletedNavigation> {
+        self.nav.take_completed_navigations()
     }
 
     pub fn snapshot(&self) -> WebNavSnapshot {
@@ -636,6 +751,8 @@ impl WebSurfaceHost {
             self.history_index = self.history.len() - 1;
         }
         self.nav.set_current_url(url.clone());
+        #[cfg(not(target_os = "windows"))]
+        self.nav.record_completed_navigation(url.clone(), None);
 
         #[cfg(any(
             target_os = "windows",
@@ -1368,5 +1485,54 @@ mod tests {
         assert!(state.snapshot().is_loading);
         assert!(state.on_navigation_completed_with_id(Some(21), true, None));
         assert!(!state.snapshot().is_loading);
+    }
+
+    #[::core::prelude::v1::test]
+    fn redirect_chain_emits_only_final_completed_url_while_spa_route_emits_when_idle() {
+        let state = SharedNavState::new("https://www.google.com/search?q=rust".to_string());
+
+        // Single navigation starts, redirects mid-load (SourceChanged with is_new_document=true),
+        // then finishes at the final URL with extra params.
+        state.on_navigation_starting_with_id(Some(101));
+        state.on_source_changed_with_kind(
+            "https://www.google.com/search?q=rust&sca_esv=abc&sei=xyz".to_string(),
+            true,
+        );
+        assert!(
+            state.take_completed_navigations().is_empty(),
+            "in-flight redirect must not emit a premature Recent entry"
+        );
+
+        assert!(state.on_navigation_completed_with_url(
+            Some(101),
+            true,
+            None,
+            Some("https://www.google.com/search?q=rust&sca_esv=abc&sei=xyz".to_string()),
+            Some("rust - Google Search".to_string()),
+        ));
+        let done = state.take_completed_navigations();
+        assert_eq!(done.len(), 1);
+        assert_eq!(
+            done[0].url,
+            "https://www.google.com/search?q=rust&sca_esv=abc&sei=xyz"
+        );
+        assert_eq!(done[0].title.as_deref(), Some("rust - Google Search"));
+
+        // Failed / canceled navigations must not emit CompletedNavigation.
+        state.on_navigation_starting_with_id(Some(102));
+        assert!(state.on_navigation_completed_with_url(
+            Some(102),
+            false,
+            web_error_status_label(14),
+            Some("https://www.google.com/search?q=rust&start=10".to_string()),
+            None,
+        ));
+        assert!(state.take_completed_navigations().is_empty());
+
+        // Same-document SPA route transition (is_new_document=false, not loading) emits directly.
+        state.on_source_changed_with_kind("https://docs.local/api#section-2".to_string(), false);
+        let spa = state.take_completed_navigations();
+        assert_eq!(spa.len(), 1);
+        assert_eq!(spa[0].url, "https://docs.local/api#section-2");
     }
 }

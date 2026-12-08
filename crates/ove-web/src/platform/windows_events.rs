@@ -86,11 +86,14 @@ impl NativeEventSubscriptions {
                     }
                 }
             }
-            let applied = nav_done.on_navigation_completed_with_id(nav_id, succeeded, err_label);
+            let final_url = webview.as_ref().and_then(read_source);
+            let doc_title = webview.as_ref().and_then(read_title);
+            let applied = nav_done.on_navigation_completed_with_url(
+                nav_id, succeeded, err_label, final_url, doc_title,
+            );
             if applied {
                 reapply_tab_zoom_if_drifted(&ctrl_done, &nav_done);
                 if let Some(wv) = webview {
-                    sync_source(&wv, &nav_done);
                     sync_history(&wv, &nav_done);
                 }
             }
@@ -103,10 +106,19 @@ impl NativeEventSubscriptions {
         let nav_src = nav.clone();
         let ctrl_src = controller.clone();
         let mut token: i64 = 0;
-        let src_handler = SourceChangedEventHandler::create(Box::new(move |webview, _| {
+        let src_handler = SourceChangedEventHandler::create(Box::new(move |webview, args| {
             reapply_tab_zoom_if_drifted(&ctrl_src, &nav_src);
-            if let Some(wv) = webview {
-                sync_source(&wv, &nav_src);
+            let mut is_new_document = true;
+            if let Some(a) = args {
+                let mut flag = BOOL(1);
+                if unsafe { a.IsNewDocument(&mut flag) }.is_ok() {
+                    is_new_document = flag.as_bool();
+                }
+            }
+            if let Some(wv) = webview
+                && let Some(url) = read_source(&wv)
+            {
+                nav_src.on_source_changed_with_kind(url, is_new_document);
             }
             Ok(())
         }));
@@ -232,7 +244,9 @@ fn sync_initial_state(
     wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
     nav: &SharedNavState,
 ) {
-    sync_source(wv, nav);
+    if let Some(url) = read_source(wv) {
+        nav.on_source_changed_with_kind(url, true);
+    }
     sync_history(wv, nav);
     sync_title(wv, nav);
 }
@@ -260,17 +274,27 @@ fn sync_zoom_factor(
     }
 }
 
-fn sync_source(
-    wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
-    nav: &SharedNavState,
-) {
+fn read_source(wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) -> Option<String> {
     let mut pwstr = PWSTR::null();
     if unsafe { wv.Source(&mut pwstr) }.is_ok() {
         let url = take_pwstr(pwstr);
         if !url.is_empty() && url != "about:blank" {
-            nav.on_source_changed(url);
+            return Some(url);
         }
     }
+    None
+}
+
+fn read_title(wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) -> Option<String> {
+    let mut pwstr = PWSTR::null();
+    if unsafe { wv.DocumentTitle(&mut pwstr) }.is_ok() {
+        let title = take_pwstr(pwstr);
+        let trimmed = title.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
 }
 
 fn sync_history(
@@ -288,9 +312,7 @@ fn sync_title(
     wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
     nav: &SharedNavState,
 ) {
-    let mut pwstr = PWSTR::null();
-    if unsafe { wv.DocumentTitle(&mut pwstr) }.is_ok() {
-        let title = take_pwstr(pwstr);
+    if let Some(title) = read_title(wv) {
         nav.on_title_changed(title);
     }
 }
