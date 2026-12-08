@@ -84,14 +84,14 @@ impl EditSavepointTracker {
         *self = Self::clean(buffer_bytes, disk_bytes);
     }
 
-    /// Fast O(1) length check used on Undo/Redo to decide whether a grouped editor transaction
-    /// could possibly have returned the buffer to the exact saved content.
+    /// Fast O(1) length check used to decide whether the current buffer could possibly match
+    /// the saved content on disk (including after branching off an earlier undo state and
+    /// re-typing the saved content).
     pub fn could_match_saved_len(&self, current_bytes: usize) -> bool {
-        self.saved_revision.is_some()
-            && (current_bytes == self.saved_buffer_bytes || current_bytes == self.saved_disk_bytes)
+        current_bytes == self.saved_buffer_bytes || current_bytes == self.saved_disk_bytes
     }
 
-    /// Synchronizes the tracked revision to the savepoint when an editor-grouped Undo/Redo
+    /// Synchronizes the tracked revision to the savepoint when Undo/Redo or re-typing
     /// restored the exact saved buffer content.
     pub fn snap_to_savepoint(&mut self) {
         if let Some(saved) = self.saved_revision {
@@ -101,14 +101,20 @@ impl EditSavepointTracker {
                         self.redo_stack.push(popped);
                     }
                 }
-            } else if let Some(pos) = self.redo_stack.iter().rposition(|&r| r == saved) {
+                return;
+            }
+            if let Some(pos) = self.redo_stack.iter().rposition(|&r| r == saved) {
                 while self.redo_stack.len() > pos {
                     if let Some(restored) = self.redo_stack.pop() {
                         self.undo_stack.push(restored);
                     }
                 }
+                return;
             }
         }
+        // Savepoint lived on a discarded redo branch; re-anchor to the current revision
+        // now that content matches the saved file on disk.
+        self.saved_revision = Some(self.current_revision());
     }
 }
 
@@ -482,8 +488,16 @@ mod tests {
         assert!(tracker.is_dirty());
         assert!(tracker.record_edit());
         assert_eq!(tracker.saved_revision(), None);
+        // Even with saved_revision invalidated, O(1) saved-byte-length check still works so
+        // re-typing the saved content can re-anchor the savepoint and clear dirty.
+        assert!(tracker.could_match_saved_len(14));
+        assert!(!tracker.could_match_saved_len(13));
         assert!(tracker.record_undo());
         assert!(tracker.is_dirty(), "branched edit invalidated old savepoint");
+        assert!(tracker.record_edit());
+        tracker.snap_to_savepoint();
+        assert!(!tracker.is_dirty(), "re-anchored savepoint clears dirty");
+        assert_eq!(tracker.saved_revision(), Some(tracker.current_revision()));
 
         // Grouped undo snap-to-savepoint: 3 recorded edits collapsed by editor's single Undo.
         tracker.reset_clean(20, 22);

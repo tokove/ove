@@ -4956,6 +4956,45 @@ mod web_focus_tests {
             disk,
             LineEnding::Crlf,
         ));
+
+        // 5. Save "AB", undo back to "", then re-type "A" -> "AB": must clear dirty on "AB".
+        let mut ab_tracker = super::EditSavepointTracker::clean(0, 0);
+        assert!(super::reconcile_editor_dirty_after_change(
+            &mut ab_tracker,
+            None,
+            2,
+            ["AB"].into_iter(),
+            "",
+            LineEnding::Lf,
+        ));
+        ab_tracker.mark_saved(2, 2);
+        assert!(!ab_tracker.is_dirty());
+        assert!(super::reconcile_editor_dirty_after_change(
+            &mut ab_tracker,
+            Some(super::EditorHistoryOp::Undo),
+            0,
+            [""].into_iter(),
+            "AB",
+            LineEnding::Lf,
+        ));
+        assert!(super::reconcile_editor_dirty_after_change(
+            &mut ab_tracker,
+            None,
+            1,
+            ["A"].into_iter(),
+            "AB",
+            LineEnding::Lf,
+        ));
+        assert_eq!(ab_tracker.saved_revision(), None);
+        assert!(!super::reconcile_editor_dirty_after_change(
+            &mut ab_tracker,
+            None,
+            2,
+            ["AB"].into_iter(),
+            "AB",
+            LineEnding::Lf,
+        ));
+        assert!(!ab_tracker.is_dirty());
     }
 
     #[::core::prelude::v1::test]
