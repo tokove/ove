@@ -2,7 +2,8 @@
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const FORMAT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -356,7 +357,21 @@ fn configure_command(bin_path: &Path, args: &[String], cwd: &Path) -> Command {
     };
 
     #[cfg(not(windows))]
-    let mut cmd = Command::new(bin_path);
+    let mut cmd = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let mut c = Command::new(bin_path);
+            // Put the formatter and any grandchildren in their own process group so timeout
+            // cleanup can terminate grandchildren that inherited stdout/stderr pipes.
+            c.process_group(0);
+            c
+        }
+        #[cfg(not(unix))]
+        {
+            Command::new(bin_path)
+        }
+    };
 
     cmd.args(args)
         .current_dir(cwd)
@@ -366,12 +381,67 @@ fn configure_command(bin_path: &Path, args: &[String], cwd: &Path) -> Command {
     cmd
 }
 
+fn terminate_process_tree(child: &mut Child, child_pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child_pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = child.kill();
+        let _ = child.try_wait();
+    }
+
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            #[link_name = "kill"]
+            fn posix_kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        let _ = child.kill();
+        // Signal the isolated process group (`-pgid`, guaranteed <= -2) so grandchildren
+        // that inherited stdout/stderr pipes are terminated even if the wrapper exited.
+        if let Ok(pid) = i32::try_from(child_pid)
+            && pid > 1
+        {
+            unsafe {
+                posix_kill(-pid, SIGKILL);
+            }
+        }
+        let _ = child.try_wait();
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = child_pid;
+        let _ = child.kill();
+        let _ = child.try_wait();
+    }
+}
+
 fn run_formatter_process(
     formatter_name: &'static str,
     bin_path: &Path,
     args: &[String],
     cwd: &Path,
     content: &str,
+) -> FormatOutcome {
+    run_formatter_process_with_timeout(formatter_name, bin_path, args, cwd, content, FORMAT_TIMEOUT)
+}
+
+fn run_formatter_process_with_timeout(
+    formatter_name: &'static str,
+    bin_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    content: &str,
+    timeout: Duration,
 ) -> FormatOutcome {
     let mut cmd = configure_command(bin_path, args, cwd);
     let mut child = match cmd.spawn() {
@@ -386,54 +456,81 @@ fn run_formatter_process(
             };
         }
     };
+    let child_pid = child.id();
 
     // Pipe stdin, stdout, and stderr concurrently so large buffers never deadlock.
+    // Reader threads report over bounded channels so we NEVER block indefinitely in `.join()`
+    // if a grandchild process inherited stdout/stderr pipes after the parent exited or died.
     let input_bytes = content.as_bytes().to_vec();
-    let stdin_handle = child.stdin.take().map(|mut stdin| {
+    if let Some(mut stdin) = child.stdin.take() {
         std::thread::spawn(move || {
             let _ = stdin.write_all(&input_bytes);
-        })
-    });
-    let stdout_handle = child.stdout.take().map(|mut stdout| {
+        });
+    }
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    if let Some(mut stdout) = child.stdout.take() {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut stderr| {
+            let _ = stdout_tx.send(buf);
+        });
+    } else {
+        let _ = stdout_tx.send(Vec::new());
+    }
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    if let Some(mut stderr) = child.stderr.take() {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = std::io::Read::read_to_end(&mut stderr, &mut buf);
-            buf
-        })
-    });
+            let _ = stderr_tx.send(buf);
+        });
+    } else {
+        let _ = stderr_tx.send(Vec::new());
+    }
 
-    let deadline = Instant::now() + FORMAT_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err("Formatter timed out".to_string());
+                let now = Instant::now();
+                if now >= deadline {
+                    terminate_process_tree(&mut child, child_pid);
+                    return FormatOutcome::Failed {
+                        formatter: formatter_name,
+                        reason: "Formatter timed out".to_string(),
+                    };
                 }
-                std::thread::sleep(Duration::from_millis(8));
+                let sleep_for = (deadline - now).min(Duration::from_millis(8));
+                std::thread::sleep(sleep_for);
             }
             Err(err) => break Err(err.to_string()),
         }
     };
 
-    if let Some(h) = stdin_handle {
-        let _ = h.join();
-    }
-    let stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let recv_until_deadline = |rx: mpsc::Receiver<Vec<u8>>| -> Result<Vec<u8>, ()> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(bytes) => Ok(bytes),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(()),
+        }
+    };
+
+    let Ok(stdout_bytes) = recv_until_deadline(stdout_rx) else {
+        terminate_process_tree(&mut child, child_pid);
+        return FormatOutcome::Failed {
+            formatter: formatter_name,
+            reason: "Formatter timed out".to_string(),
+        };
+    };
+    let Ok(stderr_bytes) = recv_until_deadline(stderr_rx) else {
+        terminate_process_tree(&mut child, child_pid);
+        return FormatOutcome::Failed {
+            formatter: formatter_name,
+            reason: "Formatter timed out".to_string(),
+        };
+    };
 
     let status = match status {
         Ok(s) => s,
@@ -552,6 +649,84 @@ mod tests {
             }
             other => panic!("unexpected format outcome: {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn formatter_timeout_enforces_hard_deadline_even_when_grandchild_holds_pipes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ove_fmt_timeout_pipe_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Wrapper exits 0 immediately while a background grandchild still holds stdout/stderr open for 5s.
+        let wrapper = dir.join("leaky-wrapper.sh");
+        std::fs::write(
+            &wrapper,
+            "#!/bin/sh\necho 'fn main() {}'\nsleep 5 &\nexit 0\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&wrapper, perms).unwrap();
+
+        let started = Instant::now();
+        let outcome = run_formatter_process_with_timeout(
+            "leaky-wrapper",
+            &wrapper,
+            &[],
+            &dir,
+            "fn main(){}\n",
+            Duration::from_millis(250),
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            outcome,
+            FormatOutcome::Failed {
+                formatter: "leaky-wrapper",
+                reason: "Formatter timed out".to_string(),
+            }
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected hard timeout near 250ms, took {elapsed:?}"
+        );
+
+        // Directly hanging formatter also terminates strictly at the deadline.
+        let hanger = dir.join("hang-wrapper.sh");
+        std::fs::write(&hanger, "#!/bin/sh\nsleep 5\n").unwrap();
+        let mut perms = std::fs::metadata(&hanger).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hanger, perms).unwrap();
+
+        let started2 = Instant::now();
+        let outcome2 = run_formatter_process_with_timeout(
+            "hang-wrapper",
+            &hanger,
+            &[],
+            &dir,
+            "fn main(){}\n",
+            Duration::from_millis(250),
+        );
+        let elapsed2 = started2.elapsed();
+        assert_eq!(
+            outcome2,
+            FormatOutcome::Failed {
+                formatter: "hang-wrapper",
+                reason: "Formatter timed out".to_string(),
+            }
+        );
+        assert!(
+            elapsed2 < Duration::from_secs(2),
+            "expected hard timeout near 250ms for hanging child, took {elapsed2:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
