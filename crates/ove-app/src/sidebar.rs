@@ -1952,10 +1952,14 @@ fn render_inline_tree_input(
                 .flex()
                 .items_center()
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&wb.file_action_input).appearance(false).bordered(false)),
+                    Input::new(&wb.file_action_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .h_full()
+                        .w_full()
+                        .px_0()
+                        .py_0()
+                        .line_height(relative(1.2)),
                 ),
         )
 }
