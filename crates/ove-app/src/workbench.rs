@@ -991,11 +991,26 @@ impl CloseIntentTracker {
         }
     }
 
-    /// Revokes close intent for `tab_id` (and aborts any window-wide auto-quit, e.g. when the
-    /// user resumes editing, renames, reloads, or discards a tab during wait).
+    /// Editing, renaming, or reloading a buffer invalidates a pending window quit.
     pub fn cancel_for_tab(&mut self, tab_id: TabId) {
-        self.waiting_close_tabs.remove(&tab_id);
+        self.cancel_tab_close(tab_id);
         self.waiting_quit_tabs = None;
+    }
+
+    pub fn cancel_tab_close(&mut self, tab_id: TabId) {
+        self.waiting_close_tabs.remove(&tab_id);
+    }
+
+    pub fn on_tab_closed(&mut self, tab_id: TabId) {
+        self.cancel_tab_close(tab_id);
+        if self
+            .waiting_quit_tabs
+            .as_ref()
+            .is_some_and(|waiting| waiting.contains(&tab_id))
+        {
+            // This tab disappeared before its save completed.
+            self.waiting_quit_tabs = None;
+        }
     }
 
     pub fn cancel_all(&mut self) {
@@ -3187,10 +3202,6 @@ impl OveWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_close_dirty_tab = None;
-        self.close_intents.cancel_for_tab(id);
-        self.latest_format_seq.remove(&id);
-        self.auto_save_scheduler.cancel(id);
         self.close_tab(id, window, cx);
     }
 
@@ -3198,7 +3209,7 @@ impl OveWorkbench {
         if self.pending_close_dirty_tab == Some(id) {
             self.pending_close_dirty_tab = None;
         }
-        self.close_intents.cancel_for_tab(id);
+        self.close_intents.cancel_tab_close(id);
         cx.notify();
     }
 
@@ -3313,7 +3324,7 @@ impl OveWorkbench {
         self.auto_save_scheduler.cancel(id);
         self.tab_edit_versions.remove(&id);
         self.latest_format_seq.remove(&id);
-        self.close_intents.cancel_for_tab(id);
+        self.close_intents.on_tab_closed(id);
         self.diff_contents.remove(&id);
         self.diff_loading.remove(&id);
         self.diff_scheduler.cancel_tab(id);
@@ -6983,6 +6994,38 @@ mod web_focus_tests {
             formatted,
             LineEnding::Lf,
         ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn closing_unrelated_tab_preserves_pending_quit() {
+        use super::{CloseIntentTracker, PostSaveCloseAction, SaveAttemptResult};
+
+        let mut intents = CloseIntentTracker::default();
+        intents.begin_save_all_and_quit(&[(1, SaveAttemptResult::WaitingRetry)], true);
+
+        intents.on_tab_closed(2);
+
+        assert_eq!(intents.waiting_quit_count(), 1);
+        assert_eq!(
+            intents.on_tab_save_attempt(1, SaveAttemptResult::Saved, false),
+            PostSaveCloseAction::QuitWindow
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn closing_tab_in_pending_quit_aborts_quit() {
+        use super::{CloseIntentTracker, PostSaveCloseAction, SaveAttemptResult};
+
+        let mut intents = CloseIntentTracker::default();
+        intents.begin_save_all_and_quit(&[(1, SaveAttemptResult::WaitingRetry)], true);
+
+        intents.on_tab_closed(1);
+
+        assert_eq!(intents.waiting_quit_count(), 0);
+        assert_eq!(
+            intents.on_tab_save_attempt(1, SaveAttemptResult::Saved, false),
+            PostSaveCloseAction::None
+        );
     }
 
     #[::core::prelude::v1::test]
