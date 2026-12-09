@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -50,7 +52,6 @@ pub struct TerminalPaneView {
     selection: Option<((usize, usize), (usize, usize))>,
     selecting: bool,
     selection_click_only: bool,
-    show_pane_menu: bool,
     ime_marked_text: Option<String>,
     last_grid_dims: Rc<Cell<(u16, u16, u16, u16)>>,
     grid_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -214,7 +215,6 @@ impl TerminalPaneView {
             selection: None,
             selecting: false,
             selection_click_only: false,
-            show_pane_menu: false,
             ime_marked_text: None,
             last_grid_dims: Rc::new(Cell::new((80, 24, 7, 17))),
             grid_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -363,7 +363,6 @@ impl TerminalPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_pane_menu = false;
         window.focus(&self.focus_handle, cx);
         cx.emit(TerminalPaneEvent::Focused(self.pane_id));
 
@@ -530,13 +529,6 @@ impl TerminalPaneView {
             alt: ks.modifiers.alt,
             shift: ks.modifiers.shift,
         };
-
-        if !mods.control && !mods.alt && ks.key.as_str() == "escape" && self.show_pane_menu {
-            self.show_pane_menu = false;
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
 
         // While an IME preedit composition is active, let plain/navigation keys flow to the IME.
         if self.ime_marked_text.is_some() && !mods.control && !mods.alt {
@@ -766,7 +758,6 @@ impl Render for TerminalPaneView {
             .child({
                 let full_title = format!("{} · {}", self.shell_name, meta_text);
                 let title_tip = full_title.clone();
-                let menu_open = self.show_pane_menu;
                 div()
                     .h(scaled(24.))
                     .pl(px(8.))
@@ -834,117 +825,12 @@ impl Render for TerminalPaneView {
                                 .child(format!("↑ {display_offset}")),
                         )
                     })
-                    .child(
-                        div()
-                            .id(("term-pane-menu-btn", pane_id))
-                            .w(px(22.))
-                            .h(px(20.))
-                            .flex_none()
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(if menu_open {
-                                p.hover
-                            } else {
-                                rgba(0x00000000).into()
-                            })
-                            .hover(move |s| s.bg(p.hover))
-                            .tooltip(|window, cx| Tooltip::new("Pane actions").build(window, cx))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_pane_menu = !this.show_pane_menu;
-                                cx.notify();
-                            }))
-                            .child(ove_icon(IconName::Ellipsis, 12.5, p.muted)),
-                    )
-            })
-            // Per-pane `⋯` action menu (vertical stack stays legible and unclipped even in narrow panes)
-            .when(self.show_pane_menu, |col| {
-                let show_restart = exited || self.spawn_error.is_some();
-                col.child(
-                    div()
-                        .id(("term-pane-menu", pane_id))
-                        .w_full()
-                        .flex_none()
-                        .px(px(6.))
-                        .py(px(4.))
-                        .bg(p.panel)
-                        .border_y_1()
-                        .border_color(p.border)
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(
-                            pane_menu_row(
-                                ("term-menu-split-h", pane_id),
-                                IconName::Columns2,
-                                "Split Right",
-                                p.text,
-                                p,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_pane_menu = false;
-                                cx.emit(TerminalPaneEvent::SplitRequested {
-                                    pane_id: this.pane_id,
-                                    axis: SplitAxis::Horizontal,
-                                });
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            pane_menu_row(
-                                ("term-menu-split-v", pane_id),
-                                IconName::Rows2,
-                                "Split Down",
-                                p.text,
-                                p,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_pane_menu = false;
-                                cx.emit(TerminalPaneEvent::SplitRequested {
-                                    pane_id: this.pane_id,
-                                    axis: SplitAxis::Vertical,
-                                });
-                                cx.notify();
-                            })),
-                        )
-                        .when(show_restart, |menu| {
-                            menu.child(
-                                pane_menu_row(
-                                    ("term-menu-restart", pane_id),
-                                    IconName::RefreshCw,
-                                    "Restart Terminal",
-                                    p.text,
-                                    p,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_pane_menu = false;
-                                    this.restart_session(cx);
-                                })),
-                            )
-                        })
-                        .child(
-                            pane_menu_row(
-                                ("term-menu-close", pane_id),
-                                IconName::X,
-                                "Close Pane",
-                                p.red,
-                                p,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_pane_menu = false;
-                                cx.emit(TerminalPaneEvent::CloseRequested(this.pane_id));
-                                cx.notify();
-                            })),
-                        ),
-                )
+                    .child(render_pane_menu(
+                        pane_id,
+                        exited || self.spawn_error.is_some(),
+                        p,
+                        cx.entity().downgrade(),
+                    ))
             })
             // Terminal viewport: padding 2px 10px 8px, bg `#FAF9F5`
             .child(if let Some(err) = &self.spawn_error {
@@ -1033,6 +919,69 @@ impl Render for TerminalPaneView {
                     .into_any_element()
             })
     }
+}
+
+fn render_pane_menu(
+    pane_id: u64,
+    can_restart: bool,
+    p: OvePalette,
+    pane: WeakEntity<TerminalPaneView>,
+) -> impl IntoElement {
+    Popover::new(("term-pane-menu", pane_id))
+        .anchor(Anchor::TopRight)
+        .offset(px(4.))
+        .appearance(false)
+        .trigger(
+            Button::new(("term-pane-menu-btn", pane_id))
+                .ghost()
+                .w(px(22.))
+                .h(px(20.))
+                .p_0()
+                .tooltip("Pane actions")
+                .child(ove_icon(IconName::Ellipsis, 12.5, p.muted)),
+        )
+        .content(move |_, _, cx| {
+            let menu = cx.entity();
+            let row = |id, icon, label, color, action: fn(&mut TerminalPaneView, &mut Context<TerminalPaneView>)| {
+                let menu = menu.clone();
+                let pane = pane.clone();
+                pane_menu_row(id, icon, label, color, p)
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        menu.update(cx, |state, cx| state.dismiss(window, cx));
+                        let _ = pane.update(cx, action);
+                    })
+            };
+            div()
+                .w(px(154.))
+                .p(px(4.))
+                .rounded(px(6.))
+                .bg(p.bg)
+                .border_1()
+                .border_color(p.border2)
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x1F1D1A1E).into(),
+                    offset: point(px(0.), px(4.)),
+                    blur_radius: px(10.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(row("term-menu-split-h", IconName::Columns2, "Split Right", p.text, |pane, cx| {
+                    cx.emit(TerminalPaneEvent::SplitRequested { pane_id: pane.pane_id, axis: SplitAxis::Horizontal });
+                }))
+                .child(row("term-menu-split-v", IconName::Rows2, "Split Down", p.text, |pane, cx| {
+                    cx.emit(TerminalPaneEvent::SplitRequested { pane_id: pane.pane_id, axis: SplitAxis::Vertical });
+                }))
+                .when(can_restart, |card| {
+                    card.child(row("term-menu-restart", IconName::RefreshCw, "Restart Terminal", p.text, TerminalPaneView::restart_session))
+                })
+                .child(row("term-menu-close", IconName::X, "Close Pane", p.red, |pane, cx| {
+                    cx.emit(TerminalPaneEvent::CloseRequested(pane.pane_id));
+                }))
+        })
 }
 
 fn pane_menu_row(
