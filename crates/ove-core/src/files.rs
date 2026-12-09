@@ -175,10 +175,7 @@ impl ProjectIndex {
                 let name = entry.file_name().to_string_lossy();
                 if entry.depth() > 0
                     && entry.file_type().is_some_and(|ft| ft.is_dir())
-                    && matches!(
-                        name.as_ref(),
-                        ".git" | "target" | "node_modules" | ".hg" | ".worktrees" | ".superpowers"
-                    )
+                    && excluded_tree_directory(&name)
                 {
                     return false;
                 }
@@ -228,10 +225,106 @@ impl ProjectIndex {
         }
     }
 
+    /// Adds a path just created by the editor to the visible tree while the search index rebuilds.
+    pub fn insert_created_tree_path(&mut self, relative_path: &str, is_dir: bool) {
+        let mut components = relative_path.split('/').enumerate().peekable();
+        let mut path = String::new();
+        let mut start = 0;
+
+        while let Some((depth, name)) = components.next() {
+            let directory = is_dir || components.peek().is_some();
+            if directory && excluded_tree_directory(name) {
+                break;
+            }
+            if depth > 0 {
+                path.push('/');
+            }
+            path.push_str(name);
+
+            let siblings_end = self.tree[start..]
+                .iter()
+                .position(|entry| entry.depth < depth)
+                .map_or(self.tree.len(), |offset| start + offset);
+            let siblings = start..siblings_end;
+            if let Some(index) = siblings
+                .clone()
+                .find(|&index| self.tree[index].relative_path == path)
+            {
+                if self.tree[index].is_dir == directory {
+                    start = index + 1;
+                    continue;
+                }
+                let after = self.tree[index + 1..siblings_end]
+                    .iter()
+                    .position(|entry| entry.depth <= depth)
+                    .map_or(siblings_end, |offset| index + 1 + offset);
+                self.tree.drain(index..after);
+                let siblings_end = siblings_end - (after - index);
+                start = self.insert_sorted_tree_entry(
+                    start..siblings_end,
+                    &path,
+                    name,
+                    depth,
+                    directory,
+                ) + 1;
+            } else {
+                start = self.insert_sorted_tree_entry(siblings, &path, name, depth, directory) + 1;
+            }
+        }
+    }
+
+    fn insert_sorted_tree_entry(
+        &mut self,
+        siblings: std::ops::Range<usize>,
+        path: &str,
+        name: &str,
+        depth: usize,
+        is_dir: bool,
+    ) -> usize {
+        let end = siblings.end;
+        let index = siblings
+            .filter(|&index| self.tree[index].depth == depth)
+            .find(|&index| {
+                let entry = &self.tree[index];
+                match (is_dir, entry.is_dir) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    (true, true) => entry.name.as_str() > name,
+                    (false, false) => compare_tree_file_names(&entry.name, name).is_gt(),
+                }
+            })
+            .unwrap_or(end);
+        self.tree.insert(
+            index,
+            FileEntry {
+                relative_path: path.to_owned(),
+                name: name.to_owned(),
+                depth,
+                is_dir,
+                extension: if is_dir {
+                    None
+                } else {
+                    Path::new(name)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(str::to_ascii_lowercase)
+                },
+            },
+        );
+        index
+    }
+
     /// Runs a fast preprocessed fuzzy filename search returning up to `limit` top-scoring hits.
     pub fn search_files(&self, query: &str, limit: usize) -> Vec<SearchMatch> {
         self.search_index.search(&self.file_paths, query, limit)
     }
+}
+
+fn excluded_tree_directory(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "target" | "node_modules" | ".hg" | ".worktrees" | ".superpowers"
+    )
 }
 
 /// Safely reads a text file for the code editor, rejecting oversized or binary files.
@@ -593,6 +686,12 @@ fn insert_path(root: &mut DirNode, rel: &str) {
     current.files.push(parts[parts.len() - 1].to_string());
 }
 
+fn compare_tree_file_names(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase()
+        .cmp(&b.to_lowercase())
+        .then_with(|| a.cmp(b))
+}
+
 fn flatten_dir(node: &DirNode, prefix: &str, depth: usize, out: &mut Vec<FileEntry>) {
     for (dir_name, child) in &node.dirs {
         let rel = if prefix.is_empty() {
@@ -611,7 +710,7 @@ fn flatten_dir(node: &DirNode, prefix: &str, depth: usize, out: &mut Vec<FileEnt
     }
 
     let mut files = node.files.clone();
-    files.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    files.sort_by(|a, b| compare_tree_file_names(a, b));
 
     for file_name in files {
         let rel = if prefix.is_empty() {
@@ -714,6 +813,34 @@ mod tests {
         assert_eq!(language_from_path("cmd/app.go"), "go");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn created_paths_appear_in_the_same_order_as_a_full_scan() {
+        let root = make_temp_dir("create_tree");
+        fs::create_dir_all(root.join("src/replace")).unwrap();
+        fs::write(root.join("src/replace/old.txt"), "").unwrap();
+        fs::write(root.join("src/old.rs"), "").unwrap();
+        fs::write(root.join("root.txt"), "").unwrap();
+        let mut index = ProjectIndex::build(&root, 1000);
+
+        let file = create_file_in_workspace(&root, "src/Alpha.RS").unwrap();
+        index.insert_created_tree_path(&file, false);
+        let folder = create_dir_in_workspace(&root, "nested/empty").unwrap();
+        index.insert_created_tree_path(&folder, true);
+        let nested = create_file_in_workspace(&root, "src/missing/created.txt").unwrap();
+        index.insert_created_tree_path(&nested, false);
+        index.insert_created_tree_path(&nested, false);
+
+        fs::remove_dir_all(root.join("src/replace")).unwrap();
+        let replaced = create_file_in_workspace(&root, "src/replace").unwrap();
+        index.insert_created_tree_path(&replaced, false);
+        let hidden = create_dir_in_workspace(&root, "target/new").unwrap();
+        index.insert_created_tree_path(&hidden, true);
+
+        assert_eq!(index.tree, ProjectIndex::build(&root, 1000).tree);
+        assert!(!index.file_paths.contains(&file));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

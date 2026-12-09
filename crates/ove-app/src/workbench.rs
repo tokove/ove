@@ -1533,6 +1533,7 @@ pub struct OveWorkbench {
     workspace_watcher: Option<WorkspaceWatcher>,
     bg_index_slot: Arc<Mutex<Option<ProjectIndex>>>,
     bg_index_inflight: Arc<std::sync::atomic::AtomicBool>,
+    bg_index_pending: bool,
     bg_git_state: Arc<Mutex<BgGitSyncState>>,
     bg_disk_sync_state: Arc<Mutex<BgDiskSyncState>>,
     pending_diff_tabs_refresh: bool,
@@ -1766,6 +1767,7 @@ impl OveWorkbench {
             workspace_watcher,
             bg_index_slot: Arc::new(Mutex::new(None)),
             bg_index_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bg_index_pending: false,
             bg_git_state: Arc::new(Mutex::new(BgGitSyncState::default())),
             bg_disk_sync_state: Arc::new(Mutex::new(BgDiskSyncState::default())),
             pending_diff_tabs_refresh: false,
@@ -3935,6 +3937,24 @@ impl OveWorkbench {
         }
     }
 
+    fn reveal_created_tree_path(&mut self, path: &str, is_dir: bool) {
+        self.file_action = None;
+        self.file_action_error = None;
+        self.root_collapsed = false;
+        expand_ancestors(&mut self.collapsed_dirs, path);
+        self.selected_tree_path = Some(path.to_owned());
+        self.project_index.insert_created_tree_path(path, is_dir);
+        self.rebuild_visible_tree_rows();
+        if let Some(row) = self.visible_tree_rows.iter().position(|row| {
+            matches!(row, VisibleTreeRow::Entry { tree_idx }
+                if self.project_index.tree[*tree_idx].relative_path == path)
+        }) {
+            self.files_tree_scroll_handle
+                .scroll_to_item(row, ScrollStrategy::Center);
+        }
+        self.spawn_background_index();
+    }
+
     pub fn submit_file_tree_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(action) = self.file_action.clone() else {
             return;
@@ -3953,13 +3973,7 @@ impl OveWorkbench {
                 };
                 match create_file_in_workspace(&self.workspace_root, &target_rel) {
                     Ok(rel) => {
-                        self.file_action = None;
-                        self.file_action_error = None;
-                        self.root_collapsed = false;
-                        expand_ancestors(&mut self.collapsed_dirs, &rel);
-                        self.selected_tree_path = Some(rel.clone());
-                        self.rebuild_visible_tree_rows();
-                        self.spawn_background_index();
+                        self.reveal_created_tree_path(&rel, false);
                         self.trigger_git_refresh(cx);
                         self.open_file_by_rel_path(&rel, window, cx);
                         self.set_status_notice(format!("Created {rel}"));
@@ -3983,13 +3997,7 @@ impl OveWorkbench {
                 };
                 match create_dir_in_workspace(&self.workspace_root, &target_rel) {
                     Ok(rel) => {
-                        self.file_action = None;
-                        self.file_action_error = None;
-                        self.root_collapsed = false;
-                        expand_ancestors(&mut self.collapsed_dirs, &rel);
-                        self.selected_tree_path = Some(rel.clone());
-                        self.rebuild_visible_tree_rows();
-                        self.spawn_background_index();
+                        self.reveal_created_tree_path(&rel, true);
                         self.set_status_notice(format!("Created folder {rel}"));
                     }
                     Err(err) => {
@@ -4614,24 +4622,30 @@ impl OveWorkbench {
         cx.notify();
     }
 
-    fn spawn_background_index(&self) {
+    fn spawn_background_index(&mut self) {
         if self
             .bg_index_inflight
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
+            self.bg_index_pending = true;
             return;
         }
+        self.bg_index_pending = false;
+        self.bg_index_slot.lock().take();
         let root = self.workspace_root.clone();
         let slot = self.bg_index_slot.clone();
         let inflight = self.bg_index_inflight.clone();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("ove-indexer".to_string())
             .spawn(move || {
                 let index = ProjectIndex::build(&root, 40_000);
                 *slot.lock() = Some(index);
                 inflight.store(false, std::sync::atomic::Ordering::Release);
-            })
-            .ok();
+            });
+        if spawned.is_err() {
+            self.bg_index_inflight
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     fn apply_git_summary(&mut self, summary: GitDiffSummary) {
@@ -4800,9 +4814,19 @@ impl OveWorkbench {
             }
         }
 
-        // 2. Consume completed background project index.
+        // 2. Restart a queued scan before taking a snapshot from an older request.
+        if self.bg_index_pending
+            && !self
+                .bg_index_inflight
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.spawn_background_index();
+        }
         let next_index = self.bg_index_slot.lock().take();
-        if let Some(index) = next_index {
+        if let Some(index) = next_index
+            && !self.bg_index_pending
+            && index.root == self.workspace_root
+        {
             self.telemetry
                 .record_project_index(index.build_duration_ms, index.file_paths.len());
             self.project_index = index;
