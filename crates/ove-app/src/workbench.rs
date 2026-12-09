@@ -5382,34 +5382,6 @@ impl OveWorkbench {
                     .text_color(p.wordmark)
                     .child("ove"),
             )
-            // Single sidebar toggle button with tooltip
-            .child({
-                let sidebar_visible = self.show_sidebar;
-                let tip = if sidebar_visible {
-                    "Hide Sidebar"
-                } else {
-                    "Show Sidebar"
-                };
-                div()
-                    .id("title-sidebar-btn")
-                    .h(px(24.))
-                    .px(px(7.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .hover(|s| s.bg(p.hover))
-                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_sidebar_visible(!this.show_sidebar);
-                        cx.notify();
-                    }))
-                    .child(ove_icon(
-                        IconName::PanelLeft,
-                        14.,
-                        if sidebar_visible { p.accent2 } else { p.muted },
-                    ))
-            })
             // Workspace path pill
             .child(
                 div()
@@ -5646,6 +5618,12 @@ impl OveWorkbench {
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
+        let sidebar_visible = self.show_sidebar;
+        let sidebar_tip = if sidebar_visible {
+            "Hide Sidebar"
+        } else {
+            "Show Sidebar"
+        };
         let status_notice = self.last_status_notice.clone();
 
         let (ctx_primary, ctx_lang, ctx_eol) = match self.tabs.active_tab() {
@@ -5697,6 +5675,19 @@ impl OveWorkbench {
             .border_color(p.border)
             .text_size(px(11.5))
             .text_color(p.muted)
+            .child(
+                status_btn("sb-sidebar-toggle", sidebar_visible, p)
+                    .tooltip(move |window, cx| Tooltip::new(sidebar_tip).build(window, cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_sidebar_visible(!this.show_sidebar);
+                        cx.notify();
+                    }))
+                    .child(ove_icon(
+                        IconName::PanelLeft,
+                        13.,
+                        if sidebar_visible { p.accent2 } else { p.muted },
+                    )),
+            )
             .when_some(status_notice, |bar, msg| {
                 let is_err = msg.contains("failed")
                     || msg.contains("Failed")
