@@ -6,8 +6,7 @@ use url::Url;
 
 use crate::files::{FileOpenResult, read_code_file_with_limit};
 
-/// Classification of the unified left-rail search input
-/// (`Search files or enter a URL`).
+/// Classification of input submitted to the search parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchIntent {
     Empty,

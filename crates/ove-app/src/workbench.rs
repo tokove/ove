@@ -101,6 +101,15 @@ pub enum SearchMode {
     Web,
 }
 
+impl SearchMode {
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Files => "Search files",
+            Self::Web => "Search or enter a URL",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FocusZone {
     Search,
@@ -1511,10 +1520,9 @@ impl OveWorkbench {
             .unwrap_or(0)
             + 1;
 
-        // Unified search input (starts empty with exact placeholder required by AGENTS.md)
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search files or enter a URL")
-        });
+        let search_mode = SearchMode::Files;
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(search_mode.placeholder()));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
@@ -1624,7 +1632,7 @@ impl OveWorkbench {
             focus_epoch: 0,
             active_terminal_id,
             search_input,
-            search_mode: SearchMode::Files,
+            search_mode,
             search_intent: SearchIntent::Empty,
             web_search_target: WebSearchTarget::Empty,
             search_matches: Vec::new(),
@@ -4202,7 +4210,10 @@ impl OveWorkbench {
         self.search_selected_idx = 0;
         let query = self.search_input.read(cx).value().to_string();
         self.on_search_changed(&query, cx);
-        self.search_input.update(cx, |s, cx| s.focus(window, cx));
+        self.search_input.update(cx, |input, cx| {
+            input.set_placeholder(mode.placeholder(), window, cx);
+            input.focus(window, cx);
+        });
         cx.notify();
     }
 
