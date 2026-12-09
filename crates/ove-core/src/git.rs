@@ -62,8 +62,46 @@ pub struct DiffLine {
     pub text: String,
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn wsl_git_path(path: &str) -> Option<(&str, String)> {
+    let unc = path
+        .strip_prefix(r"\\")
+        .or_else(|| path.strip_prefix("//"))?;
+    let mut parts = unc.split(['\\', '/']);
+    let mut host = parts.next()?;
+    if host == "?" {
+        if !parts.next()?.eq_ignore_ascii_case("UNC") {
+            return None;
+        }
+        host = parts.next()?;
+    }
+    if !host.eq_ignore_ascii_case("wsl.localhost") && !host.eq_ignore_ascii_case("wsl$") {
+        return None;
+    }
+
+    let distro = parts.next().filter(|name| !name.is_empty())?;
+    let directory = parts
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    Some((distro, format!("/{directory}")))
+}
+
 fn git_command(root: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    #[cfg(target_os = "windows")]
+    let wsl = root.to_str().and_then(wsl_git_path);
+    #[cfg(target_os = "windows")]
+    let (mut cmd, git_root) = match &wsl {
+        Some((distro, directory)) => {
+            let mut cmd = Command::new("wsl.exe");
+            cmd.args(["--distribution", *distro, "--exec", "git"]);
+            (cmd, Path::new(directory))
+        }
+        None => (Command::new("git"), root),
+    };
+    #[cfg(not(target_os = "windows"))]
+    let (mut cmd, git_root) = (Command::new("git"), root);
+
     cmd.args([
         "--literal-pathspecs",
         "-c",
@@ -72,7 +110,7 @@ fn git_command(root: &Path) -> Command {
         "diff.suppressBlankEmpty=false",
     ])
     .arg("-C")
-    .arg(root);
+    .arg(git_root);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -830,6 +868,38 @@ mod tests {
         // Force default quoting behavior (core.quotepath=true) so tests reproduce real defaults.
         run_git(&["config", "core.quotepath", "true"]);
         dir
+    }
+
+    #[test]
+    fn maps_wsl_shares_to_the_selected_distro_and_linux_path() {
+        assert_eq!(
+            wsl_git_path(r"\\wsl.localhost\Ubuntu-22.04\home\用户\my project"),
+            Some(("Ubuntu-22.04", "/home/用户/my project".to_string())),
+        );
+        assert_eq!(
+            wsl_git_path(r"\\?\UNC\WSL$\Debian\home\user\"),
+            Some(("Debian", "/home/user".to_string())),
+        );
+        assert_eq!(
+            wsl_git_path("//wsl$/Debian"),
+            Some(("Debian", "/".to_string()))
+        );
+        assert_eq!(wsl_git_path(r"\\wsl.localhost\"), None);
+        assert_eq!(wsl_git_path(r"\\server\share\home"), None);
+        assert_eq!(wsl_git_path(r"C:\home\user"), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dispatches_git_for_wsl_to_the_selected_distro() {
+        let cmd = git_command(Path::new(r"\\wsl.localhost\Debian\home\user\my project"));
+        assert_eq!(cmd.get_program(), "wsl.exe");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(&args[..4], &["--distribution", "Debian", "--exec", "git"]);
+        assert_eq!(&args[args.len() - 2..], &["-C", "/home/user/my project"]);
+
+        let ordinary = git_command(Path::new(r"C:\work\project"));
+        assert_eq!(ordinary.get_program(), "git");
     }
 
     #[test]

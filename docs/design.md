@@ -31,7 +31,7 @@
 
 ## 3. Modular Workspace Layout
 
-- `crates/ove-core`: Platform-agnostic file index, unified search/URL classifier, Git status & line diff, split tree persistence, unified tab manager, and performance telemetry.
+- `crates/ove-core`: Platform-agnostic file index, unified search/URL classifier, Git status & line diff, split tree persistence, unified tab manager, and performance telemetry. On Windows, workspaces opened through a WSL share run Git in the corresponding distribution.
 - `crates/ove-terminal`: `alacritty_terminal 0.26` session manager with Windows ConPTY + Win32 Job Object process-tree cleanup (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), atomic wakeup coalescing (~60Hz UI budget), isolated wide CJK cell runs, and VT100/xterm key encoding.
 - `crates/ove-web`: Lazy-initialized Wry/WebView2 host (`gpui-webview 0.11` + `lb-wry 0.53`), async Windows initialization via `window.spawn` + `build_as_child_async` (avoiding Win32 `wait_with_pump` GPUI borrow re-entrancy), and automatic native hide + `focus_parent()` on tab switch.
 - `crates/ove-app`: GPUI Kit workbench binary (`ove`) combining all modules with the Warm-Paper Editorial interface.
