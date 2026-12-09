@@ -13,8 +13,8 @@ use ove_core::{
 
 use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_icon};
 use crate::workbench::{
-    FileTreeAction, FilesContextMenuTarget, LeftTab, OveWorkbench, RecentHistory, SearchMode,
-    VisibleTreeRow,
+    FileTreeAction, FilesContextMenuTarget, GitAction, LeftTab, OveWorkbench, RecentHistory,
+    SearchMode, VisibleTreeRow,
 };
 
 pub fn render_left_sidebar(
@@ -202,6 +202,25 @@ fn render_files_panel(
         .min_h_0()
         .flex()
         .flex_col()
+        .when(wb.git_status_ready && !wb.git_summary.is_git_repo, |col| {
+            col.child(div().px(px(8.)).py(px(4.)).child(git_action_button(
+                "git-initialize",
+                if wb.git_busy {
+                    "Initializing…"
+                } else {
+                    "Initialize Git"
+                },
+                !wb.git_busy,
+                wb.sidebar_scale(),
+                p,
+                cx.listener(|this, _, window, cx| {
+                    this.start_git_action(GitAction::Initialize, window, cx);
+                }),
+            )))
+            .when_some(wb.git_action_error.clone(), |col, error| {
+                col.child(git_action_error(error, wb.sidebar_scale(), p))
+            })
+        })
         // Delete confirmation card pinned cleanly above the virtualized tree
         .when_some(confirm_delete_target, |col, target| {
             col.child(render_delete_confirm_card(wb, &target, p, cx))
@@ -579,7 +598,157 @@ fn render_visible_tree_range(
     out
 }
 
+fn git_action_button(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    scale: f32,
+    p: OvePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(24. * scale))
+        .px(px(6.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .text_size(px(11.5 * scale))
+        .text_color(if enabled { p.text } else { p.dim })
+        .when(enabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .on_click(on_click)
+        })
+        .child(label)
+}
+
+fn git_action_error(message: String, scale: f32, p: OvePalette) -> impl IntoElement {
+    div()
+        .id("git-action-error")
+        .px(px(8.))
+        .py(px(4.))
+        .max_h(px(100. * scale))
+        .overflow_y_scrollbar()
+        .text_size(px(11.5 * scale))
+        .text_color(p.red)
+        .child(message)
+}
+
 fn render_diff_panel(
+    wb: &OveWorkbench,
+    window: &mut Window,
+    diff: &GitDiffSummary,
+    p: OvePalette,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
+    let scale = wb.sidebar_scale();
+    let history_open = wb.git_history_rows.is_some();
+    let can_run = !wb.git_busy && diff.is_git_repo;
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(6.))
+                .py(px(3.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.))
+                .child(git_action_button(
+                    "git-pull",
+                    "Pull",
+                    can_run,
+                    scale,
+                    p,
+                    cx.listener(|this, _, window, cx| {
+                        this.start_git_action(GitAction::Pull, window, cx)
+                    }),
+                ))
+                .child(git_action_button(
+                    "git-push",
+                    "Push",
+                    can_run,
+                    scale,
+                    p,
+                    cx.listener(|this, _, window, cx| {
+                        this.start_git_action(GitAction::Push, window, cx)
+                    }),
+                ))
+                .child(git_action_button(
+                    "git-history",
+                    if history_open { "Changes" } else { "History" },
+                    can_run,
+                    scale,
+                    p,
+                    cx.listener(|this, _, window, cx| {
+                        if this.git_history_rows.take().is_some() {
+                            cx.notify();
+                        } else {
+                            this.start_git_action(GitAction::History, window, cx);
+                        }
+                    }),
+                ))
+                .when(wb.git_busy, |bar| {
+                    bar.child(
+                        div()
+                            .text_color(p.dim)
+                            .text_size(px(11. * scale))
+                            .child("Working…"),
+                    )
+                }),
+        )
+        .when_some(wb.git_action_error.clone(), |col, error| {
+            col.child(git_action_error(error, scale, p))
+        })
+        .child(match &wb.git_history_rows {
+            Some(commits) => div()
+                .id("git-history-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .when(commits.is_empty(), |list| {
+                    list.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .text_color(p.muted)
+                            .child("No commits yet."),
+                    )
+                })
+                .children(commits.iter().map(|commit| {
+                    div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .flex()
+                        .items_start()
+                        .gap(px(7.))
+                        .text_size(px(12. * scale))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family("monospace")
+                                .text_color(p.dim)
+                                .child(commit.short_id.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(p.text)
+                                .child(commit.subject.clone()),
+                        )
+                }))
+                .into_any_element(),
+            None => render_git_changes(wb, window, diff, p, cx).into_any_element(),
+        })
+}
+
+fn render_git_changes(
     wb: &OveWorkbench,
     window: &mut Window,
     diff: &GitDiffSummary,
@@ -600,8 +769,10 @@ fn render_diff_panel(
     let has_staged = diff.is_git_repo && diff.files.iter().any(|f| f.staged);
     let commit_focused = wb.commit_input.read(cx).focus_handle(cx).is_focused(window);
     let commit_has_text = !wb.commit_input.read(cx).value().trim().is_empty();
-    let commit_enabled = diff.is_git_repo && staged_count > 0 && commit_has_text;
-    let show_branches = wb.show_branch_picker && diff.is_git_repo && !diff.branches.is_empty();
+    let commit_enabled = !wb.git_busy && diff.is_git_repo && staged_count > 0 && commit_has_text;
+    let show_branches = wb.show_branch_picker && diff.is_git_repo;
+    let create_branch_enabled =
+        !wb.git_busy && !wb.git_branch_input.read(cx).value().trim().is_empty();
     let current_branch = diff.branch.clone();
     let branches = diff.branches.clone();
 
@@ -630,8 +801,19 @@ fn render_diff_panel(
                             .pb(px(3.))
                             .text_size(scaled(10.5))
                             .text_color(p.dim)
-                            .child("SWITCH BRANCH"),
+                            .child("BRANCHES"),
                     )
+                    .child(div()
+                        .px(px(8.))
+                        .mb(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(div().flex_1().min_w_0().child(Input::new(&wb.git_branch_input).w_full()))
+                        .child(git_action_button("git-create-branch", "Create", create_branch_enabled,
+                            scale, p, cx.listener(|this, _, window, cx| this.submit_git_branch(window, cx)))),
+                    )
+                    .child(div().id("git-branch-list").max_h(scaled(132.)).overflow_y_scrollbar()
                     .children(branches.into_iter().enumerate().map(|(i, br)| {
                         let is_current = current_branch.as_deref() == Some(br.as_str());
                         let br_click = br.clone();
@@ -659,7 +841,7 @@ fn render_diff_panel(
                                 if is_current { p.accent2 } else { p.dim },
                             ))
                             .child(div().flex_1().truncate().child(br))
-                    })),
+                    }))),
             )
         })
         // Changes header: `CHANGES · <branch>` + `Stage all`
@@ -705,7 +887,7 @@ fn render_diff_panel(
                             )
                         }),
                 )
-                .when(has_unstaged || has_staged, |hdr| {
+                .when(!wb.git_busy && (has_unstaged || has_staged), |hdr| {
                     hdr.child(
                         div()
                             .flex_none()
@@ -904,7 +1086,9 @@ fn render_diff_panel(
         )
         // Editable Commit box (only rendered inside a Git repository)
         .when(diff.is_git_repo, |col| {
-            let disabled_tip = if staged_count == 0 {
+            let disabled_tip = if wb.git_busy {
+                "Wait for the Git operation to finish"
+            } else if staged_count == 0 {
                 "Stage changes before committing"
             } else {
                 "Enter a commit message before committing"

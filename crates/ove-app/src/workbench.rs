@@ -10,8 +10,9 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ove_core::git::{
-    GitPatchResult, collect_git_summary, compute_hunk_diff, git_checkout_branch, git_commit,
-    git_stage_all, git_stage_file, git_unstage_all, git_unstage_file, read_git_working_diff,
+    GitCommitSummary, GitPatchResult, collect_git_summary, compute_hunk_diff, git_checkout_branch,
+    git_commit, git_create_branch, git_history, git_init, git_pull, git_push, git_stage_all,
+    git_stage_file, git_unstage_all, git_unstage_file, read_git_working_diff,
 };
 use ove_core::{
     ChangedPathsBatch, CodeTab, DiffLine, DiffLineKind, DiffSourceKind, DiffTab, DiskSyncAction,
@@ -32,6 +33,46 @@ use crate::center_stage::render_center_stage;
 use crate::sidebar::{files_context_menu_bounds, render_files_context_menu, render_left_sidebar};
 use crate::terminal_dock::{TerminalPaneEvent, TerminalPaneView, render_terminal_split_tree};
 use crate::theme::{OvePalette, ove_custom_svg, ove_icon};
+
+pub(crate) enum GitAction {
+    Initialize,
+    CreateBranch(String),
+    History,
+    Pull,
+    Push,
+}
+
+enum GitActionResult {
+    Initialized,
+    BranchCreated(String),
+    History(Vec<GitCommitSummary>),
+    Pulled,
+    Pushed,
+}
+
+impl GitAction {
+    fn run(self, root: &std::path::Path) -> anyhow::Result<GitActionResult> {
+        Ok(match self {
+            Self::Initialize => {
+                git_init(root)?;
+                GitActionResult::Initialized
+            }
+            Self::CreateBranch(branch) => {
+                git_create_branch(root, &branch)?;
+                GitActionResult::BranchCreated(branch)
+            }
+            Self::History => GitActionResult::History(git_history(root)?),
+            Self::Pull => {
+                git_pull(root)?;
+                GitActionResult::Pulled
+            }
+            Self::Push => {
+                git_push(root)?;
+                GitActionResult::Pushed
+            }
+        })
+    }
+}
 
 #[derive(Clone, Copy)]
 enum ZoomRegion {
@@ -1437,6 +1478,11 @@ pub struct OveWorkbench {
     pub git_dir_status_dots: HashMap<String, ove_core::FileChangeKind>,
     pub commit_input: Entity<TextareaState>,
     pub show_branch_picker: bool,
+    pub(crate) git_status_ready: bool,
+    pub(crate) git_busy: bool,
+    pub(crate) git_action_error: Option<String>,
+    pub(crate) git_history_rows: Option<Vec<GitCommitSummary>>,
+    pub(crate) git_branch_input: Entity<InputState>,
 
     // Unified center stage
     pub tabs: TabManager,
@@ -1616,6 +1662,22 @@ impl OveWorkbench {
             },
         ));
 
+        let git_branch_input = cx.new(|cx| InputState::new(window, cx).placeholder("Branch name"));
+        subscriptions.push(cx.subscribe_in(
+            &git_branch_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.submit_git_branch(window, cx),
+                InputEvent::Focus => {
+                    this.release_all_webview_focus(cx);
+                    this.set_focus_zone(FocusZone::Search);
+                    cx.notify();
+                }
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        ));
+
         let workspace_watcher = WorkspaceWatcher::start(config.workspace_root.clone()).ok();
 
         let web_lifecycle = cx.new(|_| WebLifecycleCoordinator::new());
@@ -1655,6 +1717,11 @@ impl OveWorkbench {
             git_dir_status_dots: HashMap::new(),
             commit_input,
             show_branch_picker: false,
+            git_status_ready: false,
+            git_busy: false,
+            git_action_error: None,
+            git_history_rows: None,
+            git_branch_input,
             tabs: TabManager::new(),
             tab_bar_scroll_handle: ScrollHandle::new(),
             editor_soft_wrap: true,
@@ -3655,6 +3722,12 @@ impl OveWorkbench {
         self.search_input
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.apply_git_summary(GitDiffSummary::default());
+        self.git_status_ready = false;
+        self.git_busy = false;
+        self.git_action_error = None;
+        self.git_history_rows = None;
+        self.git_branch_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
         self.commit_input
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.recent_history.clear();
@@ -4050,12 +4123,10 @@ impl OveWorkbench {
         cx.notify();
     }
 
-    pub fn toggle_stage_file(
-        &mut self,
-        rel: &str,
-        currently_staged: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn toggle_stage_file(&mut self, rel: &str, currently_staged: bool, cx: &mut Context<Self>) {
+        if self.git_busy || !self.git_summary.is_git_repo {
+            return;
+        }
         let res = if currently_staged {
             git_unstage_file(&self.workspace_root, rel)
         } else {
@@ -4069,7 +4140,10 @@ impl OveWorkbench {
     }
 
     pub fn stage_all_changes(&mut self, cx: &mut Context<Self>) {
-        if !self.git_summary.is_git_repo || !self.git_summary.files.iter().any(|f| f.unstaged) {
+        if self.git_busy
+            || !self.git_summary.is_git_repo
+            || !self.git_summary.files.iter().any(|f| f.unstaged)
+        {
             return;
         }
         if let Err(err) = git_stage_all(&self.workspace_root) {
@@ -4080,7 +4154,10 @@ impl OveWorkbench {
     }
 
     pub fn unstage_all_changes(&mut self, cx: &mut Context<Self>) {
-        if !self.git_summary.is_git_repo || !self.git_summary.files.iter().any(|f| f.staged) {
+        if self.git_busy
+            || !self.git_summary.is_git_repo
+            || !self.git_summary.files.iter().any(|f| f.staged)
+        {
             return;
         }
         if let Err(err) = git_unstage_all(&self.workspace_root) {
@@ -4091,7 +4168,7 @@ impl OveWorkbench {
     }
 
     pub fn commit_staged_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.git_summary.is_git_repo {
+        if self.git_busy || !self.git_summary.is_git_repo {
             return;
         }
         let message = self.commit_input.read(cx).value().to_string();
@@ -4121,6 +4198,7 @@ impl OveWorkbench {
         }
         self.set_sidebar_visible(true);
         self.left_tab = LeftTab::Diff;
+        self.git_history_rows = None;
         self.show_branch_picker = !self.show_branch_picker;
         self.trigger_git_refresh(cx);
         cx.notify();
@@ -4132,6 +4210,9 @@ impl OveWorkbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.git_busy || !self.git_summary.is_git_repo {
+            return;
+        }
         if self.git_summary.branch.as_deref() == Some(branch) {
             self.show_branch_picker = false;
             cx.notify();
@@ -4150,6 +4231,87 @@ impl OveWorkbench {
                 self.set_status_notice(format!("Switch branch failed: {err}"));
             }
         }
+        cx.notify();
+    }
+
+    pub(crate) fn submit_git_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let branch = self.git_branch_input.read(cx).value().trim().to_owned();
+        if !branch.is_empty() {
+            self.start_git_action(GitAction::CreateBranch(branch), window, cx);
+        }
+    }
+
+    pub(crate) fn start_git_action(
+        &mut self,
+        action: GitAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.git_busy
+            || !self.git_status_ready
+            || self.git_summary.is_git_repo == matches!(&action, GitAction::Initialize)
+        {
+            return;
+        }
+        self.git_busy = true;
+        self.git_action_error = None;
+        let generation = self.workspace_generation;
+        let root = self.workspace_root.clone();
+        let workbench = cx.entity().downgrade();
+        let job = cx
+            .background_executor()
+            .spawn(async move { action.run(&root) });
+        window
+            .spawn(cx, async move |cx| {
+                let result = job.await;
+                let _ = cx.update(|window, cx| {
+                    let _ = workbench.update(cx, |this, cx| {
+                        if this.workspace_generation == generation {
+                            this.finish_git_action(result, window, cx);
+                        }
+                    });
+                });
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn finish_git_action(
+        &mut self,
+        result: anyhow::Result<GitActionResult>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_busy = false;
+        let refresh_files = matches!(
+            &result,
+            Ok(GitActionResult::Pulled | GitActionResult::BranchCreated(_))
+        );
+        match result {
+            Ok(GitActionResult::Initialized) => {
+                self.set_status_notice("Initialized Git repository")
+            }
+            Ok(GitActionResult::BranchCreated(branch)) => {
+                self.git_branch_input
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                self.show_branch_picker = false;
+                self.set_status_notice(format!("Created branch {branch}"));
+            }
+            Ok(GitActionResult::History(commits)) => {
+                self.show_branch_picker = false;
+                self.git_history_rows = Some(commits);
+            }
+            Ok(GitActionResult::Pulled) => self.set_status_notice("Pull complete"),
+            Ok(GitActionResult::Pushed) => self.set_status_notice("Push complete"),
+            Err(error) => self.git_action_error = Some(format!("{error:#}")),
+        }
+        if refresh_files {
+            self.git_history_rows = None;
+            self.spawn_background_index();
+            self.spawn_external_disk_sync(None);
+            self.pending_diff_tabs_refresh = true;
+        }
+        self.trigger_git_refresh(cx);
         cx.notify();
     }
 
@@ -4474,6 +4636,7 @@ impl OveWorkbench {
                 self.left_tab = LeftTab::Files;
             }
             self.show_branch_picker = false;
+            self.git_history_rows = None;
         }
         (self.git_file_status_map, self.git_dir_status_dots) = compute_git_status_caches(&summary);
         self.git_summary = summary;
@@ -4655,6 +4818,10 @@ impl OveWorkbench {
             .lock()
             .take_completed(self.workspace_generation);
         if let Some(summary) = next_summary {
+            if !self.git_status_ready {
+                self.git_status_ready = true;
+                any_dirty = true;
+            }
             let summary_changed = summary != self.git_summary;
             let force_diff_refresh = std::mem::take(&mut self.pending_diff_tabs_refresh);
             if summary_changed {

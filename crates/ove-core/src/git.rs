@@ -151,13 +151,7 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
         return GitDiffSummary::default();
     };
 
-    let branch = git_command(root)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+    let branch = run_git_checked(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
 
     let branches = git_list_branches(root);
 
@@ -339,6 +333,89 @@ pub fn git_list_branches(root: &Path) -> Vec<String> {
 
 pub fn git_checkout_branch(root: &Path, branch: &str) -> anyhow::Result<()> {
     let _ = run_git_checked(root, &["checkout", branch])?;
+    Ok(())
+}
+
+pub fn git_init(root: &Path) -> anyhow::Result<()> {
+    if git_worktree_prefix(root).is_none() {
+        run_git_checked(root, &["init", "--quiet"])?;
+    }
+    Ok(())
+}
+
+pub fn git_create_branch(root: &Path, branch: &str) -> anyhow::Result<()> {
+    run_git_checked(root, &["switch", "-c", branch])?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommitSummary {
+    pub short_id: String,
+    pub subject: String,
+}
+
+pub fn git_history(root: &Path) -> anyhow::Result<Vec<GitCommitSummary>> {
+    if run_git_checked(root, &["rev-parse", "--verify", "HEAD"]).is_err() {
+        if git_worktree_prefix(root).is_some() {
+            return Ok(Vec::new());
+        }
+        bail!("Open a Git repository to view its history.");
+    }
+
+    let log = run_git_checked(root, &["log", "-z", "-n", "50", "--format=%h%x00%s"])?;
+    let mut fields = log.split_terminator('\0');
+    let mut commits = Vec::new();
+    while let (Some(id), Some(subject)) = (fields.next(), fields.next()) {
+        commits.push(GitCommitSummary {
+            short_id: id.to_owned(),
+            subject: subject.to_owned(),
+        });
+    }
+    Ok(commits)
+}
+
+pub fn git_pull(root: &Path) -> anyhow::Result<()> {
+    run_git_checked(root, &["pull", "--ff-only", "--no-rebase"])?;
+    Ok(())
+}
+
+pub fn git_push(root: &Path) -> anyhow::Result<()> {
+    let branch = run_git_checked(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .context("Switch to a branch before pushing.")?;
+    run_git_checked(root, &["rev-parse", "--verify", "HEAD"])
+        .context("Create a commit before pushing.")?;
+
+    let remote = run_git_checked(
+        root,
+        &["config", "--get", &format!("branch.{branch}.remote")],
+    );
+    let target = run_git_checked(
+        root,
+        &["config", "--get", &format!("branch.{branch}.merge")],
+    );
+    if let (Ok(remote), Ok(target)) = (remote, target)
+        && !remote.is_empty()
+        && target.starts_with("refs/heads/")
+    {
+        run_git_checked(root, &["push", "--", &remote, &format!("HEAD:{target}")])?;
+        return Ok(());
+    }
+
+    let remotes = run_git_checked(root, &["remote"])?;
+    let mut names = remotes.lines();
+    let remote = if names.clone().any(|name| name == "origin") {
+        "origin"
+    } else {
+        match (names.next(), names.next()) {
+            (Some(only), None) => only,
+            (Some(_), Some(_)) => {
+                bail!("Set an upstream for this branch in the terminal before pushing.")
+            }
+            (None, _) => bail!("Add a Git remote in the terminal before pushing."),
+        }
+    };
+    let refspec = format!("HEAD:refs/heads/{branch}");
+    run_git_checked(root, &["push", "--set-upstream", "--", remote, &refspec])?;
     Ok(())
 }
 
@@ -861,7 +938,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn make_temp_git_repo(tag: &str) -> PathBuf {
+    fn make_temp_git_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -869,7 +946,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ove_git_{tag}_{}_{nanos}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
+    fn make_temp_git_repo(tag: &str) -> PathBuf {
+        let dir = make_temp_git_dir(tag);
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
                 .arg("-C")
@@ -1046,6 +1127,84 @@ mod tests {
         assert_eq!(collect_git_summary(&dir).branch.as_deref(), Some("feature-x"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_actions_initialize_show_history_and_sync_a_branch_with_a_local_remote() {
+        let fixture = make_temp_git_dir("sync");
+        let root = fixture.join("workspace");
+        let bare = fixture.join("origin.git");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&bare).unwrap();
+        run_git_checked(&bare, &["init", "--bare", "--quiet"]).unwrap();
+
+        git_init(&root).unwrap();
+        assert!(collect_git_summary(&root).is_git_repo);
+        assert!(git_history(&root).unwrap().is_empty());
+        assert!(git_push(&root).is_err());
+
+        run_git_checked(&root, &["config", "user.name", "ove test"]).unwrap();
+        run_git_checked(&root, &["config", "user.email", "test@ove.local"]).unwrap();
+        fs::write(root.join("file.txt"), "first\n").unwrap();
+        git_stage_all(&root).unwrap();
+        git_commit(&root, "Initial commit").unwrap();
+        git_create_branch(&root, "feature/with-history").unwrap();
+        assert!(git_pull(&root).is_err());
+        assert!(git_push(&root).is_err());
+        run_git_checked(&root, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        git_push(&root).unwrap();
+        assert_eq!(
+            run_git_checked(&root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap(),
+            "origin/feature/with-history",
+        );
+
+        let peer = fixture.join("peer");
+        run_git_checked(
+            &fixture,
+            &[
+                "clone",
+                "--quiet",
+                "--branch",
+                "feature/with-history",
+                bare.to_str().unwrap(),
+                peer.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        run_git_checked(&peer, &["config", "user.name", "ove test"]).unwrap();
+        run_git_checked(&peer, &["config", "user.email", "test@ove.local"]).unwrap();
+        fs::write(peer.join("file.txt"), "remote change\n").unwrap();
+        git_stage_all(&peer).unwrap();
+        git_commit(&peer, "Remote change").unwrap();
+        git_push(&peer).unwrap();
+
+        run_git_checked(&root, &["update-ref", "-d", "refs/remotes/origin/feature/with-history"]).unwrap();
+        git_pull(&root).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("file.txt")).unwrap(),
+            "remote change\n"
+        );
+        let commits = git_history(&root).unwrap();
+        assert_eq!(
+            commits
+                .iter()
+                .map(|commit| commit.subject.as_str())
+                .collect::<Vec<_>>(),
+            ["Remote change", "Initial commit"]
+        );
+        assert!(commits.iter().all(|commit| !commit.short_id.is_empty()));
+
+        fs::write(root.join("local.txt"), "local change\n").unwrap();
+        git_stage_all(&root).unwrap();
+        git_commit(&root, "Local commit").unwrap();
+        fs::write(peer.join("peer.txt"), "another remote change\n").unwrap();
+        git_stage_all(&peer).unwrap();
+        git_commit(&peer, "Diverging remote commit").unwrap();
+        git_push(&peer).unwrap();
+        assert!(git_pull(&root).is_err());
+        assert!(git_push(&root).is_err());
+        assert_eq!(git_history(&root).unwrap()[0].subject, "Local commit");
+        fs::remove_dir_all(fixture).unwrap();
     }
 
     #[test]
