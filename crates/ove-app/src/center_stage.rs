@@ -440,7 +440,6 @@ fn render_code_view(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
     let icon_asset = file_icon_asset(&filename, ext.as_deref(), false, false);
-    let is_dirty = wb.tab_has_unsaved_changes(tab_id);
     let has_conflict = code.disk_conflict;
     let rel_for_compare = code.relative_path.clone();
 
@@ -485,31 +484,13 @@ fn render_code_view(
                             els
                         })),
                 )
-                // Breadcrumb right side: Save chip when dirty + compact editor options menu (`⋯`)
+                // Breadcrumb right side: compact editor options menu (`⋯`)
                 .child(
                     div()
                         .flex_none()
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .when(is_dirty, |row| {
-                            row.child(
-                                div()
-                                    .id(("crumb-save-btn", tab_id))
-                                    .px(px(7.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .text_size(px(11.5))
-                                    .bg(p.accent_soft)
-                                    .text_color(p.accent2)
-                                    .hover(|s| s.bg(p.hover))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.format_and_save_code_tab(tab_id, window, cx);
-                                    }))
-                                    .child("Save · Ctrl+S"),
-                            )
-                        })
                         .child(
                             div()
                                 .id(("editor-menu-btn", tab_id))
