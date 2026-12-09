@@ -1,6 +1,6 @@
 use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS;
 use webview2_com::{
-    DocumentTitleChangedEventHandler, HistoryChangedEventHandler,
+    DocumentTitleChangedEventHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, SourceChangedEventHandler, ZoomFactorChangedEventHandler,
     take_pwstr,
@@ -21,6 +21,7 @@ pub struct NativeEventSubscriptions {
     document_title_changed: Option<i64>,
     new_window_requested: Option<i64>,
     zoom_factor_changed: Option<i64>,
+    got_focus: Option<i64>,
 }
 
 impl NativeEventSubscriptions {
@@ -45,6 +46,16 @@ impl NativeEventSubscriptions {
         // Ensure every newly created tab starts at its own desired zoom factor (1.0 / 100%)
         // instead of inheriting another tab's host zoom from the shared WebView2 profile.
         let _ = unsafe { controller.SetZoomFactor(nav.desired_zoom_factor()) };
+
+        let nav_focus = nav.clone();
+        let focus_handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+            nav_focus.on_native_focus();
+            Ok(())
+        }));
+        let mut token = 0;
+        if unsafe { controller.add_GotFocus(&focus_handler, &mut token) }.is_ok() {
+            subs.got_focus = Some(token);
+        }
 
         // Sync initial URL / history / title right away.
         sync_initial_state(&wv, &nav);
@@ -208,6 +219,9 @@ impl NativeEventSubscriptions {
         }
         if let Some(tok) = self.zoom_factor_changed.take() {
             let _ = unsafe { controller.remove_ZoomFactorChanged(tok) };
+        }
+        if let Some(tok) = self.got_focus.take() {
+            let _ = unsafe { controller.remove_GotFocus(tok) };
         }
     }
 }

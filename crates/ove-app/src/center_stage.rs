@@ -11,6 +11,7 @@ use crate::workbench::{EditorHistoryOp, OveWorkbench};
 
 pub fn render_center_stage(
     wb: &OveWorkbench,
+    menu_bounds: Option<Bounds<Pixels>>,
     window: &mut Window,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
@@ -275,7 +276,7 @@ pub fn render_center_stage(
             Some(tab) => match &tab.kind {
                 TabKind::Code(code) => render_code_view(wb, tab.id, code, cx).into_any_element(),
                 TabKind::Web(web) => {
-                    render_web_view(wb, tab.id, web, window, cx).into_any_element()
+                    render_web_view(wb, tab.id, web, menu_bounds, window, cx).into_any_element()
                 }
                 TabKind::Diff(diff) => render_diff_view(wb, tab.id, diff, cx).into_any_element(),
             },
@@ -660,6 +661,7 @@ fn render_web_view(
     wb: &OveWorkbench,
     tab_id: u64,
     web: &ove_core::WebTab,
+    menu_bounds: Option<Bounds<Pixels>>,
     window: &mut Window,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
@@ -860,7 +862,15 @@ fn render_web_view(
             )
         })
         .child(if let Some(host) = host_entity {
-            div().flex_1().min_h_0().w_full().child(host).into_any_element()
+            let menu_clip = host.read(cx).menu_clip(menu_bounds);
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(host)
+                .child(menu_clip)
+                .into_any_element()
         } else {
             div().flex_1().into_any_element()
         })

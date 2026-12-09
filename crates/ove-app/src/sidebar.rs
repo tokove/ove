@@ -250,6 +250,7 @@ fn render_visible_tree_range(
     let active_path = wb.active_code_rel_path();
     let selected_path = wb.selected_tree_path.as_deref().or(active_path.as_deref());
     let root_name = wb.workspace_name();
+    let menu_open = wb.files_context_menu.is_some();
     let root_menu_active = matches!(
         wb.files_context_menu.as_ref(),
         Some((FilesContextMenuTarget::Root, _))
@@ -453,8 +454,10 @@ fn render_visible_tree_range(
                         } else {
                             rgba(0x00000000).into()
                         })
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(tip_path.clone()).build(window, cx)
+                        .when(!menu_open, |row| {
+                            row.tooltip(move |window, cx| {
+                                Tooltip::new(tip_path.clone()).build(window, cx)
+                            })
                         })
                         .when(is_selected, |row| {
                             row.border_1().border_color(p.accent_border)
@@ -1748,38 +1751,43 @@ pub(crate) fn compute_context_menu_origin(
     (left_px, top_px)
 }
 
-pub(crate) fn render_files_context_menu(
-    target: FilesContextMenuTarget,
-    pos: Point<Pixels>,
-    window: &Window,
-    p: OvePalette,
-    cx: &mut Context<OveWorkbench>,
-) -> impl IntoElement {
-    let item_count = match &target {
+pub(crate) fn files_context_menu_bounds(
+    target: &FilesContextMenuTarget,
+    position: Point<Pixels>,
+    viewport: Size<Pixels>,
+) -> Bounds<Pixels> {
+    let item_count = match target {
         FilesContextMenuTarget::Root => 3,
         FilesContextMenuTarget::Dir(_) => 4,
         FilesContextMenuTarget::File(_) => 2,
     };
-    let menu_w = 136.0_f32;
-    let menu_h = (item_count as f32) * 26.0 + 10.0;
-    let viewport = window.viewport_size();
-    let window_w = f32::from(viewport.width).max(menu_w + 16.0);
-    let window_h = f32::from(viewport.height).max(menu_h + 16.0);
-    let (left_px, top_px) = compute_context_menu_origin(
-        f32::from(pos.x),
-        f32::from(pos.y),
-        window_w,
-        window_h,
-        menu_w,
-        menu_h,
+    let menu_width = 136.0;
+    // Rows are 24 px, with 1 px gaps, 4 px vertical padding, and a 1 px border.
+    let menu_height = item_count as f32 * 25.0 + 9.0;
+    let (left, top) = compute_context_menu_origin(
+        f32::from(position.x),
+        f32::from(position.y),
+        f32::from(viewport.width).max(menu_width + 16.0),
+        f32::from(viewport.height).max(menu_height + 16.0),
+        menu_width,
+        menu_height,
     );
+    Bounds::new(point(px(left), px(top)), size(px(menu_width), px(menu_height)))
+}
 
+pub(crate) fn render_files_context_menu(
+    target: FilesContextMenuTarget,
+    bounds: Bounds<Pixels>,
+    p: OvePalette,
+    cx: &mut Context<OveWorkbench>,
+) -> impl IntoElement {
     let mut menu = div()
         .id("files-context-menu")
         .absolute()
-        .left(px(left_px))
-        .top(px(top_px))
-        .w(px(menu_w))
+        .left(bounds.origin.x)
+        .top(bounds.origin.y)
+        .w(bounds.size.width)
+        .h(bounds.size.height)
         .py(px(4.))
         .px(px(4.))
         .rounded(px(6.))

@@ -13,6 +13,9 @@ pub fn webview_data_dir() -> PathBuf {
 pub mod windows_events;
 
 #[cfg(target_os = "windows")]
+pub(crate) mod windows_menu_clip;
+
+#[cfg(target_os = "windows")]
 pub mod windows {
     use super::webview_data_dir;
     use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows};

@@ -29,7 +29,7 @@ use ove_web::{WebLifecycleCoordinator, WebSurfaceHost, normalize_address_bar_url
 use parking_lot::Mutex;
 
 use crate::center_stage::render_center_stage;
-use crate::sidebar::{render_files_context_menu, render_left_sidebar};
+use crate::sidebar::{files_context_menu_bounds, render_files_context_menu, render_left_sidebar};
 use crate::terminal_dock::{TerminalPaneEvent, TerminalPaneView, render_terminal_split_tree};
 use crate::theme::{OvePalette, ove_custom_svg, ove_icon};
 
@@ -3704,6 +3704,11 @@ impl OveWorkbench {
                 Some(rel.clone())
             }
         };
+        if let Some(host) = self.tabs.active_id().and_then(|id| self.web_hosts.get(&id)) {
+            let host = host.read(cx);
+            host.release_native_focus(cx);
+            host.take_native_focus();
+        }
         self.files_context_menu = Some((target, pos));
         cx.notify();
     }
@@ -4540,6 +4545,13 @@ impl OveWorkbench {
         }
         self.telemetry
             .update_terminal_throughput(agg_rate, 0, agg_coalesced);
+
+        if let Some(host) = self.tabs.active_id().and_then(|id| self.web_hosts.get(&id))
+            && host.read(cx).take_native_focus()
+            && self.files_context_menu.take().is_some()
+        {
+            any_dirty = true;
+        }
 
         // 1b. Poll dirty native WebView2 navigation/loading/SPA source/history events.
         let dirty_web_tabs: Vec<(TabId, Entity<WebSurfaceHost>)> = self
@@ -5575,6 +5587,14 @@ impl Render for OveWorkbench {
             "ove-main-columns-{}-{}",
             self.workspace_generation, self.main_columns_rev
         ));
+        let files_context_menu = (show_sidebar && self.left_tab == LeftTab::Files)
+            .then_some(self.files_context_menu.as_ref())
+            .flatten()
+            .map(|(target, position)| {
+                (target.clone(), files_context_menu_bounds(target, *position, window.viewport_size()))
+            });
+        let menu_bounds = files_context_menu.as_ref().map(|(_, bounds)| *bounds);
+
         let main_columns = h_resizable(main_cols_id)
             .on_resize(move |state, _window, cx| {
                 let sizes = state.read(cx).sizes();
@@ -5624,7 +5644,7 @@ impl Render for OveWorkbench {
                 resizable_panel()
                     .size_range(px(WORKBENCH_CENTER_MIN)..px(2400.))
                     .child(zoomable_panel(
-                        render_center_stage(self, window, cx),
+                        render_center_stage(self, menu_bounds, window, cx),
                         ZoomRegion::Center,
                         zoom_owner.clone(),
                     )),
@@ -5645,9 +5665,6 @@ impl Render for OveWorkbench {
                     )),
             );
 
-        let files_context_menu = (show_sidebar && self.left_tab == LeftTab::Files)
-            .then(|| self.files_context_menu.clone())
-            .flatten();
 
         div()
             .id("ove-root")
@@ -5686,8 +5703,8 @@ impl Render for OveWorkbench {
             // 3. Quiet 26px Status Bar
             .child(self.render_status_bar(cx))
             // 4. Window-anchored floating context menu (may overlay center editor stage)
-            .when_some(files_context_menu, |root, (target, pos)| {
-                root.child(render_files_context_menu(target, pos, window, p, cx))
+            .when_some(files_context_menu, |root, (target, bounds)| {
+                root.child(render_files_context_menu(target, bounds, p, cx))
             })
     }
 }

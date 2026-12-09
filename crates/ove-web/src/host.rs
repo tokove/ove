@@ -108,6 +108,8 @@ pub(crate) struct SharedNavState {
     pending_new_windows: Arc<Mutex<Vec<String>>>,
     pending_completed_navs: Arc<Mutex<Vec<CompletedNavigation>>>,
     dirty: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    native_focus: Arc<AtomicBool>,
 }
 
 #[cfg_attr(
@@ -141,6 +143,8 @@ impl SharedNavState {
             pending_new_windows: Arc::new(Mutex::new(Vec::new())),
             pending_completed_navs: Arc::new(Mutex::new(Vec::new())),
             dirty: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "windows")]
+            native_focus: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -162,6 +166,11 @@ impl SharedNavState {
 
     pub fn snapshot(&self) -> WebNavSnapshot {
         self.inner.lock().snapshot.clone()
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn on_native_focus(&self) {
+        self.native_focus.store(true, Ordering::Release);
     }
 
     pub fn take_dirty(&self) -> bool {
@@ -525,6 +534,8 @@ pub struct WebSurfaceHost {
     host_id: u64,
     visible: bool,
     nav: SharedNavState,
+    #[cfg(target_os = "windows")]
+    menu_clip: std::rc::Rc<crate::platform::windows_menu_clip::MenuClip>,
     #[cfg(not(target_os = "windows"))]
     history: Vec<String>,
     #[cfg(not(target_os = "windows"))]
@@ -547,6 +558,8 @@ impl WebSurfaceHost {
             host_id,
             visible: true,
             nav,
+            #[cfg(target_os = "windows")]
+            menu_clip: Default::default(),
             #[cfg(not(target_os = "windows"))]
             history: vec![initial_url.clone()],
             #[cfg(not(target_os = "windows"))]
@@ -673,6 +686,40 @@ impl WebSurfaceHost {
             });
         }
         cx.notify();
+    }
+
+    /// Lets the workbench draw its context menu over a windowed browser surface.
+    pub fn menu_clip(&self, menu: Option<Bounds<Pixels>>) -> AnyElement {
+        #[cfg(target_os = "windows")]
+        if let NativeBackend::Ready { webview, .. } = &self.backend {
+            let webview = webview.clone();
+            let menu_clip = self.menu_clip.clone();
+            return canvas(
+                |_, window, _| window.content_mask().bounds,
+                move |_, mask, window, cx| {
+                    let view = webview.read(cx);
+                    let document = view.bounds();
+                    if !document.is_empty() {
+                        menu_clip.apply(view.raw(), document, mask, menu, window.scale_factor());
+                    }
+                },
+            )
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .into_any_element();
+        }
+        let _ = menu;
+        Empty.into_any_element()
+    }
+
+    /// Reports a native browser focus transition since the previous poll.
+    pub fn take_native_focus(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        return self.nav.native_focus.swap(false, Ordering::AcqRel);
+        #[cfg(not(target_os = "windows"))]
+        false
     }
 
     /// Explicitly returns native focus from WebView2 back to the parent GPUI window.
