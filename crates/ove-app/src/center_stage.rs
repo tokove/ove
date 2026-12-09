@@ -1,5 +1,5 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Editor, Input, Redo, Undo};
+use gpui_kit::component::input::{Cut, Editor, Input, Redo, Undo};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -618,6 +618,13 @@ fn render_code_view(
                 .min_h_0()
                 .w_full()
                 .bg(p.bg)
+                .capture_action(cx.listener(move |this, _: &Cut, window, cx| {
+                    if this.cut_code_line_if_no_selection(tab_id, window, cx) {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }))
                 .capture_action(cx.listener(move |this, _: &Undo, _, cx| {
                     this.mark_pending_editor_history_op(tab_id, EditorHistoryOp::Undo);
                     cx.propagate();

@@ -4855,6 +4855,49 @@ impl OveWorkbench {
         }
     }
 
+    pub(crate) fn cut_code_line_if_no_selection(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = self.code_editors.get(&tab_id).cloned() else {
+            return false;
+        };
+        let state = editor.read(cx);
+        let selection = state.selected_range();
+        if !selection.is_empty() {
+            return false;
+        }
+
+        let text = state.value().to_string();
+        if text.is_empty() {
+            return true;
+        }
+        let cursor = selection.start;
+        let start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+        let end = text[cursor..]
+            .find('\n')
+            .map_or(text.len(), |i| cursor + i + 1);
+        let mut line = text[start..end].to_string();
+        let mut delete_start = start;
+        if !line.ends_with('\n') {
+            line.push('\n');
+            if start != 0 {
+                delete_start -= if text[..start].ends_with("\r\n") { 2 } else { 1 };
+            }
+        }
+        let range = text[..delete_start].encode_utf16().count()
+            ..text[..end].encode_utf16().count();
+        cx.write_to_clipboard(ClipboardItem::new_string(line));
+        editor.update(cx, |state, cx| {
+            <EditorState as EntityInputHandler>::replace_text_in_range(
+                state, Some(range), "", window, cx,
+            );
+        });
+        true
+    }
+
     pub(crate) fn mark_pending_editor_history_op(
         &mut self,
         tab_id: TabId,
