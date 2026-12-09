@@ -1205,27 +1205,9 @@ impl Render for WebSurfaceHost {
                     .bg(rgb(0xFFFEFB))
                     .child(webview.clone())
                     .into_any_element(),
-                NativeBackend::Pending { initial_url, .. } => div()
-                    .size_full()
-                    .bg(rgb(0xFFFEFB))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x2D2A24))
-                            .child("Initializing WebView2…"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x857F72))
-                            .child(initial_url.clone()),
-                    )
-                    .into_any_element(),
+                NativeBackend::Pending { .. } => {
+                    div().size_full().bg(rgb(0xFFFEFB)).into_any_element()
+                }
                 NativeBackend::Failed(err) => div()
                     .size_full()
                     .bg(rgb(0xFFFEFB))
@@ -1238,7 +1220,7 @@ impl Render for WebSurfaceHost {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xB9493A))
-                            .child("WebView2 failed to initialize"),
+                            .child("Could not open the webpage"),
                     )
                     .child(
                         div()

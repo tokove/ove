@@ -5302,31 +5302,18 @@ impl OveWorkbench {
         let (ctx_primary, ctx_lang, ctx_eol) = match self.tabs.active_tab() {
             Some(tab) => match &tab.kind {
                 TabKind::Web(w) => {
-                    let state_label = self
-                        .web_hosts
-                        .get(&tab.id)
-                        .map(|h| {
-                            let snap = h.read(cx).snapshot();
-                            if snap.init_error.is_some() {
-                                "Error".to_string()
-                            } else if let Some(err) = snap.last_nav_error {
-                                err
-                            } else if !snap.initialized {
-                                "Starting…".to_string()
-                            } else if snap.is_loading {
-                                "Loading…".to_string()
-                            } else if snap.zoom_percent != 100 {
-                                format!("WebView2 · {}%", snap.zoom_percent)
-                            } else {
-                                "WebView2".to_string()
-                            }
-                        })
-                        .unwrap_or_else(|| "WebView2".to_string());
-                    (
-                        format!("{} · {state_label}", w.title),
-                        "Web".to_string(),
-                        None,
-                    )
+                    let error = self.web_hosts.get(&tab.id).and_then(|host| {
+                        let snapshot = host.read(cx).snapshot();
+                        snapshot
+                            .init_error
+                            .map(|_| "Error".to_string())
+                            .or(snapshot.last_nav_error)
+                    });
+                    let title = error.map_or_else(
+                        || w.title.clone(),
+                        |error| format!("{} · {error}", w.title),
+                    );
+                    (title, "Web".to_string(), None)
                 }
                 TabKind::Code(c) => {
                     let pos = self
