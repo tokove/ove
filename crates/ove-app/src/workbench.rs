@@ -1903,7 +1903,7 @@ impl OveWorkbench {
                             extract_line_from_chunks(ed.text().chunks(), pos.line as usize);
                         (pos, line_str)
                     };
-                    let (end_col, indent) = logical_line_end_col_and_indent(&line_text, 0);
+                    let (end_col, _) = logical_line_end_col_and_indent(&line_text, 0);
                     let eol_str = match this
                         .tabs
                         .tabs()
@@ -1921,7 +1921,6 @@ impl OveWorkbench {
                         }
                         _ => "\n",
                     };
-                    let insertion = format!("{eol_str}{indent}");
                     this.pending_editor_history_op.remove(&tab_id);
                     state.update(cx, |s, cx| {
                         s.set_cursor_position(
@@ -1932,7 +1931,15 @@ impl OveWorkbench {
                             window,
                             cx,
                         );
-                        s.insert(insertion, window, cx);
+                        s.insert(eol_str, window, cx);
+                        s.set_cursor_position(
+                            Position {
+                                line: pos.line + 1,
+                                character: 0,
+                            },
+                            window,
+                            cx,
+                        );
                     });
                     cx.notify();
                 }
