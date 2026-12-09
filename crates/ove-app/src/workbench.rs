@@ -2351,7 +2351,11 @@ impl OveWorkbench {
                 {
                     let prev_cursor = editor.read(cx).cursor_position();
                     let clamped_cursor = clamp_cursor_position(prev_cursor, &pending.candidate_raw);
-                    self.suppress_editor_change_tab = Some(tab_id);
+                    // GPUI dispatches Change after the editor update. Scope suppression
+                    // to the effects queued for this replacement, preserving other edits.
+                    cx.defer_in(window, move |this, _, _| {
+                        this.suppress_editor_change_tab = Some(tab_id);
+                    });
                     editor.update(cx, |s, cx| {
                         <EditorState as EntityInputHandler>::replace_text_in_range(
                             s,
@@ -2362,7 +2366,9 @@ impl OveWorkbench {
                         );
                         s.set_cursor_position(clamped_cursor, window, cx);
                     });
-                    self.suppress_editor_change_tab = None;
+                    cx.defer_in(window, |this, _, _| {
+                        this.suppress_editor_change_tab = None;
+                    });
                     let ver = self.tab_edit_versions.entry(tab_id).or_insert(0);
                     *ver = ver.wrapping_add(1);
                     self.pending_editor_history_op.remove(&tab_id);
@@ -2975,9 +2981,7 @@ impl OveWorkbench {
                 let disk_bytes = content.len();
                 let mut buf_bytes = disk_bytes;
                 if let Some(editor) = self.code_editors.get(&tab_id).cloned() {
-                    self.suppress_editor_change_tab = Some(tab_id);
                     editor.update(cx, |s, cx| s.set_value(content.clone(), window, cx));
-                    self.suppress_editor_change_tab = None;
                     buf_bytes = editor.read(cx).text().len();
                 }
                 self.auto_save_scheduler.cancel(tab_id);
@@ -4625,11 +4629,9 @@ impl OveWorkbench {
                             code.eol = item.eol;
                         }
                         if let Some(editor) = self.code_editors.get(&tab_id).cloned() {
-                            self.suppress_editor_change_tab = Some(tab_id);
                             editor.update(cx, |s, cx| {
                                 s.set_value(item.content.clone(), window, cx)
                             });
-                            self.suppress_editor_change_tab = None;
                             let buf_bytes = editor.read(cx).text().len();
                             self.pending_editor_history_op.remove(&tab_id);
                             self.code_savepoints
