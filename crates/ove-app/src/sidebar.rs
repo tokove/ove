@@ -37,7 +37,7 @@ pub fn render_left_sidebar(
         // 32px segmented switcher (Files | Diff [N] | Search)
         .child(render_segmented_bar(
             left_tab,
-            if diff.is_git_repo { diff.files.len() } else { 0 },
+            diff.is_git_repo.then_some(diff.files.len()),
             scale,
             p,
             cx,
@@ -51,7 +51,7 @@ pub fn render_left_sidebar(
 
 fn render_segmented_bar(
     active: LeftTab,
-    diff_count: usize,
+    diff_count: Option<usize>,
     scale: f32,
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
@@ -80,22 +80,27 @@ fn render_segmented_bar(
                 cx.notify();
             }),
         ))
-        .child(seg_button(
-            "seg-diff",
-            IconName::GitPullRequest,
-            "Diff",
-            (diff_count > 0).then_some(diff_count),
-            active == LeftTab::Diff,
-            scale,
-            p,
-            cx.listener(|this, _, _, cx| {
-                this.files_context_menu = None;
-                this.dismiss_blank_create_action_if_empty(cx);
-                this.left_tab = LeftTab::Diff;
-                this.trigger_git_refresh(cx);
-                cx.notify();
-            }),
-        ))
+        .when_some(diff_count, |bar, count| {
+            bar.child(seg_button(
+                "seg-diff",
+                IconName::GitPullRequest,
+                "Diff",
+                (count > 0).then_some(count),
+                active == LeftTab::Diff,
+                scale,
+                p,
+                cx.listener(|this, _, _, cx| {
+                    if !this.git_summary.is_git_repo {
+                        return;
+                    }
+                    this.files_context_menu = None;
+                    this.dismiss_blank_create_action_if_empty(cx);
+                    this.left_tab = LeftTab::Diff;
+                    this.trigger_git_refresh(cx);
+                    cx.notify();
+                }),
+            ))
+        })
         .child(seg_button(
             "seg-search",
             IconName::Search,

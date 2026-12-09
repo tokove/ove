@@ -155,8 +155,8 @@ pub fn classify_watch_event(root: &Path, event: &Event) -> WatchImpact {
         }
 
         if norm == ".git" || norm.starts_with(".git/") {
-            // Track HEAD, index, refs, and merge state so terminal git commands refresh Diff
-            // immediately, while ignoring noisy object/pack writes and lock churn.
+            // Refresh Git when the worktree metadata appears, disappears, or changes.
+            // Ignore object/pack writes and lock churn.
             if is_relevant_git_meta(&norm) {
                 impact.content_dirty = true;
             }
@@ -223,7 +223,8 @@ fn is_relevant_git_meta(norm: &str) -> bool {
     if norm.ends_with(".lock") {
         return false;
     }
-    norm == ".git/HEAD"
+    norm == ".git"
+        || norm == ".git/HEAD"
         || norm == ".git/index"
         || norm == ".git/MERGE_HEAD"
         || norm == ".git/REBASE_HEAD"
@@ -240,6 +241,25 @@ mod tests {
         let mut ev = Event::new(kind);
         ev.paths = paths;
         ev
+    }
+
+    #[test]
+    fn root_git_metadata_appearing_or_disappearing_refreshes_git() {
+        let root = PathBuf::from("/workspace/ove");
+        for kind in [
+            EventKind::Create(notify::event::CreateKind::Any),
+            EventKind::Remove(notify::event::RemoveKind::Any),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+        ] {
+            let event = make_event(kind, vec![root.join(".git")]);
+            assert_eq!(
+                classify_watch_event(&root, &event),
+                WatchImpact {
+                    content_dirty: true,
+                    ..WatchImpact::default()
+                }
+            );
+        }
     }
 
     #[test]

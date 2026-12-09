@@ -3654,10 +3654,7 @@ impl OveWorkbench {
         self.search_selected_idx = 0;
         self.search_input
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        self.git_summary = GitDiffSummary::default();
-        self.git_file_status_map.clear();
-        self.git_dir_status_dots.clear();
-        self.show_branch_picker = false;
+        self.apply_git_summary(GitDiffSummary::default());
         self.commit_input
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.recent_history.clear();
@@ -4471,6 +4468,17 @@ impl OveWorkbench {
             .ok();
     }
 
+    fn apply_git_summary(&mut self, summary: GitDiffSummary) {
+        if !summary.is_git_repo {
+            if self.left_tab == LeftTab::Diff {
+                self.left_tab = LeftTab::Files;
+            }
+            self.show_branch_picker = false;
+        }
+        (self.git_file_status_map, self.git_dir_status_dots) = compute_git_status_caches(&summary);
+        self.git_summary = summary;
+    }
+
     pub fn trigger_git_refresh(&self, _cx: &mut Context<Self>) {
         let Some((initial_root, initial_gen)) = self
             .bg_git_state
@@ -4650,10 +4658,7 @@ impl OveWorkbench {
             let summary_changed = summary != self.git_summary;
             let force_diff_refresh = std::mem::take(&mut self.pending_diff_tabs_refresh);
             if summary_changed {
-                let (file_map, dir_dots) = compute_git_status_caches(&summary);
-                self.git_summary = summary;
-                self.git_file_status_map = file_map;
-                self.git_dir_status_dots = dir_dots;
+                self.apply_git_summary(summary);
                 any_dirty = true;
             }
             if summary_changed || force_diff_refresh {

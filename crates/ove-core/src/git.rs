@@ -106,7 +106,7 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
     let Ok(check_out) = check else {
         return GitDiffSummary::default();
     };
-    if !check_out.status.success() {
+    if !check_out.status.success() || check_out.stdout.trim_ascii() != b"true" {
         return GitDiffSummary::default();
     }
 
