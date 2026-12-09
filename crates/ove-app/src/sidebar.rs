@@ -22,6 +22,7 @@ pub fn render_left_sidebar(
     window: &mut Window,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
+    let scale = wb.sidebar_scale();
     let p = wb.palette;
     let left_tab = wb.left_tab;
     let diff = wb.git_summary.clone();
@@ -37,6 +38,7 @@ pub fn render_left_sidebar(
         .child(render_segmented_bar(
             left_tab,
             if diff.is_git_repo { diff.files.len() } else { 0 },
+            scale,
             p,
             cx,
         ))
@@ -50,11 +52,13 @@ pub fn render_left_sidebar(
 fn render_segmented_bar(
     active: LeftTab,
     diff_count: usize,
+    scale: f32,
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
+    let scaled = |value| px(value * scale);
     div()
-        .h(px(32.))
+        .h(scaled(32.))
         .px(px(6.))
         .flex_none()
         .flex()
@@ -69,6 +73,7 @@ fn render_segmented_bar(
             "Files",
             None,
             active == LeftTab::Files,
+            scale,
             p,
             cx.listener(|this, _, _, cx| {
                 this.left_tab = LeftTab::Files;
@@ -81,6 +86,7 @@ fn render_segmented_bar(
             "Diff",
             (diff_count > 0).then_some(diff_count),
             active == LeftTab::Diff,
+            scale,
             p,
             cx.listener(|this, _, _, cx| {
                 this.files_context_menu = None;
@@ -96,6 +102,7 @@ fn render_segmented_bar(
             "Search",
             None,
             active == LeftTab::Search,
+            scale,
             p,
             cx.listener(|this, _, window, cx| {
                 this.focus_search(window, cx);
@@ -110,20 +117,22 @@ fn seg_button(
     label: &'static str,
     badge: Option<usize>,
     is_on: bool,
+    scale: f32,
     p: OvePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let scaled = |value| px(value * scale);
     div()
         .id(id)
         .flex_1()
-        .h(px(24.))
+        .h(scaled(24.))
         .rounded(px(5.))
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
         .gap(px(5.))
-        .text_size(px(12.))
+        .text_size(scaled(12.))
         .border_1()
         .border_color(if is_on {
             p.border2
@@ -160,8 +169,8 @@ fn seg_button(
                 div()
                     .px(px(5.))
                     .rounded(px(8.))
-                    .text_size(px(10.5))
-                    .line_height(px(15.))
+                    .text_size(scaled(10.5))
+                    .line_height(scaled(15.))
                     .bg(if is_on { p.accent_soft } else { p.hover })
                     .text_color(if is_on { p.accent2 } else { p.muted })
                     .child(format!("{count}")),
@@ -235,6 +244,8 @@ fn render_visible_tree_range(
     window: &mut Window,
     cx: &mut Context<OveWorkbench>,
 ) -> Vec<AnyElement> {
+    let scale = wb.sidebar_scale();
+    let scaled = |value| px(value * scale);
     let p = wb.palette;
     let active_path = wb.active_code_rel_path();
     let selected_path = wb.selected_tree_path.as_deref().or(active_path.as_deref());
@@ -245,7 +256,7 @@ fn render_visible_tree_range(
     );
     let action_focused = wb.file_action_input.read(cx).focus_handle(cx).is_focused(window);
     let action_error = wb.file_action_error.as_deref();
-    let sidebar_w = wb.layout_state.sidebar_width;
+    let sidebar_w = wb.layout_state.sidebar_width / scale;
 
     let mut out = Vec::with_capacity(range.len());
     for row_idx in range {
@@ -257,14 +268,14 @@ fn render_visible_tree_range(
                 out.push(
                     div()
                         .id("tree-root-row")
-                        .h(px(24.))
+                        .h(scaled(24.))
                         .w_full()
                         .pl(px(6.))
                         .pr(px(8.))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .text_size(px(12.5))
+                        .text_size(scaled(12.5))
                         .text_color(p.text)
                         .bg(if root_menu_active {
                             p.accent_soft
@@ -329,12 +340,12 @@ fn render_visible_tree_range(
                 out.push(
                     div()
                         .id("tree-indexing-row")
-                        .h(px(24.))
+                        .h(scaled(24.))
                         .w_full()
                         .px(px(14.))
                         .flex()
                         .items_center()
-                        .text_size(px(12.))
+                        .text_size(scaled(12.))
                         .text_color(p.dim)
                         .child("Indexing workspace…")
                         .into_any_element(),
@@ -361,7 +372,7 @@ fn render_visible_tree_range(
                 out.push(
                     div()
                         .id("tree-inline-error-row")
-                        .h(px(24.))
+                        .h(scaled(24.))
                         .w_full()
                         .flex()
                         .items_center()
@@ -373,14 +384,14 @@ fn render_visible_tree_range(
                                 .ml(px(err_left))
                                 .mr(px(8.))
                                 .px(px(6.))
-                                .h(px(20.))
+                                .h(scaled(20.))
                                 .rounded(px(4.))
                                 .bg(rgb(0xF8E6E1))
                                 .border_1()
                                 .border_color(p.red)
                                 .flex()
                                 .items_center()
-                                .text_size(px(11.))
+                                .text_size(scaled(11.))
                                 .text_color(p.red)
                                 .truncate()
                                 .tooltip(move |window, cx| {
@@ -429,14 +440,14 @@ fn render_visible_tree_range(
                 out.push(
                     div()
                         .id(("tree-row", tree_idx))
-                        .h(px(24.))
+                        .h(scaled(24.))
                         .w_full()
                         .pl(px(6.))
                         .pr(px(8.))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .text_size(px(12.5))
+                        .text_size(scaled(12.5))
                         .bg(if is_selected {
                             p.accent_soft
                         } else {
@@ -479,7 +490,7 @@ fn render_visible_tree_range(
                         .children((0..depth).map(|_| {
                             div()
                                 .w(px(14.))
-                                .h(px(24.))
+                                .h(scaled(24.))
                                 .flex_none()
                                 .flex()
                                 .items_stretch()
@@ -530,7 +541,7 @@ fn render_visible_tree_range(
                             row.child(
                                 div()
                                     .w(px(12.))
-                                    .text_size(px(11.))
+                                    .text_size(scaled(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(st_color)
                                     .child(st.short_label()),
@@ -545,7 +556,7 @@ fn render_visible_tree_range(
                             row.child(
                                 div()
                                     .w(px(6.))
-                                    .h(px(6.))
+                                    .h(scaled(6.))
                                     .mr(px(3.))
                                     .rounded_full()
                                     .flex_none()
@@ -567,6 +578,8 @@ fn render_diff_panel(
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
+    let scale = wb.sidebar_scale();
+    let scaled = |value| px(value * scale);
     let header_title = if diff.is_git_repo {
         let branch_label = diff.branch.as_deref().unwrap_or("HEAD");
         format!("CHANGES · {branch_label}")
@@ -596,7 +609,7 @@ fn render_diff_panel(
                     .mx(px(8.))
                     .mt(px(6.))
                     .mb(px(2.))
-                    .py(px(4.))
+                    .py(scaled(4.))
                     .rounded(px(6.))
                     .bg(p.bg)
                     .border_1()
@@ -607,7 +620,7 @@ fn render_diff_panel(
                         div()
                             .px(px(8.))
                             .pb(px(3.))
-                            .text_size(px(10.5))
+                            .text_size(scaled(10.5))
                             .text_color(p.dim)
                             .child("SWITCH BRANCH"),
                     )
@@ -616,13 +629,13 @@ fn render_diff_panel(
                         let br_click = br.clone();
                         div()
                             .id(("branch-opt", i))
-                            .h(px(22.))
+                            .h(scaled(22.))
                             .px(px(8.))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .text_size(px(12.))
+                            .text_size(scaled(12.))
                             .text_color(if is_current { p.accent2 } else { p.text })
                             .hover(|s| s.bg(p.hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -644,7 +657,7 @@ fn render_diff_panel(
         // Changes header: `CHANGES · <branch>` + `Stage all`
         .child(
             div()
-                .h(px(26.))
+                .h(scaled(26.))
                 .px(px(10.))
                 .flex_none()
                 .flex()
@@ -658,7 +671,7 @@ fn render_diff_panel(
                         .min_w_0()
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(scaled(11.))
                                 .text_color(p.muted)
                                 .truncate()
                                 .child(header_title),
@@ -670,7 +683,7 @@ fn render_diff_panel(
                                     .items_center()
                                     .gap(px(4.))
                                     .font_family("monospace")
-                                    .text_size(px(11.))
+                                    .text_size(scaled(11.))
                                     .child(
                                         div()
                                             .text_color(p.green)
@@ -696,7 +709,7 @@ fn render_diff_panel(
                                     div()
                                         .id("diff-stage-all")
                                         .cursor_pointer()
-                                        .text_size(px(11.5))
+                                        .text_size(scaled(11.5))
                                         .text_color(p.accent2)
                                         .hover(|s| s.text_color(p.accent))
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -710,7 +723,7 @@ fn render_diff_panel(
                                     div()
                                         .id("diff-unstage-all")
                                         .cursor_pointer()
-                                        .text_size(px(11.5))
+                                        .text_size(scaled(11.5))
                                         .text_color(p.muted)
                                         .hover(|s| s.text_color(p.text))
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -735,8 +748,8 @@ fn render_diff_panel(
                     col.child(
                         div()
                             .px(px(10.))
-                            .py(px(10.))
-                            .text_size(px(12.))
+                            .py(scaled(10.))
+                            .text_size(scaled(12.))
                             .text_color(p.muted)
                             .child("This folder is not a Git repository. Open a Git repository to view diffs, stage changes, and commit."),
                     )
@@ -745,8 +758,8 @@ fn render_diff_panel(
                     col.child(
                         div()
                             .px(px(10.))
-                            .py(px(8.))
-                            .text_size(px(12.))
+                            .py(scaled(8.))
+                            .text_size(scaled(12.))
                             .text_color(p.dim)
                             .child("Working tree clean."),
                     )
@@ -779,7 +792,7 @@ fn render_diff_panel(
 
                     div()
                         .id(("git-row", idx))
-                        .h(px(24.))
+                        .h(scaled(24.))
                         .w_full()
                         .px(px(10.))
                         .overflow_hidden()
@@ -809,7 +822,7 @@ fn render_diff_panel(
                             div()
                                 .id(("git-cb", idx))
                                 .w(px(12.))
-                                .h(px(12.))
+                                .h(scaled(12.))
                                 .rounded(px(3.))
                                 .flex_none()
                                 .border_1()
@@ -840,7 +853,7 @@ fn render_diff_panel(
                                         .min_w_0()
                                         .when(dir.is_empty(), |el| el.flex_1())
                                         .when(!dir.is_empty(), |el| el.flex_shrink(1.0))
-                                        .text_size(px(12.5))
+                                        .text_size(scaled(12.5))
                                         .text_color(col_status)
                                         .truncate()
                                         .child(display_name),
@@ -850,7 +863,7 @@ fn render_diff_panel(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(11.5))
+                                            .text_size(scaled(11.5))
                                             .text_color(p.dim)
                                             .truncate()
                                             .child(dir),
@@ -864,7 +877,7 @@ fn render_diff_panel(
                                 .gap(px(4.))
                                 .flex_none()
                                 .font_family("monospace")
-                                .text_size(px(11.))
+                                .text_size(scaled(11.))
                                 .child(div().text_color(p.green).child(format!("+{added}")))
                                 .when(removed > 0, |row| {
                                     row.child(div().text_color(p.red).child(format!("−{removed}")))
@@ -874,7 +887,7 @@ fn render_diff_panel(
                             div()
                                 .w(px(12.))
                                 .flex_none()
-                                .text_size(px(11.))
+                                .text_size(scaled(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(col_status)
                                 .child(stat.kind.short_label()),
@@ -902,9 +915,9 @@ fn render_diff_panel(
                     .flex_col()
                     .child(
                         div()
-                            .h(px(64.))
+                            .h(scaled(64.))
                             .px(px(6.))
-                            .py(px(4.))
+                            .py(scaled(4.))
                             .child(
                                 Textarea::new(&wb.commit_input)
                                     .appearance(false)
@@ -916,7 +929,7 @@ fn render_diff_panel(
                         div()
                             .pl(px(9.))
                             .pr(px(6.))
-                            .py(px(5.))
+                            .py(scaled(5.))
                             .border_t_1()
                             .border_color(p.border)
                             .flex()
@@ -924,14 +937,14 @@ fn render_diff_panel(
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(scaled(11.5))
                                     .text_color(p.muted)
                                     .child(format!("{staged_count} of {} staged", diff.files.len())),
                             )
                             .child(if commit_enabled {
                                 div()
                                     .id("diff-commit-btn")
-                                    .h(px(22.))
+                                    .h(scaled(22.))
                                     .px(px(10.))
                                     .rounded(px(5.))
                                     .cursor_pointer()
@@ -940,7 +953,7 @@ fn render_diff_panel(
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
-                                    .text_size(px(12.))
+                                    .text_size(scaled(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(0xFFFFFF))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -952,7 +965,7 @@ fn render_diff_panel(
                             } else {
                                 div()
                                     .id("diff-commit-btn-disabled")
-                                    .h(px(22.))
+                                    .h(scaled(22.))
                                     .px(px(10.))
                                     .rounded(px(5.))
                                     .cursor_default()
@@ -962,7 +975,7 @@ fn render_diff_panel(
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
-                                    .text_size(px(12.))
+                                    .text_size(scaled(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.dim)
                                     .tooltip(move |window, cx| {
@@ -983,6 +996,8 @@ fn render_search_panel(
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
+    let scale = wb.sidebar_scale();
+    let scaled = |value| px(value * scale);
     let focused = wb.search_input.read(cx).focus_handle(cx).is_focused(window);
     let mode = wb.search_mode;
     let intent = wb.search_intent.clone();
@@ -1001,7 +1016,7 @@ fn render_search_panel(
                 .mx(px(8.))
                 .mt(px(8.))
                 .mb(px(4.))
-                .h(px(26.))
+                .h(scaled(26.))
                 .px(px(8.))
                 .flex_none()
                 .rounded(px(6.))
@@ -1038,7 +1053,8 @@ fn render_search_panel(
                         Input::new(&wb.search_input)
                             .appearance(false)
                             .bordered(false)
-                            .cleanable(true),
+                            .cleanable(true)
+                            .text_size(scaled(12.5)),
                     ),
                 )
                 .child(
@@ -1047,8 +1063,8 @@ fn render_search_panel(
                         .rounded(px(4.))
                         .border_1()
                         .border_color(p.border2)
-                        .text_size(px(10.5))
-                        .line_height(px(15.))
+                        .text_size(scaled(10.5))
+                        .line_height(scaled(15.))
                         .text_color(p.dim)
                         .child("Ctrl P"),
                 ),
@@ -1058,7 +1074,7 @@ fn render_search_panel(
             div()
                 .mx(px(8.))
                 .mb(px(2.))
-                .h(px(22.))
+                .h(scaled(22.))
                 .flex_none()
                 .flex()
                 .items_center()
@@ -1067,6 +1083,7 @@ fn render_search_panel(
                     "search-mode-files",
                     "Files",
                     mode == SearchMode::Files,
+                    scale,
                     p,
                     cx.listener(|this, _, window, cx| {
                         this.set_search_mode(SearchMode::Files, window, cx);
@@ -1076,6 +1093,7 @@ fn render_search_panel(
                     "search-mode-web",
                     "Web",
                     mode == SearchMode::Web,
+                    scale,
                     p,
                     cx.listener(|this, _, window, cx| {
                         this.set_search_mode(SearchMode::Web, window, cx);
@@ -1096,19 +1114,19 @@ fn render_search_panel(
                         .flex_col()
                         .child(
                             div()
-                                .h(px(26.))
+                                .h(scaled(26.))
                                 .mt(px(4.))
                                 .px(px(10.))
                                 .flex()
                                 .items_center()
-                                .text_size(px(11.))
+                                .text_size(scaled(11.))
                                 .text_color(p.muted)
                                 .child("WEB"),
                         )
                         .child(
                             div()
                                 .id("search-web-direct-row")
-                                .h(px(24.))
+                                .h(scaled(24.))
                                 .px(px(12.))
                                 .cursor_pointer()
                                 .bg(p.accent_soft)
@@ -1132,14 +1150,14 @@ fn render_search_panel(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(12.5))
+                                        .text_size(scaled(12.5))
                                         .text_color(p.text)
                                         .truncate()
                                         .child(preview_label),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(scaled(11.5))
                                         .text_color(p.accent2)
                                         .child("Enter ↵"),
                                 ),
@@ -1157,19 +1175,19 @@ fn render_search_panel(
                         .flex_col()
                         .child(
                             div()
-                                .h(px(26.))
+                                .h(scaled(26.))
                                 .mt(px(4.))
                                 .px(px(10.))
                                 .flex()
                                 .items_center()
-                                .text_size(px(11.))
+                                .text_size(scaled(11.))
                                 .text_color(p.muted)
                                 .child("WEB SEARCH"),
                         )
                         .child(
                             div()
                                 .id("search-web-engine-row")
-                                .h(px(24.))
+                                .h(scaled(24.))
                                 .px(px(12.))
                                 .cursor_pointer()
                                 .bg(p.accent_soft)
@@ -1190,14 +1208,14 @@ fn render_search_panel(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(12.5))
+                                        .text_size(scaled(12.5))
                                         .text_color(p.text)
                                         .truncate()
                                         .child(row_label),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(scaled(11.5))
                                         .text_color(p.accent2)
                                         .child("Enter ↵"),
                                 ),
@@ -1205,7 +1223,7 @@ fn render_search_panel(
                         .into_any_element()
                 }
                 WebSearchTarget::Empty => {
-                    render_recent_list(&wb.recent_history, wb.layout_state.sidebar_width, p, cx)
+                    render_recent_list(&wb.recent_history, wb.layout_state.sidebar_width, scale, p, cx)
                         .into_any_element()
                 }
             },
@@ -1217,12 +1235,13 @@ fn render_search_panel(
                     search_ms,
                     wb.project_index.file_paths.len(),
                     wb.layout_state.sidebar_width,
+                    scale,
                     p,
                     cx,
                 )
                 .into_any_element(),
                 _ => {
-                    render_recent_list(&wb.recent_history, wb.layout_state.sidebar_width, p, cx)
+                    render_recent_list(&wb.recent_history, wb.layout_state.sidebar_width, scale, p, cx)
                         .into_any_element()
                 }
             },
@@ -1233,18 +1252,20 @@ fn search_mode_pill(
     id: &'static str,
     label: &'static str,
     active: bool,
+    scale: f32,
     p: OvePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let scaled = |value| px(value * scale);
     div()
         .id(id)
         .px(px(7.))
-        .h(px(20.))
+        .h(scaled(20.))
         .rounded(px(4.))
         .cursor_pointer()
         .flex()
         .items_center()
-        .text_size(px(11.))
+        .text_size(scaled(11.))
         .bg(if active {
             p.bg
         } else {
@@ -1270,9 +1291,12 @@ fn render_fuzzy_matches(
     search_ms: Option<f64>,
     total_files: usize,
     sidebar_width: f32,
+    scale: f32,
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
+    let scaled = |value| px(value * scale);
+    let sidebar_width = sidebar_width / scale;
     let (_, target_line) = parse_file_line_query(query);
     let latency = search_ms
         .map(|ms| format!("{ms:.2} ms"))
@@ -1286,14 +1310,14 @@ fn render_fuzzy_matches(
         .flex_col()
         .child(
             div()
-                .h(px(26.))
+                .h(scaled(26.))
                 .mt(px(4.))
                 .px(px(10.))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_size(px(11.))
+                .text_size(scaled(11.))
                 .child(
                     div()
                         .text_color(p.muted)
@@ -1318,8 +1342,8 @@ fn render_fuzzy_matches(
                     col.child(
                         div()
                             .px(px(12.))
-                            .py(px(8.))
-                            .text_size(px(12.))
+                            .py(scaled(8.))
+                            .text_size(scaled(12.))
                             .text_color(p.dim)
                             .child(format!("No files matching \"{query}\"")),
                     )
@@ -1345,7 +1369,7 @@ fn render_fuzzy_matches(
 
                     div()
                         .id(("search-hit", idx))
-                        .h(px(24.))
+                        .h(scaled(24.))
                         .w_full()
                         .px(px(12.))
                         .overflow_hidden()
@@ -1370,13 +1394,14 @@ fn render_fuzzy_matches(
                             basename_char_start,
                             &m.matched_indices,
                             name_max_chars.max(12),
+                            scale,
                             p,
                         ))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(11.5))
+                                .text_size(scaled(11.5))
                                 .text_color(p.dim)
                                 .truncate()
                                 .child(dir),
@@ -1386,7 +1411,7 @@ fn render_fuzzy_matches(
                                 div()
                                     .flex_none()
                                     .font_family("monospace")
-                                    .text_size(px(11.))
+                                    .text_size(scaled(11.))
                                     .text_color(p.accent2)
                                     .child(format!(":{ln}")),
                             )
@@ -1400,13 +1425,15 @@ fn render_highlighted_name(
     basename_char_start: usize,
     matched_indices: &[usize],
     max_chars: usize,
+    scale: f32,
     p: OvePalette,
 ) -> impl IntoElement {
+    let scaled = |value| px(value * scale);
     let (display, char_map) = middle_elide_with_indices(name, max_chars);
     let mut row = div()
         .flex()
         .items_center()
-        .text_size(px(12.5))
+        .text_size(scaled(12.5))
         .min_w_0()
         .flex_shrink(1.0)
         .overflow_hidden();
@@ -1444,9 +1471,12 @@ pub(crate) fn recent_sections_visibility(recent: &RecentHistory) -> RecentSectio
 fn render_recent_list(
     recent: &RecentHistory,
     sidebar_width: f32,
+    scale: f32,
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> AnyElement {
+    let scaled = |value| px(value * scale);
+    let sidebar_width = sidebar_width / scale;
     let vis = recent_sections_visibility(recent);
     if !vis.show_section {
         return div().flex_1().min_h_0().into_any_element();
@@ -1460,13 +1490,13 @@ fn render_recent_list(
         .flex_col()
         .child(
             div()
-                .h(px(26.))
+                .h(scaled(26.))
                 .mt(px(6.))
                 .px(px(10.))
                 .flex_none()
                 .flex()
                 .items_center()
-                .text_size(px(11.))
+                .text_size(scaled(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.muted)
                 .child("RECENT"),
@@ -1484,12 +1514,12 @@ fn render_recent_list(
                 .when(vis.show_files, |col| {
                     col.child(
                         div()
-                            .h(px(22.))
+                            .h(scaled(22.))
                             .px(px(10.))
                             .flex_none()
                             .flex()
                             .items_center()
-                            .text_size(px(10.5))
+                            .text_size(scaled(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.dim)
                             .child("Files"),
@@ -1514,7 +1544,7 @@ fn render_recent_list(
                         div()
                             .id(("recent-file-row", idx))
                             .group(group_name.clone())
-                            .h(px(24.))
+                            .h(scaled(24.))
                             .w_full()
                             .pl(px(12.))
                             .pr(px(6.))
@@ -1535,7 +1565,7 @@ fn render_recent_list(
                                 div()
                                     .min_w_0()
                                     .flex_shrink(1.0)
-                                    .text_size(px(12.5))
+                                    .text_size(scaled(12.5))
                                     .text_color(p.text)
                                     .truncate()
                                     .child(display_name),
@@ -1544,7 +1574,7 @@ fn render_recent_list(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(11.5))
+                                    .text_size(scaled(11.5))
                                     .text_color(p.dim)
                                     .truncate()
                                     .child(dir),
@@ -1553,7 +1583,7 @@ fn render_recent_list(
                                 div()
                                     .id(("recent-file-rm", idx))
                                     .w(px(18.))
-                                    .h(px(18.))
+                                    .h(scaled(18.))
                                     .flex_none()
                                     .rounded(px(4.))
                                     .cursor_pointer()
@@ -1579,13 +1609,13 @@ fn render_recent_list(
                     let web_labels = recent.web_display_labels();
                     col.child(
                         div()
-                            .h(px(22.))
+                            .h(scaled(22.))
                             .when(vis.show_files, |el| el.mt(px(8.)))
                             .px(px(10.))
                             .flex_none()
                             .flex()
                             .items_center()
-                            .text_size(px(10.5))
+                            .text_size(scaled(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.dim)
                             .child("Web"),
@@ -1611,7 +1641,7 @@ fn render_recent_list(
                                 div()
                                     .id(("recent-web-row", idx))
                                     .group(group_name.clone())
-                                    .h(px(24.))
+                                    .h(scaled(24.))
                                     .w_full()
                                     .pl(px(12.))
                                     .pr(px(6.))
@@ -1635,7 +1665,7 @@ fn render_recent_list(
                                     .child(if is_search {
                                         div()
                                             .w(px(14.))
-                                            .h(px(14.))
+                                            .h(scaled(14.))
                                             .flex_none()
                                             .flex()
                                             .items_center()
@@ -1649,7 +1679,7 @@ fn render_recent_list(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(12.5))
+                                            .text_size(scaled(12.5))
                                             .text_color(p.text)
                                             .truncate()
                                             .child(label),
@@ -1658,7 +1688,7 @@ fn render_recent_list(
                                         div()
                                             .id(("recent-web-rm", idx))
                                             .w(px(18.))
-                                            .h(px(18.))
+                                            .h(scaled(18.))
                                             .flex_none()
                                             .rounded(px(4.))
                                             .cursor_pointer()
@@ -1897,6 +1927,8 @@ fn render_inline_tree_input(
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
+    let scale = wb.sidebar_scale();
+    let scaled = |value| px(value * scale);
     let icon_asset = if is_dir {
         "ove-icons/folder.svg"
     } else {
@@ -1905,7 +1937,7 @@ fn render_inline_tree_input(
 
     div()
         .id("tree-inline-input-wrap")
-        .h(px(24.))
+        .h(scaled(24.))
         .w_full()
         .pl(px(6.))
         .pr(px(8.))
@@ -1924,7 +1956,7 @@ fn render_inline_tree_input(
         .children((0..depth).map(|_| {
             div()
                 .w(px(14.))
-                .h(px(24.))
+                .h(scaled(24.))
                 .flex_none()
                 .flex()
                 .items_stretch()
@@ -1937,7 +1969,7 @@ fn render_inline_tree_input(
             div()
                 .flex_1()
                 .min_w_0()
-                .h(px(22.))
+                .h(scaled(22.))
                 .px(px(5.))
                 .rounded(px(4.))
                 .bg(p.bg)
@@ -1959,7 +1991,8 @@ fn render_inline_tree_input(
                         .w_full()
                         .px_0()
                         .py_0()
-                        .line_height(relative(1.2)),
+                        .line_height(relative(1.2))
+                        .text_size(scaled(12.5)),
                 ),
         )
 }
@@ -1970,6 +2003,8 @@ fn render_delete_confirm_card(
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
+    let scale = wb.sidebar_scale();
+    let scaled = |value| px(value * scale);
     let dirty_tabs = wb.dirty_tabs_for_delete_target(target);
     let has_dirty = !dirty_tabs.is_empty();
     let target_label = target.to_string();
@@ -1979,7 +2014,7 @@ fn render_delete_confirm_card(
         .mx(px(8.))
         .my(px(5.))
         .px(px(8.))
-        .py(px(7.))
+        .py(scaled(7.))
         .rounded(px(6.))
         .bg(rgb(0xF8EFE0))
         .border_1()
@@ -1989,7 +2024,7 @@ fn render_delete_confirm_card(
         .gap(px(6.))
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(scaled(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text)
                 .whitespace_normal()
@@ -2003,7 +2038,7 @@ fn render_delete_confirm_card(
                     .gap(px(4.))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(scaled(11.))
                             .text_color(p.red)
                             .whitespace_normal()
                             .child("The following files have unsaved changes. Save or discard them before deleting:"),
@@ -2011,7 +2046,7 @@ fn render_delete_confirm_card(
                     .children(dirty_tabs.into_iter().map(|(tab_id, rel)| {
                         div()
                             .px(px(6.))
-                            .py(px(3.))
+                            .py(scaled(3.))
                             .rounded(px(4.))
                             .bg(p.bg)
                             .border_1()
@@ -2025,7 +2060,7 @@ fn render_delete_confirm_card(
                                     .flex_1()
                                     .min_w_0()
                                     .cursor_pointer()
-                                    .text_size(px(11.))
+                                    .text_size(scaled(11.))
                                     .text_color(p.text)
                                     .truncate()
                                     .hover(|s| s.text_color(p.accent2))
@@ -2039,11 +2074,11 @@ fn render_delete_confirm_card(
                                     .id(("del-dirty-save", tab_id))
                                     .flex_none()
                                     .px(px(5.))
-                                    .py(px(1.))
+                                    .py(scaled(1.))
                                     .rounded(px(3.))
                                     .cursor_pointer()
                                     .bg(p.accent_soft)
-                                    .text_size(px(10.5))
+                                    .text_size(scaled(10.5))
                                     .text_color(p.accent2)
                                     .hover(|s| s.bg(p.hover))
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -2056,11 +2091,11 @@ fn render_delete_confirm_card(
                                     .id(("del-dirty-discard", tab_id))
                                     .flex_none()
                                     .px(px(5.))
-                                    .py(px(1.))
+                                    .py(scaled(1.))
                                     .rounded(px(3.))
                                     .cursor_pointer()
                                     .bg(p.hover)
-                                    .text_size(px(10.5))
+                                    .text_size(scaled(10.5))
                                     .text_color(p.muted)
                                     .hover(|s| s.text_color(p.text))
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -2080,13 +2115,13 @@ fn render_delete_confirm_card(
                     div()
                         .id("file-del-confirm-disabled")
                         .px(px(8.))
-                        .py(px(2.))
+                        .py(scaled(2.))
                         .rounded(px(4.))
                         .cursor_default()
                         .bg(p.hover)
                         .border_1()
                         .border_color(p.border)
-                        .text_size(px(11.5))
+                        .text_size(scaled(11.5))
                         .text_color(p.dim)
                         .tooltip(|window, cx| {
                             Tooltip::new("Resolve the unsaved buffers above first").build(window, cx)
@@ -2097,11 +2132,11 @@ fn render_delete_confirm_card(
                     div()
                         .id("file-del-confirm")
                         .px(px(8.))
-                        .py(px(2.))
+                        .py(scaled(2.))
                         .rounded(px(4.))
                         .cursor_pointer()
                         .bg(p.red)
-                        .text_size(px(11.5))
+                        .text_size(scaled(11.5))
                         .text_color(rgb(0xFFFFFF))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.confirm_delete_entry(window, cx);
@@ -2113,13 +2148,13 @@ fn render_delete_confirm_card(
                     div()
                         .id("file-del-cancel")
                         .px(px(8.))
-                        .py(px(2.))
+                        .py(scaled(2.))
                         .rounded(px(4.))
                         .cursor_pointer()
                         .bg(p.bg)
                         .border_1()
                         .border_color(p.border2)
-                        .text_size(px(11.5))
+                        .text_size(scaled(11.5))
                         .text_color(p.muted)
                         .hover(|s| s.bg(p.hover))
                         .on_click(cx.listener(|this, _, _, cx| {

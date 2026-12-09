@@ -46,6 +46,7 @@ pub struct TerminalPaneView {
     focus_handle: FocusHandle,
     palette: OvePalette,
     font_size: f32,
+    dock_zoom: u16,
     selection: Option<((usize, usize), (usize, usize))>,
     selecting: bool,
     selection_click_only: bool,
@@ -184,7 +185,7 @@ impl EntityInputHandler for TerminalPaneView {
 }
 
 impl TerminalPaneView {
-    pub fn new(pane_id: u64, cwd: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(pane_id: u64, cwd: PathBuf, dock_zoom: u16, cx: &mut Context<Self>) -> Self {
         let cwd_label = compact_cwd(&cwd);
         let shell_name = ove_terminal::platform::default_shell_label().to_string();
 
@@ -209,6 +210,7 @@ impl TerminalPaneView {
             focus_handle: cx.focus_handle(),
             palette: OvePalette::warm_paper(),
             font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            dock_zoom,
             selection: None,
             selecting: false,
             selection_click_only: false,
@@ -241,6 +243,13 @@ impl TerminalPaneView {
             }
         }
         cx.notify();
+    }
+
+    pub fn set_dock_scale(&mut self, percent: u16, cx: &mut Context<Self>) {
+        if self.dock_zoom != percent {
+            self.dock_zoom = percent;
+            cx.notify();
+        }
     }
 
     pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
@@ -719,7 +728,9 @@ impl Render for TerminalPaneView {
         let last_grid_dims = self.last_grid_dims.clone();
         let grid_bounds = self.grid_bounds.clone();
         let cell_metrics = self.cell_metrics.clone();
-        let font_size = self.font_size;
+        let dock_scale = f32::from(self.dock_zoom) / 100.0;
+        let font_size = self.font_size * dock_scale;
+        let scaled = |value| px(value * dock_scale);
         let focus_for_click = self.focus_handle.clone();
         let focus_for_ime = self.focus_handle.clone();
         let pane_entity = cx.entity();
@@ -757,7 +768,7 @@ impl Render for TerminalPaneView {
                 let title_tip = full_title.clone();
                 let menu_open = self.show_pane_menu;
                 div()
-                    .h(px(24.))
+                    .h(scaled(24.))
                     .pl(px(8.))
                     .pr(px(4.))
                     .w_full()
@@ -786,7 +797,7 @@ impl Render for TerminalPaneView {
                             .id(("term-pane-title", pane_id))
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.5))
+                            .text_size(scaled(11.5))
                             .font_weight(if is_focused {
                                 FontWeight::MEDIUM
                             } else {
@@ -809,7 +820,7 @@ impl Render for TerminalPaneView {
                                 .rounded(px(4.))
                                 .cursor_pointer()
                                 .bg(p.accent_soft)
-                                .text_size(px(10.5))
+                                .text_size(scaled(10.5))
                                 .text_color(p.accent2)
                                 .flex()
                                 .items_center()

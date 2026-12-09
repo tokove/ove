@@ -33,6 +33,61 @@ use crate::sidebar::{render_files_context_menu, render_left_sidebar};
 use crate::terminal_dock::{TerminalPaneEvent, TerminalPaneView, render_terminal_split_tree};
 use crate::theme::{OvePalette, ove_custom_svg, ove_icon};
 
+#[derive(Clone, Copy)]
+enum ZoomRegion {
+    Sidebar,
+    Center,
+    Terminal,
+}
+
+fn next_panel_zoom(current: u16, increase: bool) -> u16 {
+    const LEVELS: [u16; 8] = [75, 80, 90, 100, 110, 125, 150, 175];
+    if increase {
+        LEVELS.iter().copied().find(|&level| level > current).unwrap_or(175)
+    } else {
+        LEVELS.iter().rev().copied().find(|&level| level < current).unwrap_or(75)
+    }
+}
+
+fn zoomable_panel(
+    content: impl IntoElement,
+    region: ZoomRegion,
+    workbench: WeakEntity<OveWorkbench>,
+) -> impl IntoElement {
+    div().relative().size_full().child(content).child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let workbench = workbench.clone();
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture
+                        || !event.modifiers.control
+                        || event.modifiers.alt
+                        || !bounds.contains(&event.position)
+                    {
+                        return;
+                    }
+                    let delta = match event.delta {
+                        ScrollDelta::Lines(delta) => delta.y,
+                        ScrollDelta::Pixels(delta) => f32::from(delta.y),
+                    };
+                    if delta != 0.0 {
+                        let _ = workbench.update(cx, |workbench, cx| {
+                            workbench.zoom_region(region, delta > 0.0, cx);
+                        });
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .size_full(),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftTab {
     Files,
@@ -1378,6 +1433,9 @@ pub struct OveWorkbench {
     pub tabs: TabManager,
     pub tab_bar_scroll_handle: ScrollHandle,
     pub editor_soft_wrap: bool,
+    sidebar_zoom: u16,
+    center_zoom: u16,
+    terminal_zoom: u16,
     pub show_editor_menu: bool,
     pub show_web_menu: bool,
     pub code_editors: HashMap<TabId, Entity<EditorState>>,
@@ -1490,7 +1548,7 @@ impl OveWorkbench {
         let active_terminal_id = pane_ids.first().copied().unwrap_or(0);
         for pane_id in pane_ids {
             let root = config.workspace_root.clone();
-            let pane = cx.new(|cx| TerminalPaneView::new(pane_id, root, cx));
+            let pane = cx.new(|cx| TerminalPaneView::new(pane_id, root, 100, cx));
             let sub = cx.subscribe_in(
                 &pane,
                 window,
@@ -1592,6 +1650,9 @@ impl OveWorkbench {
             tabs: TabManager::new(),
             tab_bar_scroll_handle: ScrollHandle::new(),
             editor_soft_wrap: true,
+            sidebar_zoom: 100,
+            center_zoom: 100,
+            terminal_zoom: 100,
             show_editor_menu: false,
             show_web_menu: false,
             code_editors: HashMap::new(),
@@ -1961,6 +2022,44 @@ impl OveWorkbench {
 
     pub fn toggle_web_menu(&mut self, cx: &mut Context<Self>) {
         self.show_web_menu = !self.show_web_menu;
+        cx.notify();
+    }
+
+    pub(crate) fn sidebar_scale(&self) -> f32 {
+        f32::from(self.sidebar_zoom) / 100.0
+    }
+
+    pub(crate) fn center_scale(&self) -> f32 {
+        f32::from(self.center_zoom) / 100.0
+    }
+
+    fn zoom_region(&mut self, region: ZoomRegion, increase: bool, cx: &mut Context<Self>) {
+        if matches!(region, ZoomRegion::Center)
+            && let Some(host) = self.tabs.active_id().and_then(|id| self.web_hosts.get(&id))
+        {
+            host.update(cx, |host, cx| {
+                if increase {
+                    host.zoom_in(cx);
+                } else {
+                    host.zoom_out(cx);
+                }
+            });
+            return;
+        }
+
+        let (percent, label) = match region {
+            ZoomRegion::Sidebar => (&mut self.sidebar_zoom, "Sidebar"),
+            ZoomRegion::Center => (&mut self.center_zoom, "Editor"),
+            ZoomRegion::Terminal => (&mut self.terminal_zoom, "Terminal"),
+        };
+        *percent = next_panel_zoom(*percent, increase);
+        let notice = format!("{label} · {percent}%");
+        if matches!(region, ZoomRegion::Terminal) {
+            for pane in self.terminal_panes.values() {
+                pane.update(cx, |pane, cx| pane.set_dock_scale(self.terminal_zoom, cx));
+            }
+        }
+        self.set_status_notice(notice);
         cx.notify();
     }
 
@@ -3565,7 +3664,7 @@ impl OveWorkbench {
         self.active_terminal_id = pane_ids.first().copied().unwrap_or(0);
         for pane_id in pane_ids {
             let root = new_root.clone();
-            let pane = cx.new(|cx| TerminalPaneView::new(pane_id, root, cx));
+            let pane = cx.new(|cx| TerminalPaneView::new(pane_id, root, self.terminal_zoom, cx));
             let sub = cx.subscribe_in(
                 &pane,
                 window,
@@ -4221,7 +4320,7 @@ impl OveWorkbench {
             pane_id: fresh_id,
         });
         let root = self.workspace_root.clone();
-        let pane = cx.new(|cx| TerminalPaneView::new(fresh_id, root, cx));
+        let pane = cx.new(|cx| TerminalPaneView::new(fresh_id, root, self.terminal_zoom, cx));
         let focus = pane.read(cx).focus_handle(cx);
         let sub = cx.subscribe_in(
             &pane,
@@ -4272,7 +4371,7 @@ impl OveWorkbench {
             .is_some_and(|tree| tree.split_pane(target_id, axis, new_id));
         if did_split {
             let root = self.workspace_root.clone();
-            let pane = cx.new(|cx| TerminalPaneView::new(new_id, root, cx));
+            let pane = cx.new(|cx| TerminalPaneView::new(new_id, root, self.terminal_zoom, cx));
             let focus = pane.read(cx).focus_handle(cx);
             let sub = cx.subscribe_in(
                 &pane,
@@ -5231,9 +5330,10 @@ impl OveWorkbench {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.palette;
+        let scaled = |value| px(value * f32::from(self.terminal_zoom) / 100.0);
         let pane_count = self.terminal_panes.len();
         let avail_w = self.layout_state.terminal_dock_width.max(260.0);
-        let avail_h = (f32::from(window.viewport_size().height) - 34.0 - 26.0 - 32.0).max(200.0);
+        let avail_h = (f32::from(window.viewport_size().height) - 34.0 - 26.0 - f32::from(scaled(32.))).max(200.0);
         let term_rev = self.terminal_layout_rev;
         let weak_wb = cx.entity().downgrade();
         let on_ratio_change: Arc<dyn Fn(&[bool], f32, &mut App)> = Arc::new(move |path, ratio, cx| {
@@ -5252,7 +5352,7 @@ impl OveWorkbench {
             // Terminal dock header: `>_ Terminal [count]` (splits live in each pane's `⋯` menu & shortcuts)
             .child(
                 div()
-                    .h(px(32.))
+                    .h(scaled(32.))
                     .pl(px(10.))
                     .pr(px(8.))
                     .flex_none()
@@ -5267,7 +5367,7 @@ impl OveWorkbench {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .text_size(px(12.))
+                            .text_size(scaled(12.))
                             .text_color(p.text)
                             .child(ove_icon(IconName::Terminal, 13., p.muted))
                             .child("Terminal")
@@ -5276,8 +5376,8 @@ impl OveWorkbench {
                                     .px(px(5.))
                                     .rounded(px(8.))
                                     .bg(p.hover)
-                                    .text_size(px(10.5))
-                                    .line_height(px(15.))
+                                    .text_size(scaled(10.5))
+                                    .line_height(scaled(15.))
                                     .text_color(p.muted)
                                     .child(format!("{pane_count}")),
                             ),
@@ -5316,7 +5416,7 @@ impl OveWorkbench {
                     .child(ove_icon(IconName::Terminal, 22., p.dim))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(scaled(12.))
                             .text_color(p.muted)
                             .child("No active terminal session"),
                     )
@@ -5332,7 +5432,7 @@ impl OveWorkbench {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .text_size(px(12.))
+                            .text_size(scaled(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(0xFFFFFF))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -5470,6 +5570,7 @@ impl Render for OveWorkbench {
             self.layout_state.terminal_dock_width,
         );
         let weak_cols = cx.entity().downgrade();
+        let zoom_owner = weak_cols.clone();
         let main_cols_id = SharedString::from(format!(
             "ove-main-columns-{}-{}",
             self.workspace_generation, self.main_columns_rev
@@ -5512,13 +5613,21 @@ impl Render for OveWorkbench {
                     .when(!tight_viewport, |panel| panel.fixed())
                     .flex_grow_0()
                     .flex_shrink_1()
-                    .child(render_left_sidebar(self, window, cx)),
+                    .child(zoomable_panel(
+                        render_left_sidebar(self, window, cx),
+                        ZoomRegion::Sidebar,
+                        zoom_owner.clone(),
+                    )),
             )
             // Fixed slot 1: Center Editor / Diff / Web stage (absorbs space freed by hiding sidebar)
             .child(
                 resizable_panel()
                     .size_range(px(WORKBENCH_CENTER_MIN)..px(2400.))
-                    .child(render_center_stage(self, window, cx)),
+                    .child(zoomable_panel(
+                        render_center_stage(self, window, cx),
+                        ZoomRegion::Center,
+                        zoom_owner.clone(),
+                    )),
             )
             // Fixed slot 2: Right Integrated Terminal dock (keeps preferred width across sidebar toggle)
             .child(
@@ -5529,7 +5638,11 @@ impl Render for OveWorkbench {
                     .when(!tight_viewport, |panel| panel.fixed())
                     .flex_grow_0()
                     .flex_shrink_1()
-                    .child(self.render_right_terminal_column(window, cx)),
+                    .child(zoomable_panel(
+                        self.render_right_terminal_column(window, cx),
+                        ZoomRegion::Terminal,
+                        zoom_owner.clone(),
+                    )),
             );
 
         let files_context_menu = (show_sidebar && self.left_tab == LeftTab::Files)

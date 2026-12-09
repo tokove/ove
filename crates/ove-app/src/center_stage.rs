@@ -14,6 +14,7 @@ pub fn render_center_stage(
     window: &mut Window,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
+    let scaled = |value| px(value * wb.center_scale());
     let p = wb.palette;
     let tabs: Vec<Tab> = wb.tabs.tabs().to_vec();
     let active_id = wb.tabs.active_id();
@@ -79,7 +80,7 @@ pub fn render_center_stage(
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(scaled(12.))
                             .text_color(p.text)
                             .child(format!(
                                 "Waiting to save {waiting_quit_count} file(s) before quitting…"
@@ -120,7 +121,7 @@ pub fn render_center_stage(
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(scaled(12.))
                             .text_color(p.text)
                             .child(format!(
                                 "You have {dirty_window_count} unsaved file(s). Save before closing?"
@@ -168,7 +169,7 @@ pub fn render_center_stage(
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(scaled(12.))
                             .text_color(p.text)
                             .child(format!("Waiting to save & close {title}…")),
                     )
@@ -226,7 +227,7 @@ pub fn render_center_stage(
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(scaled(12.))
                             .text_color(p.text)
                             .child(prompt_msg),
                     )
@@ -290,9 +291,10 @@ fn render_unified_tab_bar(
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
+    let scaled = |value| px(value * wb.center_scale());
     let wheel_handle = scroll_handle.clone();
     div()
-        .h(px(32.))
+        .h(scaled(32.))
         .w_full()
         .flex_none()
         .flex()
@@ -374,7 +376,7 @@ fn render_unified_tab_bar(
                         .bg(if is_active { p.bg } else { p.panel })
                         .border_r_1()
                         .border_color(p.border)
-                        .text_size(px(12.5))
+                        .text_size(scaled(12.5))
                         .text_color(if is_active { p.text } else { p.muted })
                         .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                         .hover(move |s| {
@@ -427,6 +429,7 @@ fn render_code_view(
     code: &ove_core::CodeTab,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
+    let scaled = |value| px(value * wb.center_scale());
     let p = wb.palette;
     let editor_entity = wb.code_editors.get(&tab_id).cloned();
     let segments: Vec<String> = code
@@ -452,7 +455,7 @@ fn render_code_view(
         // Path breadcrumb: height 28px, padding 0 12px
         .child(
             div()
-                .h(px(28.))
+                .h(scaled(28.))
                 .px(px(12.))
                 .flex_none()
                 .flex()
@@ -467,7 +470,7 @@ fn render_code_view(
                         .items_center()
                         .gap(px(6.))
                         .min_w_0()
-                        .text_size(px(12.))
+                        .text_size(scaled(12.))
                         .child(ove_color_icon(icon_asset))
                         .children(segments.iter().enumerate().flat_map(|(i, seg)| {
                             let is_last = i + 1 == segments.len();
@@ -543,7 +546,7 @@ fn render_code_view(
                             .flex()
                             .items_center()
                             .gap(px(5.))
-                            .text_size(px(11.5))
+                            .text_size(scaled(11.5))
                             .text_color(if wrap_on { p.accent2 } else { p.text })
                             .hover(move |s| s.bg(p.hover))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -576,7 +579,7 @@ fn render_code_view(
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(scaled(12.))
                             .text_color(p.text)
                             .child("File changed on disk while unsaved. Your buffer is preserved."),
                     )
@@ -641,6 +644,7 @@ fn render_code_view(
                 )
                 .child(
                     Editor::new(&editor_state)
+                        .text_size(scaled(12.5))
                         .appearance(false)
                         .bordered(false)
                         .h(relative(1.0)),
@@ -868,6 +872,7 @@ fn render_diff_view(
     diff: &ove_core::DiffTab,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
+    let scaled = |value| px(value * wb.center_scale());
     let p = wb.palette;
     let lines = wb.diff_contents.get(&tab_id).cloned().unwrap_or_default();
     let is_loading = wb.diff_loading.contains(&tab_id);
@@ -882,7 +887,7 @@ fn render_diff_view(
         .bg(p.bg)
         .child(
             div()
-                .h(px(28.))
+                .h(scaled(28.))
                 .px(px(12.))
                 .flex_none()
                 .flex()
@@ -891,7 +896,7 @@ fn render_diff_view(
                 .bg(p.bg)
                 .border_b_1()
                 .border_color(p.border)
-                .text_size(px(12.))
+                .text_size(scaled(12.))
                 .child(ove_color_icon("ove-icons/diffi.svg"))
                 .child(div().text_color(p.text).child(rel_path.clone()))
                 .child(div().text_color(p.dim).child("·"))
@@ -911,14 +916,14 @@ fn render_diff_view(
                 .when(is_loading && !lines.is_empty(), |hdr| {
                     hdr.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(scaled(11.5))
                             .text_color(p.dim)
                             .child("Refreshing…"),
                     )
                 })
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(scaled(12.))
                         .text_color(p.dim)
                         .child(match diff.source {
                             DiffSourceKind::HeadVsWorkingTree => "HEAD ↔ Working tree",
@@ -933,7 +938,7 @@ fn render_diff_view(
                         .py(px(1.))
                         .rounded(px(4.))
                         .cursor_pointer()
-                        .text_size(px(11.5))
+                        .text_size(scaled(11.5))
                         .text_color(p.muted)
                         .hover(|s| s.bg(p.hover).text_color(p.text))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -955,13 +960,13 @@ fn render_diff_view(
                 .flex()
                 .flex_col()
                 .font_family("monospace")
-                .text_size(px(12.5))
+                .text_size(scaled(12.5))
                 .when(show_loading_placeholder, |col| {
                     col.child(
                         div()
                             .px(px(14.))
                             .py(px(12.))
-                            .text_size(px(12.))
+                            .text_size(scaled(12.))
                             .text_color(p.muted)
                             .child("Computing diff…"),
                     )
@@ -978,7 +983,7 @@ fn render_diff_view(
                             .border_color(p.border)
                             .flex()
                             .items_center()
-                            .text_size(px(11.5))
+                            .text_size(scaled(11.5))
                             .text_color(p.muted)
                             .whitespace_normal()
                             .child(line.text)
@@ -1050,7 +1055,7 @@ fn render_diff_view(
                                 .py(px(2.))
                                 .pr(px(12.))
                                 .whitespace_normal()
-                                .line_height(px(18.))
+                                .line_height(scaled(18.))
                                 .text_color(p.text)
                                 .child(body_text),
                         )
