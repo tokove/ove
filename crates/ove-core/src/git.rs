@@ -134,19 +134,22 @@ fn run_git_checked(root: &Path, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Computes a Git status + per-file +/- line count + staged state + branch list snapshot for `root`.
-/// Intended to be invoked on a background worker thread.
-pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
-    let check = git_command(root)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output();
+fn git_worktree_prefix(root: &Path) -> Option<String> {
+    let output = git_command(root)
+        .args(["rev-parse", "--is-inside-work-tree", "--show-prefix"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (inside, prefix) = stdout.split_once('\n')?;
+    (inside.trim_end() == "true").then(|| prefix.trim_end_matches(['\r', '\n']).to_owned())
+}
 
-    let Ok(check_out) = check else {
+/// Computes the Git status snapshot for the open workspace.
+pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
+    let Some(prefix) = git_worktree_prefix(root) else {
         return GitDiffSummary::default();
     };
-    if !check_out.status.success() || check_out.stdout.trim_ascii() != b"true" {
-        return GitDiffSummary::default();
-    }
 
     let branch = git_command(root)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -161,7 +164,7 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
     // `-z` emits NUL-terminated raw UTF-8 paths without octal C-escaping (`core.quotepath`),
     // ensuring CJK/non-ASCII filenames, spaces, and renames parse unambiguously.
     let status_out = git_command(root)
-        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .args(["status", "--porcelain=v1", "-z", "-uall", "--", "."])
         .output();
 
     let Ok(status_out) = status_out else {
@@ -185,13 +188,17 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
         }
         let x = rec[0] as char;
         let y = rec[1] as char;
-        let path = String::from_utf8_lossy(&rec[3..]).into_owned();
+        let repository_path = String::from_utf8_lossy(&rec[3..]);
 
         // In porcelain v1 `-z`, rename/copy records are followed by an extra NUL-terminated
         // original source path (`XY <new>\0<orig>\0`) which must be consumed.
         if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
             let _orig_path = records.next();
         }
+        let Some(path) = repository_path.strip_prefix(&prefix) else {
+            continue;
+        };
+        let path = path.to_owned();
 
         let staged = x != ' ' && x != '?';
         let unstaged = y != ' ' || (x == '?' && y == '?');
@@ -218,13 +225,13 @@ pub fn collect_git_summary(root: &Path) -> GitDiffSummary {
 
     // Populate added/removed line counts against HEAD (or staged/unstaged when HEAD is unborn).
     let numstat = git_command(root)
-        .args(["diff", "HEAD", "--numstat", "-z"])
+        .args(["diff", "HEAD", "--relative", "--numstat", "-z", "--", "."])
         .output()
         .ok()
         .filter(|o| o.status.success())
         .or_else(|| {
             git_command(root)
-                .args(["diff", "--numstat", "-z"])
+                .args(["diff", "--relative", "--numstat", "-z", "--", "."])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
@@ -276,12 +283,12 @@ pub fn git_unstage_file(root: &Path, rel_path: &str) -> anyhow::Result<()> {
 }
 
 pub fn git_stage_all(root: &Path) -> anyhow::Result<()> {
-    let _ = run_git_checked(root, &["add", "-A"])?;
+    let _ = run_git_checked(root, &["add", "-A", "--", "."])?;
     Ok(())
 }
 
 pub fn git_unstage_all(root: &Path) -> anyhow::Result<()> {
-    if run_git_checked(root, &["reset", "HEAD"]).is_ok() {
+    if run_git_checked(root, &["reset", "HEAD", "--", "."]).is_ok() {
         return Ok(());
     }
     let _ = run_git_checked(root, &["rm", "--cached", "-r", "."])?;
@@ -292,6 +299,22 @@ pub fn git_commit(root: &Path, message: &str) -> anyhow::Result<String> {
     let trimmed = message.trim();
     if trimmed.is_empty() {
         bail!("commit message cannot be empty");
+    }
+    if let Some(prefix) = git_worktree_prefix(root)
+        && !prefix.is_empty()
+    {
+        let staged = git_command(root)
+            .args(["diff", "--cached", "--no-relative", "--no-renames", "--name-only", "-z"])
+            .output()
+            .context("failed to inspect staged changes")?;
+        if !staged.status.success() {
+            bail!("{}", String::from_utf8_lossy(&staged.stderr).trim());
+        }
+        if staged.stdout.split(|&b| b == 0).any(|path| {
+            !path.is_empty() && !path.starts_with(prefix.as_bytes())
+        }) {
+            bail!("Staged changes exist outside the open folder. Open the repository root to commit.");
+        }
     }
     let out = run_git_checked(root, &["commit", "-m", trimmed])?;
     Ok(out.lines().next().unwrap_or("Committed").to_string())
@@ -363,7 +386,7 @@ pub fn read_git_head_file(root: &Path, rel_path: &str) -> String {
 /// produce bogus or garbled line diffs.
 pub fn read_git_head_text_file(root: &Path, rel_path: &str) -> FileOpenResult {
     let git_path = rel_path.replace('\\', "/");
-    let spec = format!("HEAD:{git_path}");
+    let spec = format!("HEAD:./{git_path}");
     let Some(out) = git_command(root)
         .args(["show", &spec])
         .output()
@@ -414,7 +437,7 @@ pub enum GitPatchResult {
 
 fn find_rename_source_in_head(root: &Path, git_path: &str) -> Option<String> {
     let out = git_command(root)
-        .args(["diff", "HEAD", "-M", "--diff-filter=R", "--name-status", "-z"])
+        .args(["diff", "HEAD", "--relative", "-M", "--diff-filter=R", "--name-status", "-z", "--", "."])
         .output()
         .ok()
         .filter(|o| o.status.success())?;
@@ -480,9 +503,9 @@ pub fn read_git_working_diff(root: &Path, rel_path: &str) -> anyhow::Result<GitP
     // Guard against >5 MiB HEAD or staged blobs (e.g. deleted or heavily truncated tracked files).
     let base_blob_spec = if has_head {
         let base_path = rename_source.as_deref().unwrap_or(&git_path);
-        format!("HEAD:{base_path}")
+        format!("HEAD:./{base_path}")
     } else {
-        format!(":{git_path}")
+        format!(":./{git_path}")
     };
     if let Some(blob_size) = git_object_size(root, &base_blob_spec)
         && blob_size > MAX_EDITABLE_FILE_BYTES
@@ -936,6 +959,43 @@ mod tests {
         assert!(hunks.len() < 10, "expected collapsed hunk, got {}", hunks.len());
         assert!(hunks.iter().any(|l| l.kind == DiffLineKind::Removed && l.text == "line 25"));
         assert!(hunks.iter().any(|l| l.kind == DiffLineKind::Added && l.text == "line 25 edited"));
+    }
+
+    #[test]
+    fn git_operations_keep_file_paths_inside_the_open_workspace() {
+        let root = make_temp_git_repo("workspace_scope");
+        let workspace = root.join("nested project");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(root.join("outside.txt"), "original\n").unwrap();
+        let file = workspace.join("file.txt");
+        fs::write(&file, "original\n").unwrap();
+        git_stage_all(&root).unwrap();
+        git_commit(&root, "Initial commit").unwrap();
+
+        fs::write(root.join("outside.txt"), "outside change\n").unwrap();
+        fs::write(&file, "inside change\n").unwrap();
+        let summary = collect_git_summary(&workspace);
+        assert_eq!(summary.files.len(), 1);
+        assert_eq!(summary.files[0].path, "file.txt");
+        assert_eq!((summary.total_added, summary.total_removed), (1, 1));
+        assert_eq!(read_git_head_file(&workspace, "file.txt"), "original\n");
+        let patch = read_git_working_diff(&workspace, "file.txt").unwrap();
+        assert!(matches!(patch, GitPatchResult::Lines { added: 1, removed: 1, .. }));
+
+        git_stage_all(&workspace).unwrap();
+        let staged = run_git_checked(&root, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(staged, "nested project/file.txt");
+        git_stage_file(&root, "outside.txt").unwrap();
+        assert!(git_commit(&workspace, "Scoped commit").is_err());
+        git_unstage_all(&workspace).unwrap();
+        let staged = run_git_checked(&root, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(staged, "outside.txt");
+
+        git_unstage_all(&root).unwrap();
+        git_stage_all(&workspace).unwrap();
+        git_commit(&workspace, "Scoped commit").unwrap();
+        assert_eq!(read_git_head_file(&root, "outside.txt"), "original\n");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
