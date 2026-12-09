@@ -3626,9 +3626,13 @@ impl OveWorkbench {
             multiple: false,
             prompt: Some("Open project folder".into()),
         });
+        #[cfg(target_os = "windows")]
+        let picker_size_guard = crate::folder_picker::restore_default_size(window, cx);
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
+                #[cfg(target_os = "windows")]
+                let _picker_size_guard = picker_size_guard;
                 if let Ok(Ok(Some(paths))) = receiver.await
                     && let Some(dir) = paths.into_iter().next()
                 {

@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod center_stage;
+#[cfg(target_os = "windows")]
+mod folder_picker;
 mod sidebar;
 mod terminal_dock;
 mod theme;

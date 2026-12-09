@@ -5538,9 +5538,11 @@ dependencies = [
  "ove-terminal",
  "ove-web",
  "parking_lot",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "unicode-width",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
