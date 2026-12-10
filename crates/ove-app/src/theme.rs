@@ -39,10 +39,6 @@ const CUSTOM_SVGS: &[(&str, &[u8])] = &[
         "ove-icons/fvsc.svg",
         br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 4.1C1.5 3.2 2.2 2.5 3.1 2.5H6.0C6.5 2.5 6.9 2.7 7.2 3.1L8.1 4.2H12.9C13.8 4.2 14.5 4.9 14.5 5.8V12.2C14.5 13.1 13.8 13.8 12.9 13.8H3.1C2.2 13.8 1.5 13.1 1.5 12.2Z" fill="#8C8578" fill-opacity="0.14" stroke="#8C8578" stroke-width="1.15"/><path d="M9.60 6.30 L7.14 8.56 L5.77 7.53 L5.20 7.86 L6.55 9.10 L5.20 10.34 L5.77 10.68 L7.14 9.64 L9.60 11.90 L10.80 11.32 L10.80 6.88Z M9.56 7.79 L9.56 10.41 L7.81 9.10Z" fill="#007ACC" fill-rule="evenodd"/></svg>"##,
     ),
-    (
-        "ove-icons/fnm.svg",
-        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 4.1C1.5 3.2 2.2 2.5 3.1 2.5H6.0C6.5 2.5 6.9 2.7 7.2 3.1L8.1 4.2H12.9C13.8 4.2 14.5 4.9 14.5 5.8V12.2C14.5 13.1 13.8 13.8 12.9 13.8H3.1C2.2 13.8 1.5 13.1 1.5 12.2Z" fill="#8C8578" fill-opacity="0.14" stroke="#8C8578" stroke-width="1.15"/><path d="M8 6.6L10.3 7.9V10.5L8 11.8L5.7 10.5V7.9Z" fill="#68A063" fill-opacity="0.20" stroke="#68A063" stroke-width="1.1"/></svg>"##,
-    ),
     // Languages & frameworks
     (
         "ove-icons/rs.svg",
@@ -426,7 +422,6 @@ pub fn file_icon_asset(name: &str, ext: Option<&str>, is_dir: bool, collapsed: b
         return match lower_name.as_str() {
             ".github" => "ove-icons/ghf.svg",
             ".vscode" => "ove-icons/fvsc.svg",
-            "node_modules" => "ove-icons/fnm.svg",
             "src" => {
                 if collapsed {
                     "ove-icons/fsrc.svg"
@@ -700,7 +695,8 @@ mod tests {
         assert!(theme.style.syntax.keyword.is_some());
         assert_eq!(&EB_GARAMOND_OTF[..4], b"OTTO");
         assert_eq!(EB_GARAMOND_OTF.len(), 316_832);
-        assert_eq!(CUSTOM_SVGS.len(), 52);
+        assert_eq!(CUSTOM_SVGS.len(), 51);
+        assert!(OveAssets.load("ove-icons/fnm.svg").ok().flatten().is_none());
 
         let mut seen = HashSet::new();
         for &(path, bytes) in CUSTOM_SVGS {
@@ -730,7 +726,7 @@ mod tests {
             ("src", None, true, false, "ove-icons/fsrc-open.svg"),
             (".github", None, true, true, "ove-icons/ghf.svg"),
             (".vscode", None, true, false, "ove-icons/fvsc.svg"),
-            ("node_modules", None, true, true, "ove-icons/fnm.svg"),
+            ("node_modules", None, true, true, "ove-icons/folder.svg"),
             // Languages & frameworks
             ("main.rs", Some("rs"), false, false, "ove-icons/rs.svg"),
             ("index.ts", Some("ts"), false, false, "ove-icons/ts.svg"),
