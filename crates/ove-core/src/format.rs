@@ -6,7 +6,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const FORMAT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Hard per-invocation timeout for external formatters (runs off the UI thread).
+/// Needs headroom for cold starts on Windows (e.g. `rustup` proxy + `rustc_driver.dll` or
+/// Node-based formatters under Windows Defender scanning) without hanging forever.
+const FORMAT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Outcome of attempting to format a source buffer with an available external formatter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +87,14 @@ pub fn format_code(
             .parent()
             .filter(|p| p.is_dir())
             .unwrap_or(workspace_root);
-        return run_formatter_process(spec.name, &resolved_bin, &spec.args, cwd, content);
+        return run_formatter_process_with_timeout(
+            spec.name,
+            &resolved_bin,
+            &spec.args,
+            cwd,
+            content,
+            FORMAT_TIMEOUT,
+        );
     }
 
     FormatOutcome::Unavailable
@@ -613,16 +623,6 @@ impl ProcessTreeGuard {
             let _ = child.try_wait();
         }
     }
-}
-
-fn run_formatter_process(
-    formatter_name: &'static str,
-    bin_path: &Path,
-    args: &[String],
-    cwd: &Path,
-    content: &str,
-) -> FormatOutcome {
-    run_formatter_process_with_timeout(formatter_name, bin_path, args, cwd, content, FORMAT_TIMEOUT)
 }
 
 fn run_formatter_process_with_timeout(
