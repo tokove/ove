@@ -461,7 +461,6 @@ fn render_code_view(
                 .flex_none()
                 .flex()
                 .items_center()
-                .justify_between()
                 .bg(p.bg)
                 .border_b_1()
                 .border_color(p.border)
@@ -487,83 +486,8 @@ fn render_code_view(
                             );
                             els
                         })),
-                )
-                // Breadcrumb right side: compact editor options menu (`⋯`)
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .id(("editor-menu-btn", tab_id))
-                                .w(px(22.))
-                                .h(px(22.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(if wb.show_editor_menu {
-                                    p.hover
-                                } else {
-                                    rgba(0x00000000).into()
-                                })
-                                .hover(move |s| s.bg(p.hover))
-                                .tooltip(|window, cx| Tooltip::new("Editor options").build(window, cx))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_editor_menu(cx);
-                                }))
-                                .child(ove_icon(IconName::Ellipsis, 13., p.muted)),
-                        ),
                 ),
         )
-        // Compact editor options bar (shown when `⋯` is opened)
-        .when(wb.show_editor_menu, |col| {
-            let wrap_on = wb.editor_soft_wrap;
-            col.child(
-                div()
-                    .px(px(12.))
-                    .py(px(5.))
-                    .flex_none()
-                    .bg(p.panel)
-                    .border_b_1()
-                    .border_color(p.border)
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .id(("editor-toggle-wrap", tab_id))
-                            .h(px(22.))
-                            .px(px(8.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .bg(if wrap_on { p.accent_soft } else { p.bg })
-                            .border_1()
-                            .border_color(if wrap_on { p.accent_border } else { p.border2 })
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .text_size(scaled(11.5))
-                            .text_color(if wrap_on { p.accent2 } else { p.text })
-                            .hover(move |s| s.bg(p.hover))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_editor_soft_wrap(window, cx);
-                            }))
-                            .when(wrap_on, |btn| {
-                                btn.child(ove_icon(IconName::Check, 11., p.accent2))
-                            })
-                            .child(if wrap_on {
-                                "Word Wrap: On"
-                            } else {
-                                "Word Wrap: Off"
-                            }),
-                    ),
-            )
-        })
         // External disk-change conflict bar (only shown when dirty file changes on disk)
         .when(has_conflict, |col| {
             col.child(

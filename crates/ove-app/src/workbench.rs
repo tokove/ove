@@ -1487,11 +1487,9 @@ pub struct OveWorkbench {
     // Unified center stage
     pub tabs: TabManager,
     pub tab_bar_scroll_handle: ScrollHandle,
-    pub editor_soft_wrap: bool,
     sidebar_zoom: u16,
     center_zoom: u16,
     terminal_zoom: u16,
-    pub show_editor_menu: bool,
     pub show_web_menu: bool,
     pub code_editors: HashMap<TabId, Entity<EditorState>>,
     code_savepoints: HashMap<TabId, EditSavepointTracker>,
@@ -1725,11 +1723,9 @@ impl OveWorkbench {
             git_branch_input,
             tabs: TabManager::new(),
             tab_bar_scroll_handle: ScrollHandle::new(),
-            editor_soft_wrap: true,
             sidebar_zoom: 100,
             center_zoom: 100,
             terminal_zoom: 100,
-            show_editor_menu: false,
             show_web_menu: false,
             code_editors: HashMap::new(),
             code_savepoints: HashMap::new(),
@@ -1956,13 +1952,12 @@ impl OveWorkbench {
         cx: &mut Context<Self>,
     ) {
         let lang = language.to_string();
-        let soft_wrap = self.editor_soft_wrap;
         let disk_bytes = content.len();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(lang)
                 .line_number(true)
-                .soft_wrap(soft_wrap)
+                .soft_wrap(true)
                 .searchable(true)
                 .default_value(content)
         });
@@ -2082,7 +2077,6 @@ impl OveWorkbench {
                     cx.notify();
                 }
                 InputEvent::Focus => {
-                    this.show_editor_menu = false;
                     this.on_editor_focused(cx);
                 }
                 _ => {}
@@ -2090,11 +2084,6 @@ impl OveWorkbench {
         );
         self.tab_subscriptions.insert(tab_id, sub);
         self.code_editors.insert(tab_id, editor);
-    }
-
-    pub fn toggle_editor_menu(&mut self, cx: &mut Context<Self>) {
-        self.show_editor_menu = !self.show_editor_menu;
-        cx.notify();
     }
 
     pub fn toggle_web_menu(&mut self, cx: &mut Context<Self>) {
@@ -2137,16 +2126,6 @@ impl OveWorkbench {
             }
         }
         self.set_status_notice(notice);
-        cx.notify();
-    }
-
-    pub fn toggle_editor_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor_soft_wrap = !self.editor_soft_wrap;
-        self.show_editor_menu = false;
-        let wrap = self.editor_soft_wrap;
-        for editor in self.code_editors.values() {
-            editor.update(cx, |s, cx| s.set_soft_wrap(wrap, window, cx));
-        }
         cx.notify();
     }
 
@@ -3262,7 +3241,6 @@ impl OveWorkbench {
         if !self.tabs.activate(id) {
             return;
         }
-        self.show_editor_menu = false;
         self.show_web_menu = false;
         self.scroll_active_tab_into_view();
         match self.tabs.active_tab().map(|t| &t.kind) {
@@ -5261,12 +5239,6 @@ impl OveWorkbench {
             }
             if self.show_branch_picker {
                 self.show_branch_picker = false;
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if self.show_editor_menu {
-                self.show_editor_menu = false;
                 cx.notify();
                 cx.stop_propagation();
                 return;
