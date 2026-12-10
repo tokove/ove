@@ -345,11 +345,12 @@ fn render_visible_tree_range(
                                     p.dim,
                                 )),
                         )
-                        .child(div().mr(px(6.)).child(ove_color_icon(if wb.root_collapsed {
-                            "ove-icons/folder.svg"
-                        } else {
-                            "ove-icons/folder-open.svg"
-                        })))
+                        .child(div().mr(px(6.)).child(ove_color_icon(file_icon_asset(
+                            &root_name,
+                            None,
+                            true,
+                            wb.root_collapsed,
+                        ))))
                         .child(
                             div()
                                 .flex_1()
