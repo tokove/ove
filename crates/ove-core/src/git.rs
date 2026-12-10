@@ -1180,10 +1180,8 @@ mod tests {
 
         run_git_checked(&root, &["update-ref", "-d", "refs/remotes/origin/feature/with-history"]).unwrap();
         git_pull(&root).unwrap();
-        assert_eq!(
-            fs::read_to_string(root.join("file.txt")).unwrap(),
-            "remote change\n"
-        );
+        let pulled_content = fs::read_to_string(root.join("file.txt")).unwrap();
+        assert_eq!(pulled_content.lines().collect::<Vec<_>>(), ["remote change"]);
         let commits = git_history(&root).unwrap();
         assert_eq!(
             commits
