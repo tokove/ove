@@ -866,8 +866,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn formatter_timeout_enforces_hard_deadline_even_when_grandchild_holds_pipes() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!(
             "ove_fmt_timeout_pipe_{}",
             std::process::id()
@@ -875,26 +873,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Wrapper exits 0 immediately while a background grandchild still holds stdout/stderr open for 10s.
-        let wrapper = dir.join("leaky-wrapper.sh");
+        // Avoid exec on a freshly written script, which can hit ETXTBSY during parallel tests.
+        let shell = Path::new("/bin/sh");
         let pid_file = dir.join("grandchild.pid");
-        std::fs::write(
-            &wrapper,
-            format!(
-                "#!/bin/sh\necho 'fn main() {{}}'\nsleep 10 &\necho $! > \"{}\"\nexit 0\n",
-                pid_file.display()
-            ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&wrapper, perms).unwrap();
 
+        // The wrapper exits while its grandchild still holds the output pipes open.
         let started = Instant::now();
         let outcome = run_formatter_process_with_timeout(
             "leaky-wrapper",
-            &wrapper,
-            &[],
+            shell,
+            &[
+                "-c".to_owned(),
+                "echo 'fn main() {}'\nsleep 10 &\necho $! > grandchild.pid\nexit 0".to_owned(),
+            ],
             &dir,
             "fn main(){}\n",
             Duration::from_millis(800),
@@ -951,17 +942,11 @@ mod tests {
         assert!(dead, "grandchild pid {gpid} should have been terminated");
 
         // Directly hanging formatter also terminates strictly at the deadline.
-        let hanger = dir.join("hang-wrapper.sh");
-        std::fs::write(&hanger, "#!/bin/sh\nsleep 10\n").unwrap();
-        let mut perms = std::fs::metadata(&hanger).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&hanger, perms).unwrap();
-
         let started2 = Instant::now();
         let outcome2 = run_formatter_process_with_timeout(
             "hang-wrapper",
-            &hanger,
-            &[],
+            shell,
+            &["-c".to_owned(), "sleep 10".to_owned()],
             &dir,
             "fn main(){}\n",
             Duration::from_millis(400),
