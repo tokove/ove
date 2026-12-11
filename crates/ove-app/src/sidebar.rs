@@ -346,7 +346,7 @@ fn render_visible_tree_range(
                                 )),
                         )
                         .child(div().mr(px(6.)).child(scaled_color_icon(
-                            file_icon_asset(&root_name, None, true, wb.root_collapsed),
+                            wb.workspace_icon_asset(),
                             scale,
                         )))
                         .child(

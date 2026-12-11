@@ -246,7 +246,6 @@ icon_assets!(
         FilePlus,
         FileText,
         Folder,
-        FolderOpen,
         FolderPlus,
         GitBranch,
         GitPullRequest,

@@ -32,7 +32,7 @@ use parking_lot::Mutex;
 use crate::center_stage::render_center_stage;
 use crate::sidebar::{files_context_menu_bounds, render_files_context_menu, render_left_sidebar};
 use crate::terminal_dock::{TerminalPaneEvent, TerminalPaneView, render_terminal_split_tree};
-use crate::theme::{OvePalette, ove_custom_svg, ove_icon};
+use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_custom_svg, ove_icon};
 
 pub(crate) enum GitAction {
     Initialize,
@@ -1817,6 +1817,11 @@ impl OveWorkbench {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.workspace_root.to_string_lossy().into_owned())
+    }
+
+    pub(crate) fn workspace_icon_asset(&self) -> &'static str {
+        let name = self.workspace_root.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        file_icon_asset(name, None, true, self.root_collapsed)
     }
 
     pub fn workspace_display_path(&self) -> String {
@@ -5395,7 +5400,7 @@ impl OveWorkbench {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.prompt_open_workspace_folder(window, cx);
                     }))
-                    .child(ove_icon(IconName::FolderOpen, 13., p.muted))
+                    .child(ove_color_icon(self.workspace_icon_asset()))
                     .child(ws_path)
                     .child(ove_icon(IconName::ChevronDown, 11., p.dim)),
             )
