@@ -477,8 +477,13 @@ impl Asset for DpiColorSvgAsset {
 /// Renders an embedded multi-color 16×16 SVG file, folder, or tab icon,
 /// rasterized directly at the active window's DPI scale factor for crisp 1:1 display.
 pub fn ove_color_icon(asset_path: &'static str) -> Img {
+    scaled_color_icon(asset_path, 1.0)
+}
+
+pub fn scaled_color_icon(asset_path: &'static str, scale: f32) -> Img {
+    let logical_px = COLOR_ICON_SIZE_PX * scale;
     img(move |window: &mut Window, cx: &mut App| {
-        let device_px = color_icon_device_px(COLOR_ICON_SIZE_PX, window.scale_factor());
+        let device_px = color_icon_device_px(logical_px, window.scale_factor());
         window.use_asset::<AssetLogger<DpiColorSvgAsset>>(
             &DpiColorSvgSource {
                 asset_path,
@@ -488,8 +493,7 @@ pub fn ove_color_icon(asset_path: &'static str) -> Img {
         )
     })
     .flex_none()
-    .w(px(COLOR_ICON_SIZE_PX))
-    .h(px(COLOR_ICON_SIZE_PX))
+    .size(px(logical_px))
 }
 
 /// Maps a file or folder name to its embedded SVG icon asset path.
@@ -867,6 +871,18 @@ mod tests {
                 CUSTOM_SVGS.iter().any(|(k, _)| *k == actual),
                 "missing embedded SVG for {actual}"
             );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn panel_zoom_changes_color_icon_layout_size() {
+        use gpui_kit::{Styled, px};
+
+        for (zoom, expected) in [(0.75, 12.0), (1.0, 16.0), (1.5, 24.0), (1.75, 28.0)] {
+            let mut icon = super::scaled_color_icon("ove-icons/ts.svg", zoom);
+            let size = &icon.style().size;
+            assert_eq!(size.width, Some(px(expected).into()));
+            assert_eq!(size.height, Some(px(expected).into()));
         }
     }
 

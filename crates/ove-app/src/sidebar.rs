@@ -11,7 +11,7 @@ use ove_core::{
     format_url_host_and_path, parse_file_line_query,
 };
 
-use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_icon};
+use crate::theme::{OvePalette, file_icon_asset, ove_icon, scaled_color_icon};
 use crate::workbench::{
     FileTreeAction, FilesContextMenuTarget, GitAction, LeftTab, OveWorkbench, RecentHistory,
     SearchMode, VisibleTreeRow,
@@ -345,12 +345,10 @@ fn render_visible_tree_range(
                                     p.dim,
                                 )),
                         )
-                        .child(div().mr(px(6.)).child(ove_color_icon(file_icon_asset(
-                            &root_name,
-                            None,
-                            true,
-                            wb.root_collapsed,
-                        ))))
+                        .child(div().mr(px(6.)).child(scaled_color_icon(
+                            file_icon_asset(&root_name, None, true, wb.root_collapsed),
+                            scale,
+                        )))
                         .child(
                             div()
                                 .flex_1()
@@ -545,12 +543,11 @@ fn render_visible_tree_range(
                                     ))
                                 }),
                         )
-                        // Embedded multi-color 16×16 SVG file/folder icon
                         .child(
                             div()
                                 .mr(px(6.))
                                 .flex_none()
-                                .child(ove_color_icon(icon_asset)),
+                                .child(scaled_color_icon(icon_asset, scale)),
                         )
                         .child(
                             div()
@@ -1030,7 +1027,7 @@ fn render_git_changes(
                                     cb.child(ove_icon(IconName::Check, 9., rgb(0xFFFFFF).into()))
                                 }),
                         )
-                        .child(ove_color_icon(icon_asset))
+                        .child(scaled_color_icon(icon_asset, scale))
                         .child(
                             div()
                                 .flex_1()
@@ -1338,7 +1335,7 @@ fn render_search_panel(
                                     );
                                     this.clear_search_query(window, cx);
                                 }))
-                                .child(ove_color_icon("ove-icons/globe.svg"))
+                                .child(scaled_color_icon("ove-icons/globe.svg", scale))
                                 .child(
                                     div()
                                         .flex_1()
@@ -1396,7 +1393,7 @@ fn render_search_panel(
                                     );
                                     this.clear_search_query(window, cx);
                                 }))
-                                .child(ove_icon(IconName::Search, 13., p.accent2))
+                                .child(ove_icon(IconName::Search, 13. * scale, p.accent2))
                                 .child(
                                     div()
                                         .flex_1()
@@ -1581,7 +1578,7 @@ fn render_fuzzy_matches(
                             this.open_file_at_line(&path, target_line, window, cx);
                             this.clear_search_query(window, cx);
                         }))
-                        .child(ove_color_icon(icon_asset))
+                        .child(scaled_color_icon(icon_asset, scale))
                         .child(render_highlighted_name(
                             &name,
                             basename_char_start,
@@ -1753,7 +1750,7 @@ fn render_recent_list(
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_file_by_rel_path(&pth, window, cx);
                             }))
-                            .child(ove_color_icon(icon_asset))
+                            .child(scaled_color_icon(icon_asset, scale))
                             .child(
                                 div()
                                     .min_w_0()
@@ -1857,16 +1854,15 @@ fn render_recent_list(
                                     }))
                                     .child(if is_search {
                                         div()
-                                            .w(px(16.))
-                                            .h(px(16.))
+                                            .size(scaled(16.))
                                             .flex_none()
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(ove_icon(IconName::Search, 12.5, p.dim))
+                                            .child(ove_icon(IconName::Search, 12.5 * scale, p.dim))
                                             .into_any_element()
                                     } else {
-                                        ove_color_icon("ove-icons/globe.svg").into_any_element()
+                                        scaled_color_icon("ove-icons/globe.svg", scale).into_any_element()
                                     })
                                     .child(
                                         div()
@@ -2162,7 +2158,7 @@ fn render_inline_tree_input(
                 .child(div().w(px(1.)).h_full().bg(p.guide))
         }))
         .child(div().w(px(16.)).flex_none())
-        .child(div().mr(px(6.)).flex_none().child(ove_color_icon(icon_asset)))
+        .child(div().mr(px(6.)).flex_none().child(scaled_color_icon(icon_asset, scale)))
         .child(
             div()
                 .flex_1()
