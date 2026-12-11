@@ -270,14 +270,21 @@ icon_assets!(
     ]
 );
 
+fn custom_svg_bytes(path: &str) -> Option<&'static [u8]> {
+    CUSTOM_SVGS
+        .iter()
+        .find(|(k, _)| *k == path)
+        .map(|(_, bytes)| *bytes)
+}
+
 /// Asset source combining `ove`'s embedded multi-color SVGs, Lucide UI chrome icons,
 /// and GPUI Kit's internal component icons.
 pub struct OveAssets;
 
 impl AssetSource for OveAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = CUSTOM_SVGS.iter().find(|(k, _)| *k == path) {
-            return Ok(Some(Cow::Borrowed(*bytes)));
+        if let Some(bytes) = custom_svg_bytes(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
         }
         if let Some(data) = OveExtraIcons.load(path)? {
             return Ok(Some(data));
@@ -410,9 +417,79 @@ pub fn ove_custom_svg(asset_path: &'static str, size_px: f32, color: Hsla) -> Sv
         .text_color(color)
 }
 
-/// Renders an embedded multi-color 14×14 SVG file, folder, or tab icon.
+/// Logical display size (in GPUI logical pixels) for multi-color file, folder, and tab icons.
+pub const COLOR_ICON_SIZE_PX: f32 = 16.0;
+
+pub(crate) fn color_icon_device_px(logical_px: f32, scale_factor: f32) -> i32 {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    (logical_px * scale).round().clamp(1.0, 512.0) as i32
+}
+
+fn render_color_svg_bytes(
+    svg_renderer: &SvgRenderer,
+    bytes: &[u8],
+    device_px: i32,
+) -> std::result::Result<Arc<RenderImage>, ImageCacheError> {
+    let parsed = svg_renderer.parse_svg(bytes)?;
+    let target = DevicePixels(device_px.max(1));
+    svg_renderer
+        .render_parsed(&parsed, SvgSize::ExactSize(size(target, target)))
+        .map_err(Into::into)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DpiColorSvgSource {
+    asset_path: &'static str,
+    device_px: i32,
+}
+
+#[derive(Clone)]
+enum DpiColorSvgAsset {}
+
+impl Asset for DpiColorSvgAsset {
+    type Source = DpiColorSvgSource;
+    type Output = std::result::Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut App,
+    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        let svg_renderer = cx.svg_renderer();
+        let asset_source = cx.asset_source().clone();
+        async move {
+            let bytes = custom_svg_bytes(source.asset_path)
+                .map(Cow::Borrowed)
+                .or_else(|| asset_source.load(source.asset_path).ok().flatten())
+                .ok_or_else(|| {
+                    ImageCacheError::Asset(
+                        format!("Embedded resource not found: {}", source.asset_path).into(),
+                    )
+                })?;
+            render_color_svg_bytes(&svg_renderer, &bytes, source.device_px)
+        }
+    }
+}
+
+/// Renders an embedded multi-color 16×16 SVG file, folder, or tab icon,
+/// rasterized directly at the active window's DPI scale factor for crisp 1:1 display.
 pub fn ove_color_icon(asset_path: &'static str) -> Img {
-    img(asset_path).flex_none().w(px(14.)).h(px(14.))
+    img(move |window: &mut Window, cx: &mut App| {
+        let device_px = color_icon_device_px(COLOR_ICON_SIZE_PX, window.scale_factor());
+        window.use_asset::<AssetLogger<DpiColorSvgAsset>>(
+            &DpiColorSvgSource {
+                asset_path,
+                device_px,
+            },
+            cx,
+        )
+    })
+    .flex_none()
+    .w(px(COLOR_ICON_SIZE_PX))
+    .h(px(COLOR_ICON_SIZE_PX))
 }
 
 /// Maps a file or folder name to its embedded SVG icon asset path.
@@ -679,11 +756,13 @@ pub fn apply_ove_theme(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::sync::Arc;
 
-    use gpui_kit::AssetSource;
+    use gpui_kit::{AssetSource, DevicePixels, SvgRenderer, size};
 
     use super::{
-        CUSTOM_SVGS, EB_GARAMOND_OTF, OveAssets, build_ove_highlight_theme, file_icon_asset,
+        COLOR_ICON_SIZE_PX, CUSTOM_SVGS, EB_GARAMOND_OTF, OveAssets, build_ove_highlight_theme,
+        color_icon_device_px, custom_svg_bytes, file_icon_asset, render_color_svg_bytes,
     };
 
     #[::core::prelude::v1::test]
@@ -787,6 +866,61 @@ mod tests {
             assert!(
                 CUSTOM_SVGS.iter().any(|(k, _)| *k == actual),
                 "missing embedded SVG for {actual}"
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn color_icon_rasterizes_at_exact_16px_dpi_dimensions() {
+        assert_eq!(COLOR_ICON_SIZE_PX, 16.0);
+
+        for (scale, expected) in [
+            (1.0_f32, 16),
+            (1.25, 20),
+            (1.5, 24),
+            (1.75, 28),
+            (2.0, 32),
+            (2.5, 40),
+            (3.0, 48),
+            (0.0, 16),
+            (-1.0, 16),
+            (f32::NAN, 16),
+            (f32::INFINITY, 16),
+        ] {
+            assert_eq!(
+                color_icon_device_px(COLOR_ICON_SIZE_PX, scale),
+                expected,
+                "wrong device px for scale {scale}"
+            );
+        }
+
+        let renderer = SvgRenderer::new(Arc::new(OveAssets));
+        for asset_path in ["ove-icons/rs.svg", "ove-icons/docker.svg", "ove-icons/cpp.svg"] {
+            let bytes = custom_svg_bytes(asset_path).expect("embedded icon bytes");
+            for (scale, expected) in [(1.0_f32, 16), (1.25, 20), (1.5, 24), (2.0, 32)] {
+                let device_px = color_icon_device_px(COLOR_ICON_SIZE_PX, scale);
+                let image = render_color_svg_bytes(&renderer, bytes, device_px)
+                    .expect("embedded SVG must rasterize");
+                assert_eq!(
+                    image.size(0),
+                    size(DevicePixels(expected), DevicePixels(expected)),
+                    "wrong raster size for {asset_path} at {scale}x"
+                );
+                let pixels = image.as_bytes(0).expect("rasterized frame bytes");
+                assert!(
+                    pixels.chunks_exact(4).any(|bgra| bgra[3] > 0),
+                    "rasterized {asset_path} at {scale}x must contain visible pixels"
+                );
+            }
+        }
+
+        for &(asset_path, bytes) in CUSTOM_SVGS {
+            let image = render_color_svg_bytes(&renderer, bytes, 24)
+                .unwrap_or_else(|err| panic!("failed to rasterize {asset_path}: {err}"));
+            assert_eq!(
+                image.size(0),
+                size(DevicePixels(24), DevicePixels(24)),
+                "unexpected 150% DPI raster size for {asset_path}"
             );
         }
     }

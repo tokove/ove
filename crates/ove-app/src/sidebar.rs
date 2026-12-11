@@ -545,7 +545,7 @@ fn render_visible_tree_range(
                                     ))
                                 }),
                         )
-                        // Embedded multi-color 14×14 SVG file/folder icon
+                        // Embedded multi-color 16×16 SVG file/folder icon
                         .child(
                             div()
                                 .mr(px(6.))
@@ -1857,8 +1857,8 @@ fn render_recent_list(
                                     }))
                                     .child(if is_search {
                                         div()
-                                            .w(px(14.))
-                                            .h(scaled(14.))
+                                            .w(px(16.))
+                                            .h(px(16.))
                                             .flex_none()
                                             .flex()
                                             .items_center()
