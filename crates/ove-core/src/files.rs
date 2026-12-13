@@ -654,16 +654,18 @@ pub fn rename_in_workspace(root: &Path, old_rel: &str, new_rel: &str) -> anyhow:
     Ok(new_norm)
 }
 
+/// Recycle the selected entry. Unsupported volumes must leave it in place.
 pub fn delete_in_workspace(root: &Path, rel: &str) -> anyhow::Result<String> {
     let (norm, full) = resolve_workspace_rel_path(root, rel)?;
-    if !full.exists() {
-        bail!("not found: {norm}");
+    if norm != rel.replace('\\', "/") {
+        bail!("the selected path changed during normalization: {rel}");
     }
-    if full.is_dir() {
-        fs::remove_dir_all(&full).with_context(|| format!("failed to delete folder {norm}"))?;
-    } else {
-        fs::remove_file(&full).with_context(|| format!("failed to delete file {norm}"))?;
+    // Resolve the parent only: deleting a symlink must recycle the link itself.
+    let parent = full.parent().context("missing parent directory")?.canonicalize()?;
+    if !parent.starts_with(root.canonicalize()?) {
+        bail!("path must stay inside workspace: {rel}");
     }
+    trash::delete(&full).with_context(|| format!("could not move {norm} to the trash"))?;
     Ok(norm)
 }
 
@@ -913,10 +915,38 @@ mod tests {
         assert!(!dir.join("notes/todo.md").exists());
         assert!(dir.join("notes/done.md").is_file());
 
-        delete_in_workspace(&dir, "notes").unwrap();
-        assert!(!dir.join("notes").exists());
-
+        assert!(delete_in_workspace(&dir, "../notes").is_err());
+        assert!(delete_in_workspace(&dir, ".git/config").is_err());
+        assert!(delete_in_workspace(&dir, " notes").is_err());
+        assert!(dir.join("notes/done.md").is_file());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn delete_recycles_files_and_folders() {
+        // Give the child its own trash without mutating the parallel test process's environment.
+        if std::env::var_os("OVE_TEST_TRASH_CHILD").is_none() {
+            let dir = make_temp_dir("trash");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "files::tests::delete_recycles_files_and_folders"])
+                .env("OVE_TEST_TRASH_CHILD", "1")
+                .env("XDG_DATA_HOME", &dir)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            assert_eq!(fs::read(dir.join("Trash/files/a.rs")).unwrap(), b"file");
+            assert_eq!(fs::read(dir.join("Trash/files/notes/b.rs")).unwrap(), b"folder");
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let root = make_temp_dir("recycle");
+        fs::create_dir(root.join("notes")).unwrap();
+        fs::write(root.join("a.rs"), b"file").unwrap();
+        fs::write(root.join("notes/b.rs"), b"folder").unwrap();
+        delete_in_workspace(&root, "a.rs").unwrap();
+        delete_in_workspace(&root, "notes").unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

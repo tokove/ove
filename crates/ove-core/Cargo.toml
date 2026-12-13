@@ -12,6 +12,7 @@ notify = "8"
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
+trash = { version = "5.4.1", default-features = false, features = ["coinit_apartmentthreaded", "freedesktop"] }
 url.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]

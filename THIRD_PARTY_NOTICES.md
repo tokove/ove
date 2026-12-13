@@ -42,6 +42,7 @@ The complete, pinned dependency graph is recorded in [`Cargo.lock`](Cargo.lock).
 | `alacritty_terminal` | `0.26.0` | Apache-2.0 | <https://github.com/alacritty/alacritty> |
 | `lb-wry` (Wry) | `0.53.3` | Apache-2.0 OR MIT | <https://github.com/tauri-apps/wry> |
 | `webview2-com` / `webview2-com-sys` | `0.38.2` | MIT | <https://github.com/wravery/webview2-rs> |
+| `trash` | `5.4.1` | [MIT](licenses/LICENSE-TRASH.txt) | <https://github.com/ArturKovacs/trash> |
 | `similar` | `3.2.1` | Apache-2.0 | <https://github.com/mitsuhiko/similar> |
 | `ignore` | `0.4.35` | Unlicense OR MIT | <https://github.com/BurntSushi/ripgrep> |
 | `parking_lot` / `serde` / `anyhow` / `url` / `dirs` | Locked in `Cargo.lock` | MIT OR Apache-2.0 | crates.io |
