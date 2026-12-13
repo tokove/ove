@@ -236,11 +236,12 @@ fn render_files_panel(
                 .overflow_hidden()
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         this.open_files_context_menu(
                             FilesContextMenuTarget::Root,
                             event.position,
+                            window,
                             cx,
                         );
                     }),
@@ -320,11 +321,12 @@ fn render_visible_tree_range(
                         }))
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.open_files_context_menu(
                                     FilesContextMenuTarget::Root,
                                     event.position,
+                                    window,
                                     cx,
                                 );
                             }),
@@ -502,14 +504,14 @@ fn render_visible_tree_range(
                         }))
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 let target = if is_dir {
                                     FilesContextMenuTarget::Dir(rel_right.clone())
                                 } else {
                                     FilesContextMenuTarget::File(rel_right.clone())
                                 };
-                                this.open_files_context_menu(target, event.position, cx);
+                                this.open_files_context_menu(target, event.position, window, cx);
                             }),
                         )
                         // Vertical 14px indent guides
@@ -2139,8 +2141,9 @@ fn render_inline_tree_input(
         .pr(px(8.))
         .flex()
         .items_center()
-        .capture_action(cx.listener(|this, _: &InputEscape, _, cx| {
+        .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
             this.cancel_file_tree_action(cx);
+            this.focus_files(window, cx);
             cx.stop_propagation();
         }))
         .on_mouse_up(

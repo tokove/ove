@@ -153,6 +153,7 @@ impl SearchMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FocusZone {
+    Files,
     Search,
     Editor,
     WebView,
@@ -164,6 +165,7 @@ pub enum FocusZone {
 impl FocusZone {
     pub fn label(&self) -> String {
         match self {
+            Self::Files => "Files".to_string(),
             Self::Search => "Search".to_string(),
             Self::Editor => "Editor".to_string(),
             Self::WebView => "WebView".to_string(),
@@ -3763,6 +3765,7 @@ impl OveWorkbench {
         &mut self,
         target: FilesContextMenuTarget,
         pos: Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.dismiss_blank_create_action_if_empty(cx);
@@ -3777,8 +3780,15 @@ impl OveWorkbench {
             host.release_native_focus(cx);
             host.take_native_focus();
         }
+        // The previous inline editor may already have left the focus tree.
+        self.focus_files(window, cx);
         self.files_context_menu = Some((target, pos));
         cx.notify();
+    }
+
+    pub(crate) fn focus_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_focus_zone(FocusZone::Files);
+        window.focus(&self.root_focus, cx);
     }
 
     pub fn dismiss_files_context_menu(&mut self, cx: &mut Context<Self>) {
@@ -5235,6 +5245,7 @@ impl OveWorkbench {
             }
             if self.file_action.is_some() {
                 self.cancel_file_tree_action(cx);
+                self.focus_files(window, cx);
                 cx.stop_propagation();
                 return;
             }
