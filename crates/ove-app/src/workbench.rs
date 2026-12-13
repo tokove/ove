@@ -468,7 +468,6 @@ pub enum FileTreeAction {
     NewFile { parent_dir: Option<String> },
     NewFolder { parent_dir: Option<String> },
     Rename { target: String },
-    ConfirmDelete { target: String },
 }
 
 /// Flattened, cacheable row descriptor for the virtualized `Files` tree.
@@ -3803,14 +3802,7 @@ impl OveWorkbench {
         let weak = cx.entity().downgrade();
         window.defer(cx, move |window, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if matches!(
-                    this.file_action,
-                    Some(
-                        FileTreeAction::NewFile { .. }
-                            | FileTreeAction::NewFolder { .. }
-                            | FileTreeAction::Rename { .. }
-                    )
-                ) {
+                if this.file_action.is_some() {
                     this.file_action_input.update(cx, |s, cx| s.focus(window, cx));
                 }
             });
@@ -3892,16 +3884,88 @@ impl OveWorkbench {
         cx.notify();
     }
 
-    pub fn begin_delete_target(&mut self, target: String, cx: &mut Context<Self>) {
+    pub fn begin_delete_target(
+        &mut self,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.files_context_menu = None;
-        self.file_action_error = None;
         self.selected_tree_path = Some(target.clone());
-        self.file_action = Some(FileTreeAction::ConfirmDelete { target });
-        self.rebuild_visible_tree_rows();
-        cx.notify();
+        self.cancel_file_tree_action(cx);
+        self.focus_files(window, cx);
+
+        let dirty = self.dirty_tabs_for_delete_target(&target).into_iter().next();
+        let generation = self.workspace_generation;
+        let version = dirty.as_ref().and_then(|(id, _)| self.tab_edit_versions.get(id).copied());
+        let receiver = if let Some((_, path)) = &dirty {
+            window.prompt(
+                PromptLevel::Warning,
+                &format!("“{path}” has unsaved changes."),
+                Some("Save or discard these changes before deleting the item."),
+                &[
+                    PromptButton::ok("Review"),
+                    PromptButton::new("Save"),
+                    PromptButton::new("Discard"),
+                    PromptButton::cancel("Cancel"),
+                ],
+                cx,
+            )
+        } else {
+            window.prompt(
+                PromptLevel::Warning,
+                &format!("Move “{target}” to the Recycle Bin?"),
+                None,
+                &[
+                    PromptButton::ok("Move to Recycle Bin"),
+                    PromptButton::cancel("Cancel"),
+                ],
+                cx,
+            )
+        };
+        let weak = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let Ok(choice) = receiver.await else { return };
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.workspace_generation != generation {
+                            return;
+                        }
+                        let Some((id, path)) = dirty else {
+                            if choice == 0 {
+                                this.confirm_delete_entry(&target, window, cx);
+                            }
+                            return;
+                        };
+                        match choice {
+                            0 => return this.activate_tab(id, window, cx),
+                            1 | 2 => {}
+                            _ => return,
+                        }
+                        // Autosave or an external change may have resolved the prompt.
+                        if this.dirty_tabs_for_delete_target(&target).contains(&(id, path))
+                            && this.tab_edit_versions.get(&id).copied() == version
+                        {
+                            if choice == 1 {
+                                this.save_code_tab(id, window, cx);
+                            } else {
+                                this.reload_code_tab_from_disk(id, window, cx);
+                            }
+                            if this.tab_has_unsaved_changes(id) {
+                                this.activate_tab(id, window, cx);
+                                return;
+                            }
+                        }
+                        // Resolving a dirty buffer never confirms deletion.
+                        this.begin_delete_target(target, window, cx);
+                    });
+                });
+            })
+            .detach();
     }
 
-    pub fn dirty_tabs_for_delete_target(&self, target: &str) -> Vec<(TabId, String)> {
+    fn dirty_tabs_for_delete_target(&self, target: &str) -> Vec<(TabId, String)> {
         let mut hits = collect_dirty_tabs_under_target(self.tabs.tabs(), target);
         let norm = target.trim().trim_matches('/');
         if !norm.is_empty() {
@@ -4074,27 +4138,16 @@ impl OveWorkbench {
                     }
                 }
             }
-            FileTreeAction::ConfirmDelete { .. } => {
-                self.confirm_delete_entry(window, cx);
-                return;
-            }
         }
         cx.notify();
     }
 
-    pub fn confirm_delete_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(FileTreeAction::ConfirmDelete { target }) = self.file_action.clone() else {
-            return;
-        };
-        // Hard guard: never delete a file or folder while affected unsaved buffers remain.
-        if !self.dirty_tabs_for_delete_target(&target).is_empty() {
-            cx.notify();
+    fn confirm_delete_entry(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dirty_tabs_for_delete_target(target).is_empty() {
+            self.begin_delete_target(target.to_owned(), window, cx);
             return;
         }
-        self.file_action = None;
-        self.file_action_error = None;
-        self.rebuild_visible_tree_rows();
-        match delete_in_workspace(&self.workspace_root, &target) {
+        match delete_in_workspace(&self.workspace_root, target) {
             Ok(rel) => {
                 if self.selected_tree_path.as_deref() == Some(rel.as_str()) {
                     self.selected_tree_path = None;
@@ -4123,10 +4176,10 @@ impl OveWorkbench {
                 }
                 self.spawn_background_index();
                 self.trigger_git_refresh(cx);
-                self.set_status_notice(format!("Deleted {rel}"));
+                self.set_status_notice(format!("Moved {rel} to the Recycle Bin"));
             }
             Err(err) => {
-                self.set_status_notice(format!("Delete failed: {err}"));
+                self.set_status_notice(format!("Delete failed: {err:#}"));
             }
         }
         cx.notify();

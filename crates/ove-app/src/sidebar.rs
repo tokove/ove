@@ -189,10 +189,6 @@ fn render_files_panel(
     p: OvePalette,
     cx: &mut Context<OveWorkbench>,
 ) -> impl IntoElement {
-    let confirm_delete_target = match &wb.file_action {
-        Some(FileTreeAction::ConfirmDelete { target }) => Some(target.clone()),
-        _ => None,
-    };
     let row_count = wb.visible_tree_rows.len();
 
     div()
@@ -220,10 +216,6 @@ fn render_files_panel(
             .when_some(wb.git_action_error.clone(), |col, error| {
                 col.child(git_action_error(error, wb.sidebar_scale(), p))
             })
-        })
-        // Delete confirmation card pinned cleanly above the virtualized tree
-        .when_some(confirm_delete_target, |col, target| {
-            col.child(render_delete_confirm_card(wb, &target, p, cx))
         })
         // Virtualized file tree: only renders rows inside the visible viewport + small overscan
         .child(
@@ -2061,8 +2053,8 @@ pub(crate) fn render_files_context_menu(
                 )
                 .child(
                     ctx_menu_row("ctx-dir-delete", IconName::X, "Delete", p.red, p).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.begin_delete_target(dir_del.clone(), cx);
+                        cx.listener(move |this, _, window, cx| {
+                            this.begin_delete_target(dir_del.clone(), window, cx);
                         }),
                     ),
                 );
@@ -2079,8 +2071,8 @@ pub(crate) fn render_files_context_menu(
                 )
                 .child(
                     ctx_menu_row("ctx-file-delete", IconName::X, "Delete", p.red, p).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.begin_delete_target(file_del.clone(), cx);
+                        cx.listener(move |this, _, window, cx| {
+                            this.begin_delete_target(file_del.clone(), window, cx);
                         }),
                     ),
                 );
@@ -2192,174 +2184,6 @@ fn render_inline_tree_input(
                         .py_0()
                         .line_height(relative(1.2))
                         .text_size(scaled(12.5)),
-                ),
-        )
-}
-
-fn render_delete_confirm_card(
-    wb: &OveWorkbench,
-    target: &str,
-    p: OvePalette,
-    cx: &mut Context<OveWorkbench>,
-) -> impl IntoElement {
-    let scale = wb.sidebar_scale();
-    let scaled = |value| px(value * scale);
-    let dirty_tabs = wb.dirty_tabs_for_delete_target(target);
-    let has_dirty = !dirty_tabs.is_empty();
-    let target_label = target.to_string();
-
-    div()
-        .id("file-delete-confirm-card")
-        .mx(px(8.))
-        .my(px(5.))
-        .px(px(8.))
-        .py(scaled(7.))
-        .rounded(px(6.))
-        .bg(rgb(0xF8EFE0))
-        .border_1()
-        .border_color(if has_dirty { p.amber } else { p.red })
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_size(scaled(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text)
-                .whitespace_normal()
-                .child(format!("Delete {target_label}?")),
-        )
-        .when(has_dirty, |card| {
-            card.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(scaled(11.))
-                            .text_color(p.red)
-                            .whitespace_normal()
-                            .child("The following files have unsaved changes. Save or discard them before deleting:"),
-                    )
-                    .children(dirty_tabs.into_iter().map(|(tab_id, rel)| {
-                        div()
-                            .px(px(6.))
-                            .py(scaled(3.))
-                            .rounded(px(4.))
-                            .bg(p.bg)
-                            .border_1()
-                            .border_color(p.border)
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .id(("del-dirty-open", tab_id))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .cursor_pointer()
-                                    .text_size(scaled(11.))
-                                    .text_color(p.text)
-                                    .truncate()
-                                    .hover(|s| s.text_color(p.accent2))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.activate_tab(tab_id, window, cx);
-                                    }))
-                                    .child(rel),
-                            )
-                            .child(
-                                div()
-                                    .id(("del-dirty-save", tab_id))
-                                    .flex_none()
-                                    .px(px(5.))
-                                    .py(scaled(1.))
-                                    .rounded(px(3.))
-                                    .cursor_pointer()
-                                    .bg(p.accent_soft)
-                                    .text_size(scaled(10.5))
-                                    .text_color(p.accent2)
-                                    .hover(|s| s.bg(p.hover))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.save_code_tab(tab_id, window, cx);
-                                    }))
-                                    .child("Save"),
-                            )
-                            .child(
-                                div()
-                                    .id(("del-dirty-discard", tab_id))
-                                    .flex_none()
-                                    .px(px(5.))
-                                    .py(scaled(1.))
-                                    .rounded(px(3.))
-                                    .cursor_pointer()
-                                    .bg(p.hover)
-                                    .text_size(scaled(10.5))
-                                    .text_color(p.muted)
-                                    .hover(|s| s.text_color(p.text))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.reload_code_tab_from_disk(tab_id, window, cx);
-                                    }))
-                                    .child("Discard"),
-                            )
-                    })),
-            )
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(if has_dirty {
-                    div()
-                        .id("file-del-confirm-disabled")
-                        .px(px(8.))
-                        .py(scaled(2.))
-                        .rounded(px(4.))
-                        .cursor_default()
-                        .bg(p.hover)
-                        .border_1()
-                        .border_color(p.border)
-                        .text_size(scaled(11.5))
-                        .text_color(p.dim)
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Resolve the unsaved buffers above first").build(window, cx)
-                        })
-                        .child("Delete")
-                        .into_any_element()
-                } else {
-                    div()
-                        .id("file-del-confirm")
-                        .px(px(8.))
-                        .py(scaled(2.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .bg(p.red)
-                        .text_size(scaled(11.5))
-                        .text_color(rgb(0xFFFFFF))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.confirm_delete_entry(window, cx);
-                        }))
-                        .child("Delete")
-                        .into_any_element()
-                })
-                .child(
-                    div()
-                        .id("file-del-cancel")
-                        .px(px(8.))
-                        .py(scaled(2.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .bg(p.bg)
-                        .border_1()
-                        .border_color(p.border2)
-                        .text_size(scaled(11.5))
-                        .text_color(p.muted)
-                        .hover(|s| s.bg(p.hover))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_file_tree_action(cx);
-                        }))
-                        .child("Cancel"),
                 ),
         )
 }
