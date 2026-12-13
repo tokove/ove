@@ -2053,7 +2053,7 @@ pub(crate) fn render_files_context_menu(
                 .child(
                     ctx_menu_row("ctx-dir-rename", IconName::Pencil, "Rename", p.text, p).on_click(
                         cx.listener(move |this, _, window, cx| {
-                            this.begin_rename_target(dir_ren.clone(), window, cx);
+                            this.begin_rename_target(dir_ren.clone(), true, window, cx);
                         }),
                     ),
                 )
@@ -2072,7 +2072,7 @@ pub(crate) fn render_files_context_menu(
                 .child(
                     ctx_menu_row("ctx-file-rename", IconName::Pencil, "Rename", p.text, p)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.begin_rename_target(file_ren.clone(), window, cx);
+                            this.begin_rename_target(file_ren.clone(), false, window, cx);
                         })),
                 )
                 .child(
@@ -2123,11 +2123,13 @@ fn render_inline_tree_input(
 ) -> impl IntoElement {
     let scale = wb.sidebar_scale();
     let scaled = |value| px(value * scale);
-    let icon_asset = if is_dir {
-        "ove-icons/folder.svg"
-    } else {
-        "ove-icons/file.svg"
+    let value = wb.file_action_input.read(cx).value();
+    let name = value.trim().rsplit(['/', '\\']).next().unwrap_or_default();
+    let collapsed = match &wb.file_action {
+        Some(FileTreeAction::Rename { target }) => wb.collapsed_dirs.contains(target),
+        _ => true,
     };
+    let icon_asset = file_icon_asset(name, None, is_dir, collapsed);
 
     div()
         .id("tree-inline-input-wrap")

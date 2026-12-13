@@ -1623,8 +1623,9 @@ impl OveWorkbench {
                 InputEvent::Change => {
                     if this.file_action_error.take().is_some() {
                         this.rebuild_visible_tree_rows();
-                        cx.notify();
                     }
+                    // The inline icon follows the name, including changes to the extension.
+                    cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
                     this.submit_file_tree_action(window, cx);
@@ -3859,6 +3860,7 @@ impl OveWorkbench {
     pub fn begin_rename_target(
         &mut self,
         target: String,
+        is_dir: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3872,7 +3874,9 @@ impl OveWorkbench {
         self.rebuild_visible_tree_rows();
         self.scroll_inline_tree_input_into_view();
         self.file_action_input.update(cx, |s, cx| {
+            let selection = rename_selection(&current_name, is_dir);
             s.set_value(current_name, window, cx);
+            s.set_selected_range(selection, cx);
         });
         self.focus_file_action_input(window, cx);
         cx.notify();
@@ -5974,6 +5978,11 @@ pub(crate) fn join_create_path(parent_dir: Option<&str>, name: &str) -> Result<S
     }
 }
 
+fn rename_selection(name: &str, is_dir: bool) -> std::ops::Range<usize> {
+    let end = name.rfind('.').filter(|&dot| !is_dir && dot > 0).unwrap_or(name.len());
+    0..end
+}
+
 pub(crate) fn resolve_rename_path(target: &str, new_name: &str) -> Result<String, &'static str> {
     let trimmed = new_name.trim();
     if trimmed.is_empty() {
@@ -6294,6 +6303,20 @@ mod web_focus_tests {
         // Workspace switch rejects stale completions from previous generation.
         assert_eq!(sched.schedule(10, make_job("c.rs")), Some(6));
         assert_eq!(sched.complete(10, 6, 2, 3), (false, None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn rename_selects_the_stem_except_for_folders_and_dotfiles() {
+        for (name, is_dir, expected) in [
+            ("main.rs", false, "main"),
+            ("归档.tar.gz", false, "归档.tar"),
+            (".gitignore", false, ".gitignore"),
+            (".env.local", false, ".env"),
+            ("LICENSE", false, "LICENSE"),
+            ("src.v2", true, "src.v2"),
+        ] {
+            assert_eq!(&name[super::rename_selection(name, is_dir)], expected);
+        }
     }
 
     #[::core::prelude::v1::test]
