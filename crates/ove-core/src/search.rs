@@ -93,14 +93,14 @@ pub fn classify_search_input(input: &str) -> SearchIntent {
     let lower = trimmed.to_ascii_lowercase();
 
     // 1. Explicit HTTP(S) scheme.
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        if let Ok(parsed) = Url::parse(trimmed) {
-            return SearchIntent::OpenUrl {
-                raw: trimmed.to_string(),
-                display_host: format_display_host(&parsed),
-                normalized: parsed.to_string(),
-            };
-        }
+    if (lower.starts_with("http://") || lower.starts_with("https://"))
+        && let Ok(parsed) = Url::parse(trimmed)
+    {
+        return SearchIntent::OpenUrl {
+            raw: trimmed.to_string(),
+            display_host: format_display_host(&parsed),
+            normalized: parsed.to_string(),
+        };
     }
 
     // 2. localhost / loopback IP (e.g., localhost:3000, 127.0.0.1:5173/demo, [::1]:8080).

@@ -2230,7 +2230,7 @@ pub(crate) fn middle_elide_with_indices(
     }
 
     let budget = max_chars - 1;
-    let tail_len = ((budget + 1) / 2).max(5).min(budget.saturating_sub(2));
+    let tail_len = budget.div_ceil(2).max(5).min(budget.saturating_sub(2));
     let head_len = budget - tail_len;
 
     let mut out = String::with_capacity(name.len());

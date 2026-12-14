@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1244,7 +1244,7 @@ fn cell_to_hsla(c: TerminalCellColor, dim: bool) -> Hsla {
     color
 }
 
-fn compact_cwd(path: &PathBuf) -> String {
+fn compact_cwd(path: &Path) -> String {
     if let Some(home) = dirs::home_dir()
         && let Ok(rel) = path.strip_prefix(&home)
     {
@@ -1265,6 +1265,8 @@ pub(crate) fn compute_split_first_px(avail: f32, ratio: f32, min_pane: f32) -> f
     (avail * r).clamp(min_pane, max_first)
 }
 
+pub(crate) type SplitRatioCallback = Arc<dyn Fn(&[bool], f32, &mut App)>;
+
 /// Recursively renders the terminal split tree using GPUI Kit's `h_resizable` / `v_resizable`
 /// with crisp 1px dividers, applying and persisting each split node's ratio.
 #[allow(clippy::too_many_arguments)]
@@ -1276,7 +1278,7 @@ pub fn render_terminal_split_tree(
     avail_w: f32,
     avail_h: f32,
     workspace_gen: u64,
-    on_ratio_change: Arc<dyn Fn(&[bool], f32, &mut App)>,
+    on_ratio_change: SplitRatioCallback,
 ) -> AnyElement {
     match node {
         TerminalLayoutNode::Leaf { pane_id } => {

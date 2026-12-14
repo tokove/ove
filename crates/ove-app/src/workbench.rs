@@ -31,7 +31,9 @@ use parking_lot::Mutex;
 
 use crate::center_stage::render_center_stage;
 use crate::sidebar::{files_context_menu_bounds, render_files_context_menu, render_left_sidebar};
-use crate::terminal_dock::{TerminalPaneEvent, TerminalPaneView, render_terminal_split_tree};
+use crate::terminal_dock::{
+    SplitRatioCallback, TerminalPaneEvent, TerminalPaneView, render_terminal_split_tree,
+};
 use crate::theme::{OvePalette, file_icon_asset, ove_color_icon, ove_custom_svg, ove_icon};
 
 pub(crate) enum GitAction {
@@ -852,6 +854,9 @@ pub(crate) struct BgDiskSyncItem {
     pub eol: LineEnding,
 }
 
+// Workspace generation, read epoch, and (relative path, absolute path) targets.
+type DiskSyncBatch = (u64, u64, Vec<(String, PathBuf)>);
+
 /// Single-flight coordinator for off-UI-thread disk reads of externally modified open files.
 ///
 /// Tracks per-path invalidation epochs using exact `CodeTab::relative_path` keys so
@@ -878,7 +883,7 @@ impl BgDiskSyncState {
         &mut self,
         workspace_gen: u64,
         targets: Vec<(String, PathBuf)>,
-    ) -> Option<(u64, u64, Vec<(String, PathBuf)>)> {
+    ) -> Option<DiskSyncBatch> {
         if targets.is_empty() {
             return None;
         }
@@ -916,7 +921,7 @@ impl BgDiskSyncState {
         run_gen: u64,
         batch_epoch: u64,
         items: Vec<BgDiskSyncItem>,
-    ) -> Option<(u64, u64, Vec<(String, PathBuf)>)> {
+    ) -> Option<DiskSyncBatch> {
         if run_gen == self.active_gen {
             for item in items {
                 if self
@@ -1404,20 +1409,19 @@ struct BgFormatResult {
     outcome: FormatOutcome,
 }
 
-pub(crate) fn should_apply_bg_format_result(
-    result_workspace_gen: u64,
-    current_workspace_gen: u64,
-    result_edit_version: u64,
-    current_edit_version: u64,
-    result_format_seq: u64,
-    latest_format_seq: Option<u64>,
-    result_target_path: &std::path::Path,
-    current_target_path: &std::path::Path,
-) -> bool {
-    result_workspace_gen == current_workspace_gen
-        && result_edit_version == current_edit_version
-        && latest_format_seq == Some(result_format_seq)
-        && result_target_path == current_target_path
+impl BgFormatResult {
+    fn is_current(
+        &self,
+        workspace_gen: u64,
+        edit_version: u64,
+        latest_format_seq: Option<u64>,
+        target_path: &std::path::Path,
+    ) -> bool {
+        self.workspace_gen == workspace_gen
+            && self.edit_version == edit_version
+            && Some(self.format_seq) == latest_format_seq
+            && self.target_path == target_path
+    }
 }
 
 pub(crate) fn clamp_cursor_position(pos: Position, text: &str) -> Position {
@@ -2127,12 +2131,11 @@ impl OveWorkbench {
                         .map(|t| &t.kind)
                     {
                         Some(TabKind::Code(code)) if code.eol == LineEnding::Crlf => "\r\n",
-                        Some(TabKind::Code(code)) if code.eol == LineEnding::Mixed => {
-                            if line_text.ends_with("\r\n") || line_text.ends_with('\r') {
-                                "\r\n"
-                            } else {
-                                "\n"
-                            }
+                        Some(TabKind::Code(code))
+                            if code.eol == LineEnding::Mixed
+                                && (line_text.ends_with("\r\n") || line_text.ends_with('\r')) =>
+                        {
+                            "\r\n"
                         }
                         _ => "\n",
                     };
@@ -2346,25 +2349,24 @@ impl OveWorkbench {
         }
 
         let edit_version = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
-        if let Some(cached) =
-            self.auto_save_scheduler
-                .take_valid_pending_formatted(tab_id, edit_version, &path)
+        if let Some(cached) = self
+            .auto_save_scheduler
+            .take_valid_pending_formatted(tab_id, edit_version, &path)
+            .filter(|cached| cached.skipped_formatter.is_none())
         {
-            if cached.skipped_formatter.is_none() {
-                self.latest_format_seq.remove(&tab_id);
-                let res = self.commit_formatted_save(
-                    tab_id,
-                    cached,
-                    false,
-                    SaveOrigin::ManualDirect,
-                    window,
-                    cx,
-                );
-                if !self.apply_post_save_close_action(tab_id, res, window, cx) {
-                    cx.notify();
-                }
-                return;
+            self.latest_format_seq.remove(&tab_id);
+            let res = self.commit_formatted_save(
+                tab_id,
+                cached,
+                false,
+                SaveOrigin::ManualDirect,
+                window,
+                cx,
+            );
+            if !self.apply_post_save_close_action(tab_id, res, window, cx) {
+                cx.notify();
             }
+            return;
         }
 
         if !language_has_formatter_candidates(&language) {
@@ -2478,14 +2480,10 @@ impl OveWorkbench {
         let Some(current_path) = self.code_tab_path(result.tab_id) else {
             return (false, false);
         };
-        if !should_apply_bg_format_result(
-            result.workspace_gen,
+        if !result.is_current(
             self.workspace_generation,
-            result.edit_version,
             current_edit_ver,
-            result.format_seq,
             self.latest_format_seq.get(&result.tab_id).copied(),
-            &result.target_path,
             &current_path,
         ) {
             return (false, false);
@@ -4900,11 +4898,8 @@ impl OveWorkbench {
         let dirty_web_tabs: Vec<(TabId, Entity<WebSurfaceHost>)> = self
             .web_hosts
             .iter()
-            .filter_map(|(&tab_id, host)| {
-                host.read(cx)
-                    .take_nav_dirty()
-                    .then(|| (tab_id, host.clone()))
-            })
+            .filter(|(_, host)| host.read(cx).take_nav_dirty())
+            .map(|(&tab_id, host)| (tab_id, host.clone()))
             .collect();
 
         let mut pending_new_tabs: Vec<String> = Vec::new();
@@ -5208,7 +5203,7 @@ impl OveWorkbench {
                 self.trigger_git_refresh(cx);
                 any_dirty = true;
             }
-        } else if tick_count % 625 == 0 {
+        } else if tick_count.is_multiple_of(625) {
             // Low-frequency 10s fallback in case OS watcher misses an event or failed to start.
             self.trigger_git_refresh(cx);
             self.spawn_external_disk_sync(None);
@@ -5705,12 +5700,11 @@ impl OveWorkbench {
                 .max(200.0);
         let term_rev = self.terminal_layout_rev;
         let weak_wb = cx.entity().downgrade();
-        let on_ratio_change: Arc<dyn Fn(&[bool], f32, &mut App)> =
-            Arc::new(move |path, ratio, cx| {
-                let _ = weak_wb.update(cx, |this, _| {
-                    this.update_terminal_split_ratio(path, ratio);
-                });
+        let on_ratio_change: SplitRatioCallback = Arc::new(move |path, ratio, cx| {
+            let _ = weak_wb.update(cx, |this, _| {
+                this.update_terminal_split_ratio(path, ratio);
             });
+        });
 
         div()
             .id("ove-right-terminal-col")
@@ -7673,34 +7667,33 @@ mod web_focus_tests {
         assert!(sched.take_due(3_000).is_empty());
 
         // Format result guard accepts matching workspace/edit/seq/path and rejects stale ones.
-        assert!(super::should_apply_bg_format_result(
-            1,
-            1,
-            5,
-            5,
-            10,
-            Some(10),
-            &path_a,
-            &path_a
-        ));
+        let result = super::BgFormatResult {
+            tab_id: 6,
+            workspace_gen: 1,
+            edit_version: 5,
+            format_seq: 10,
+            target_path: path_a.clone(),
+            outcome: super::FormatOutcome::Unavailable,
+        };
+        assert!(result.is_current(1, 5, Some(10), &path_a));
         assert!(
-            !super::should_apply_bg_format_result(1, 2, 5, 5, 10, Some(10), &path_a, &path_a),
+            !result.is_current(2, 5, Some(10), &path_a),
             "stale workspace generation"
         );
         assert!(
-            !super::should_apply_bg_format_result(1, 1, 5, 6, 10, Some(10), &path_a, &path_a),
+            !result.is_current(1, 6, Some(10), &path_a),
             "user typed after Ctrl+S"
         );
         assert!(
-            !super::should_apply_bg_format_result(1, 1, 5, 5, 10, Some(11), &path_a, &path_a),
+            !result.is_current(1, 5, Some(11), &path_a),
             "superseded by newer Ctrl+S"
         );
         assert!(
-            !super::should_apply_bg_format_result(1, 1, 5, 5, 10, None, &path_a, &path_a),
+            !result.is_current(1, 5, None, &path_a),
             "invalidated by Discard & Close or edit"
         );
         assert!(
-            !super::should_apply_bg_format_result(1, 1, 5, 5, 10, Some(10), &path_a, &path_renamed),
+            !result.is_current(1, 5, Some(10), &path_renamed),
             "file renamed while formatter was running"
         );
 
