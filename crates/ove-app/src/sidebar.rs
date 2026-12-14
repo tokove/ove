@@ -1569,7 +1569,7 @@ fn render_fuzzy_matches(
                         .tooltip(move |window, cx| Tooltip::new(tip_path.clone()).build(window, cx))
                         .hover(move |s| if is_selected { s } else { s.bg(p.hover) })
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_file_at_line(&path, target_line, window, cx);
+                            this.open_search_result(&path, target_line, window, cx);
                             this.clear_search_query(window, cx);
                         }))
                         .child(scaled_color_icon(icon_asset, scale))
@@ -1742,7 +1742,7 @@ fn render_recent_list(
                             })
                             .hover(|s| s.bg(p.hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_file_by_rel_path(&pth, window, cx);
+                                this.open_search_result(&pth, None, window, cx);
                             }))
                             .child(scaled_color_icon(icon_asset, scale))
                             .child(

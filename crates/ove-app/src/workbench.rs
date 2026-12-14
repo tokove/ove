@@ -245,8 +245,39 @@ fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
+#[derive(Clone, Copy)]
+enum FileOpenSource {
+    Direct,
+    Search(Option<usize>),
+}
+
+// Workspace-relative paths use '/' even on Windows. Keep the separator in the suffix.
+fn path_suffix<'a>(path: &'a str, base: &str) -> Option<&'a str> {
+    path.strip_prefix(base)
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+}
+
 impl RecentHistory {
     const MAX_PER_GROUP: usize = 10;
+
+    fn on_file_opened(&mut self, path: &str, source: FileOpenSource) {
+        if matches!(source, FileOpenSource::Search(_)) {
+            self.record_file(path);
+        }
+    }
+
+    fn rename_path(&mut self, old: &str, new: &str) {
+        if old == new {
+            return;
+        }
+        // A previous occupant of the destination may have been deleted externally.
+        self.remove_file(new);
+        for path in &mut self.files {
+            if let Some(suffix) = path_suffix(path, old) {
+                *path = format!("{new}{suffix}");
+            }
+        }
+    }
 
     pub fn record_file(&mut self, rel_path: &str) {
         self.files.retain(|p| p != rel_path);
@@ -401,7 +432,7 @@ impl RecentHistory {
 
     pub fn remove_file(&mut self, rel_path: &str) -> bool {
         let before = self.files.len();
-        self.files.retain(|p| p != rel_path);
+        self.files.retain(|p| path_suffix(p, rel_path).is_none());
         self.files.len() != before
     }
 
@@ -1892,13 +1923,23 @@ impl OveWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_file_at_line(rel_path, None, window, cx);
+        self.open_file(rel_path, FileOpenSource::Direct, window, cx);
     }
 
-    pub fn open_file_at_line(
+    pub(crate) fn open_search_result(
         &mut self,
         rel_path: &str,
-        line_1based: Option<usize>,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file(rel_path, FileOpenSource::Search(line), window, cx);
+    }
+
+    fn open_file(
+        &mut self,
+        rel_path: &str,
+        source: FileOpenSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1949,10 +1990,10 @@ impl OveWorkbench {
             self.create_editor_for_tab(tab_id, &lang, content, window, cx);
         }
 
-        self.record_recent_file(rel_path);
+        self.recent_history.on_file_opened(rel_path, source);
         self.scroll_active_tab_into_view();
         self.focus_code_editor_with_epoch_guard(tab_id, window, cx);
-        if let Some(line) = line_1based
+        if let FileOpenSource::Search(Some(line)) = source
             && let Some(editor) = self.code_editors.get(&tab_id)
         {
             let target = Position {
@@ -4113,41 +4154,33 @@ impl OveWorkbench {
                         expand_ancestors(&mut self.collapsed_dirs, &new_rel);
                         self.selected_tree_path = Some(new_rel.clone());
                         self.rebuild_visible_tree_rows();
-                        // Update any open CodeTab referencing the renamed file or folder prefix,
-                        // and invalidate any in-flight/cached formatting bound to the old path.
-                        let prefix = format!("{target}/");
+                        self.recent_history.rename_path(&target, &new_rel);
+                        // Update open tabs and invalidate formatting bound to the old path.
                         let ids: Vec<TabId> = self.tabs.tabs().iter().map(|t| t.id).collect();
                         for id in ids {
                             let mut renamed_tab: Option<(bool, bool)> = None;
                             if let Some(tab) = self.tabs.tab_mut(id)
                                 && let TabKind::Code(code) = &mut tab.kind
+                                && let Some(suffix) = path_suffix(&code.relative_path, &target)
                             {
-                                let updated_rel = if code.relative_path == target {
-                                    Some(new_rel.clone())
-                                } else if let Some(rest) = code.relative_path.strip_prefix(&prefix) {
-                                    Some(format!("{new_rel}/{rest}"))
-                                } else {
-                                    None
-                                };
-                                if let Some(next_rel) = updated_rel {
-                                    code.path = self.workspace_root.join(&next_rel);
-                                    let language = language_from_path(&next_rel);
-                                    if code.language != language {
-                                        code.language = language.to_owned();
-                                        if let Some(editor) = self.code_editors.get(&id) {
-                                            editor.update(cx, |state, cx| {
-                                                state.set_highlighter(language, cx);
-                                            });
-                                        }
+                                let next_rel = format!("{new_rel}{suffix}");
+                                code.path = self.workspace_root.join(&next_rel);
+                                let language = language_from_path(&next_rel);
+                                if code.language != language {
+                                    code.language = language.to_owned();
+                                    if let Some(editor) = self.code_editors.get(&id) {
+                                        editor.update(cx, |state, cx| {
+                                            state.set_highlighter(language, cx);
+                                        });
                                     }
-                                    tab.title = next_rel
-                                        .rsplit('/')
-                                        .next()
-                                        .unwrap_or(&next_rel)
-                                        .to_string();
-                                    code.relative_path = next_rel;
-                                    renamed_tab = Some((code.dirty, code.disk_conflict));
                                 }
+                                tab.title = next_rel
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or(&next_rel)
+                                    .to_string();
+                                code.relative_path = next_rel;
+                                renamed_tab = Some((code.dirty, code.disk_conflict));
                             }
                             if let Some((is_dirty, is_conflicted)) = renamed_tab {
                                 self.latest_format_seq.remove(&id);
@@ -4181,6 +4214,7 @@ impl OveWorkbench {
         }
         match delete_in_workspace(&self.workspace_root, target) {
             Ok(rel) => {
+                self.recent_history.remove_file(&rel);
                 if self.selected_tree_path.as_deref() == Some(rel.as_str()) {
                     self.selected_tree_path = None;
                 }
@@ -4522,7 +4556,7 @@ impl OveWorkbench {
                 .or_else(|| self.search_matches.first())
                 .cloned()
             {
-                self.open_file_at_line(&hit.path, line, window, cx);
+                self.open_search_result(&hit.path, line, window, cx);
                 self.clear_search_query(window, cx);
             }
         }
@@ -5237,10 +5271,6 @@ impl OveWorkbench {
         }
         self.web_lifecycle
             .update(cx, |coord, _| coord.begin_app_shutdown());
-    }
-
-    fn record_recent_file(&mut self, rel_path: &str) {
-        self.recent_history.record_file(rel_path);
     }
 
     fn record_recent_web(&mut self, url: String, title: Option<String>) {
@@ -6763,6 +6793,42 @@ mod web_focus_tests {
         assert_eq!(tracker.visible_percent(1, 305), Some(110));
         tracker.on_reset(1);
         assert_eq!(tracker.visible_percent(1, 305), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn recent_only_tracks_search_opens() {
+        use super::FileOpenSource::{Direct, Search};
+        let mut hist = super::RecentHistory::default();
+        hist.on_file_opened("README.md", Direct);
+        hist.on_file_opened("src/a.rs", Search(None));
+        hist.on_file_opened("src/b.rs", Search(Some(12)));
+        hist.on_file_opened("src/a.rs", Direct);
+        assert_eq!(hist.files, ["src/b.rs", "src/a.rs"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn recent_rename_updates_only_existing_paths_in_place() {
+        let mut hist = super::RecentHistory::default();
+        hist.record_file("lib/a.go");
+        hist.record_file("src/a.txt");
+        hist.record_file("src-old/a.txt");
+        hist.record_file("src/sub/b.rs");
+        hist.rename_path("src/a.txt", "src/a.go");
+        hist.rename_path("src", "lib");
+        hist.rename_path("other.txt", "other.go");
+        assert_eq!(hist.files, ["lib/sub/b.rs", "src-old/a.txt", "lib/a.go"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn recent_delete_removes_descendants_but_preserves_siblings_and_web() {
+        let mut hist = super::RecentHistory::default();
+        hist.record_file("src/sub/a.rs");
+        hist.record_file("src/b.rs");
+        hist.record_file("src-old/c.rs");
+        hist.record_web("https://docs.rs/".into(), None);
+        assert!(hist.remove_file("src"));
+        assert_eq!(hist.files, ["src-old/c.rs"]);
+        assert_eq!(hist.webs.len(), 1);
     }
 
     #[::core::prelude::v1::test]
