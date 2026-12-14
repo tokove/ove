@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -983,31 +983,52 @@ pub(crate) enum PostSaveCloseAction {
     QuitWindow,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseChoice {
+    Discard,
+    Cancel,
+    Save,
+}
+
+impl CloseChoice {
+    fn next(self, backwards: bool) -> Self {
+        match (self, backwards) {
+            (Self::Discard, false) | (Self::Save, true) => Self::Cancel,
+            (Self::Cancel, false) | (Self::Discard, true) => Self::Save,
+            (Self::Save, false) | (Self::Cancel, true) => Self::Discard,
+        }
+    }
+}
+
 /// Tracks deferred "Save & Close" and "Save All & Quit" intents while files are formatting or
 /// waiting for transient OS file locks to clear.
 #[derive(Debug, Default)]
 pub(crate) struct CloseIntentTracker {
     waiting_close_tabs: HashSet<TabId>,
+    // Several format jobs or lock retries can fail in one frame. Show one prompt at a time.
+    failed_closes: VecDeque<TabId>,
     waiting_quit_tabs: Option<HashSet<TabId>>,
 }
 
 impl CloseIntentTracker {
+    fn close_prompt(&self) -> Option<TabId> {
+        self.failed_closes.front().copied()
+    }
+
     pub fn apply_single_tab_save_and_close(
         &mut self,
         tab_id: TabId,
         result: SaveAttemptResult,
     ) -> PostSaveCloseAction {
+        self.cancel_tab_close(tab_id);
         match result {
-            SaveAttemptResult::Saved => {
-                self.waiting_close_tabs.remove(&tab_id);
-                PostSaveCloseAction::CloseTab(tab_id)
-            }
+            SaveAttemptResult::Saved => PostSaveCloseAction::CloseTab(tab_id),
             SaveAttemptResult::WaitingRetry => {
                 self.waiting_close_tabs.insert(tab_id);
                 PostSaveCloseAction::None
             }
             SaveAttemptResult::DiskConflict | SaveAttemptResult::Failed => {
-                self.waiting_close_tabs.remove(&tab_id);
+                self.failed_closes.push_back(tab_id);
                 PostSaveCloseAction::None
             }
         }
@@ -1081,19 +1102,10 @@ impl CloseIntentTracker {
             }
         }
 
-        match result {
-            SaveAttemptResult::Saved => {
-                if self.waiting_close_tabs.remove(&tab_id) {
-                    PostSaveCloseAction::CloseTab(tab_id)
-                } else {
-                    PostSaveCloseAction::None
-                }
-            }
-            SaveAttemptResult::WaitingRetry => PostSaveCloseAction::None,
-            SaveAttemptResult::DiskConflict | SaveAttemptResult::Failed => {
-                self.waiting_close_tabs.remove(&tab_id);
-                PostSaveCloseAction::None
-            }
+        if self.is_waiting_to_close_tab(tab_id) {
+            self.apply_single_tab_save_and_close(tab_id, result)
+        } else {
+            PostSaveCloseAction::None
         }
     }
 
@@ -1104,6 +1116,7 @@ impl CloseIntentTracker {
     }
 
     pub fn cancel_tab_close(&mut self, tab_id: TabId) {
+        self.failed_closes.retain(|&id| id != tab_id);
         self.waiting_close_tabs.remove(&tab_id);
     }
 
@@ -1120,6 +1133,7 @@ impl CloseIntentTracker {
     }
 
     pub fn cancel_all(&mut self) {
+        self.failed_closes.clear();
         self.waiting_close_tabs.clear();
         self.waiting_quit_tabs = None;
     }
@@ -1510,7 +1524,7 @@ pub struct OveWorkbench {
     pub diff_loading: HashSet<TabId>,
     diff_scheduler: DiffTaskScheduler,
     bg_diff_results: Arc<Mutex<Vec<BgDiffResult>>>,
-    pub pending_close_dirty_tab: Option<TabId>,
+    close_choice: CloseChoice,
     pub pending_close_window_dirty: bool,
     close_intents: CloseIntentTracker,
     tab_subscriptions: HashMap<TabId, Subscription>,
@@ -1747,7 +1761,7 @@ impl OveWorkbench {
             diff_loading: HashSet::new(),
             diff_scheduler: DiffTaskScheduler::default(),
             bg_diff_results: Arc::new(Mutex::new(Vec::new())),
-            pending_close_dirty_tab: None,
+            close_choice: CloseChoice::Cancel,
             pending_close_window_dirty: false,
             close_intents: CloseIntentTracker::default(),
             tab_subscriptions: HashMap::new(),
@@ -2022,9 +2036,6 @@ impl OveWorkbench {
                     *ver = ver.wrapping_add(1);
                     this.latest_format_seq.remove(&tab_id);
                     this.close_intents.cancel_for_tab(tab_id);
-                    if this.pending_close_dirty_tab == Some(tab_id) {
-                        this.pending_close_dirty_tab = None;
-                    }
                     this.pending_close_window_dirty = false;
                     if is_dirty {
                         this.auto_save_scheduler.schedule(tab_id, this.current_tick);
@@ -2107,6 +2118,9 @@ impl OveWorkbench {
     }
 
     fn zoom_region(&mut self, region: ZoomRegion, increase: bool, cx: &mut Context<Self>) {
+        if self.close_intents.close_prompt().is_some() {
+            return;
+        }
         if matches!(region, ZoomRegion::Center)
             && let Some(host) = self.tabs.active_id().and_then(|id| self.web_hosts.get(&id))
         {
@@ -2159,13 +2173,11 @@ impl OveWorkbench {
             .on_tab_save_attempt(tab_id, result, self.has_dirty_tabs());
         match action {
             PostSaveCloseAction::CloseTab(id) => {
-                self.pending_close_dirty_tab = None;
                 self.close_tab(id, window, cx);
                 false
             }
             PostSaveCloseAction::QuitWindow => {
                 self.pending_close_window_dirty = false;
-                self.pending_close_dirty_tab = None;
                 self.shutdown_all_and_persist(cx);
                 window.remove_window();
                 true
@@ -2175,13 +2187,13 @@ impl OveWorkbench {
                     result,
                     SaveAttemptResult::DiskConflict | SaveAttemptResult::Failed
                 ) {
-                    if self.pending_close_dirty_tab == Some(tab_id) {
-                        self.pending_close_dirty_tab = None;
-                    }
-                    if was_waiting_quit || self.pending_close_window_dirty {
+                    if was_waiting_close_tab && !was_waiting_quit {
                         self.pending_close_window_dirty = false;
-                        self.activate_tab(tab_id, window, cx);
-                    } else if was_waiting_close_tab {
+                        if self.close_intents.close_prompt() == Some(tab_id) {
+                            self.focus_close_prompt(window, cx);
+                        }
+                    } else if was_waiting_quit || self.pending_close_window_dirty {
+                        self.pending_close_window_dirty = false;
                         self.activate_tab(tab_id, window, cx);
                     }
                 }
@@ -2582,9 +2594,6 @@ impl OveWorkbench {
                     self.set_status_notice("Saved");
                 }
                 self.pending_diff_tabs_refresh = true;
-                if self.pending_close_dirty_tab == Some(tab_id) {
-                    self.pending_close_dirty_tab = None;
-                }
                 if self.pending_close_window_dirty && !self.has_dirty_tabs() {
                     self.pending_close_window_dirty = false;
                 }
@@ -2748,9 +2757,6 @@ impl OveWorkbench {
                     SaveOrigin::ForceOverwrite => self.set_status_notice("Overwrote disk"),
                 }
                 self.pending_diff_tabs_refresh = true;
-                if self.pending_close_dirty_tab == Some(tab_id) {
-                    self.pending_close_dirty_tab = None;
-                }
                 if self.pending_close_window_dirty && !self.has_dirty_tabs() {
                     self.pending_close_window_dirty = false;
                 }
@@ -3158,9 +3164,6 @@ impl OveWorkbench {
                 *ver = ver.wrapping_add(1);
                 self.latest_format_seq.remove(&tab_id);
                 self.close_intents.cancel_for_tab(tab_id);
-                if self.pending_close_dirty_tab == Some(tab_id) {
-                    self.pending_close_dirty_tab = None;
-                }
                 self.pending_editor_history_op.remove(&tab_id);
                 self.code_savepoints
                     .entry(tab_id)
@@ -3222,13 +3225,15 @@ impl OveWorkbench {
         let weak = cx.entity().downgrade();
         window.defer(cx, move |window, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if should_refocus_editor(
-                    this.focus_epoch,
-                    expected_epoch,
-                    this.tabs.active_id(),
-                    tab_id,
-                    &this.focus_zone,
-                ) && let Some(editor) = this.code_editors.get(&tab_id)
+                if this.close_intents.close_prompt().is_none()
+                    && should_refocus_editor(
+                        this.focus_epoch,
+                        expected_epoch,
+                        this.tabs.active_id(),
+                        tab_id,
+                        &this.focus_zone,
+                    )
+                    && let Some(editor) = this.code_editors.get(&tab_id)
                 {
                     editor.update(cx, |s, cx| s.focus(window, cx));
                 }
@@ -3296,30 +3301,24 @@ impl OveWorkbench {
         self.close_intents.waiting_quit_count()
     }
 
-    pub fn waiting_close_tab(&self) -> Option<TabId> {
+    fn waiting_close_tab(&self) -> Option<TabId> {
         self.close_intents.waiting_close_tab(self.tabs.active_id())
     }
 
-    pub fn is_waiting_to_close_tab(&self, tab_id: TabId) -> bool {
-        self.close_intents.is_waiting_to_close_tab(tab_id)
-    }
-
     pub fn request_close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_intents.close_prompt().is_some() || self.close_intents.is_waiting_to_quit() {
+            return;
+        }
         if self.close_intents.is_waiting_to_close_tab(id) {
-            self.pending_close_dirty_tab = None;
-            self.pending_close_window_dirty = false;
             self.activate_tab(id, window, cx);
-            cx.notify();
             return;
         }
-        if self.tab_has_unsaved_changes(id) {
-            self.pending_close_dirty_tab = Some(id);
-            self.pending_close_window_dirty = false;
-            self.activate_tab(id, window, cx);
-            cx.notify();
+        if !self.tab_has_unsaved_changes(id) {
+            self.close_tab(id, window, cx);
             return;
         }
-        self.close_tab(id, window, cx);
+        self.pending_close_window_dirty = false;
+        self.save_before_closing(id, window, cx);
     }
 
     fn flush_tab_for_close(
@@ -3344,62 +3343,96 @@ impl OveWorkbench {
         }
     }
 
-    pub fn confirm_save_and_close_tab(
-        &mut self,
-        id: TabId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let res = self.flush_tab_for_close(id, window, cx);
-        let action = self.close_intents.apply_single_tab_save_and_close(id, res);
-        self.pending_close_dirty_tab = None;
-        match action {
-            PostSaveCloseAction::CloseTab(tab_id) => {
-                self.close_tab(tab_id, window, cx);
-            }
-            PostSaveCloseAction::QuitWindow => {
-                self.pending_close_window_dirty = false;
-                self.shutdown_all_and_persist(cx);
-                window.remove_window();
-            }
-            PostSaveCloseAction::None => {
-                cx.notify();
-            }
+    fn save_before_closing(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        // Flush a debounced edit immediately, but join any in-flight formatter or lock retry.
+        let result = if self.auto_save_scheduler.retry_count(id) > 0
+            && self.auto_save_scheduler.has_scheduled_save(id)
+        {
+            SaveAttemptResult::WaitingRetry
+        } else {
+            self.flush_tab_for_close(id, window, cx)
+        };
+        let action = self
+            .close_intents
+            .apply_single_tab_save_and_close(id, result);
+        if let PostSaveCloseAction::CloseTab(tab_id) = action {
+            self.close_tab(tab_id, window, cx);
         }
-    }
-
-    pub fn confirm_discard_and_close_tab(
-        &mut self,
-        id: TabId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_tab(id, window, cx);
-    }
-
-    pub fn cancel_tab_close_intent(&mut self, id: TabId, cx: &mut Context<Self>) {
-        if self.pending_close_dirty_tab == Some(id) {
-            self.pending_close_dirty_tab = None;
-        }
-        self.close_intents.cancel_tab_close(id);
+        self.focus_close_prompt(window, cx);
         cx.notify();
     }
 
+    fn focus_close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.close_intents.close_prompt() else {
+            return;
+        };
+        self.close_choice = CloseChoice::Cancel;
+        self.files_context_menu = None;
+        self.show_web_menu = false;
+        self.tabs.activate(id);
+        self.scroll_active_tab_into_view();
+        self.release_all_webview_focus(cx);
+        self.sync_webview_visibility(cx);
+        self.set_focus_zone(FocusZone::Editor);
+        window.focus(&self.root_focus, cx);
+        cx.notify();
+    }
+
+    fn close_conflict_path(&self, id: TabId) -> Option<&str> {
+        self.tabs.tabs().iter().find_map(|tab| match &tab.kind {
+            TabKind::Code(code) if tab.id == id && code.disk_conflict => {
+                Some(code.relative_path.as_str())
+            }
+            _ => None,
+        })
+    }
+
+    fn answer_close_prompt(
+        &mut self,
+        id: TabId,
+        choice: CloseChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.close_intents.close_prompt() != Some(id) {
+            return;
+        }
+        self.close_intents.cancel_tab_close(id);
+        match choice {
+            CloseChoice::Save => {
+                // A normal save cannot resolve a stale disk snapshot. Never force an overwrite.
+                if let Some(path) = self.close_conflict_path(id).map(str::to_owned) {
+                    self.open_disk_conflict_diff(id, path, window, cx);
+                    self.focus_close_prompt(window, cx);
+                    return;
+                }
+                self.save_before_closing(id, window, cx);
+                if self.close_intents.is_waiting_to_close_tab(id)
+                    && self.close_intents.close_prompt().is_none()
+                {
+                    self.activate_tab(id, window, cx);
+                }
+                return;
+            }
+            CloseChoice::Discard => self.close_tab(id, window, cx),
+            CloseChoice::Cancel => self.activate_tab(id, window, cx),
+        }
+        self.focus_close_prompt(window, cx);
+    }
+
     pub fn cancel_dirty_close(&mut self, cx: &mut Context<Self>) {
-        self.pending_close_dirty_tab = None;
         self.pending_close_window_dirty = false;
         self.close_intents.cancel_all();
         cx.notify();
     }
 
     fn request_close_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.close_intents.is_waiting_to_quit() {
+        if self.close_intents.is_waiting_to_quit() || self.close_intents.close_prompt().is_some() {
             cx.notify();
             return false;
         }
         if self.has_dirty_tabs() {
             self.pending_close_window_dirty = true;
-            self.pending_close_dirty_tab = None;
             cx.notify();
             return false;
         }
@@ -3432,7 +3465,6 @@ impl OveWorkbench {
             .close_intents
             .begin_save_all_and_quit(&outcomes, self.has_dirty_tabs());
         self.pending_close_window_dirty = false;
-        self.pending_close_dirty_tab = None;
         match action {
             PostSaveCloseAction::QuitWindow => {
                 self.shutdown_all_and_persist(cx);
@@ -3452,7 +3484,6 @@ impl OveWorkbench {
 
     pub fn discard_all_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_close_window_dirty = false;
-        self.pending_close_dirty_tab = None;
         self.close_intents.clear();
         self.latest_format_seq.clear();
         self.auto_save_scheduler.clear();
@@ -3478,9 +3509,6 @@ impl OveWorkbench {
 
     pub fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         let was_active = self.tabs.active_id() == Some(id);
-        if self.pending_close_dirty_tab == Some(id) {
-            self.pending_close_dirty_tab = None;
-        }
         if let Some(host) = self.web_hosts.remove(&id) {
             let (host_id, was_ready) = host.update(cx, |h, cx| (h.host_id(), h.dispose(cx)));
             self.web_lifecycle
@@ -3660,7 +3688,6 @@ impl OveWorkbench {
                 .update(cx, |coord, _| coord.retire_host(host_id, was_ready));
         }
         self.tab_subscriptions.clear();
-        self.pending_close_dirty_tab = None;
         self.pending_close_window_dirty = false;
         self.close_intents.clear();
         self.web_url_inputs.clear();
@@ -4117,9 +4144,6 @@ impl OveWorkbench {
                             if let Some((is_dirty, is_conflicted)) = renamed_tab {
                                 self.latest_format_seq.remove(&id);
                                 self.close_intents.cancel_for_tab(id);
-                                if self.pending_close_dirty_tab == Some(id) {
-                                    self.pending_close_dirty_tab = None;
-                                }
                                 if is_dirty && !is_conflicted {
                                     self.auto_save_scheduler.schedule(id, self.current_tick);
                                 } else {
@@ -5280,6 +5304,32 @@ impl OveWorkbench {
         }
     }
 
+    fn handle_close_prompt_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.close_intents.close_prompt() else {
+            return;
+        };
+        cx.stop_propagation();
+        window.prevent_default();
+        let key = &event.keystroke;
+        match key.key.as_str() {
+            "escape" => self.answer_close_prompt(id, CloseChoice::Cancel, window, cx),
+            "enter" | "space" if !event.is_held => {
+                self.answer_close_prompt(id, self.close_choice, window, cx);
+            }
+            "tab" | "left" | "right" => {
+                let backwards = key.key == "left" || (key.key == "tab" && key.modifiers.shift);
+                self.close_choice = self.close_choice.next(backwards);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
     fn handle_global_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -5302,10 +5352,7 @@ impl OveWorkbench {
                 cx.stop_propagation();
                 return;
             }
-            if self.pending_close_dirty_tab.is_some()
-                || self.pending_close_window_dirty
-                || self.close_intents.has_any_waiting()
-            {
+            if self.pending_close_window_dirty || self.close_intents.has_any_waiting() {
                 self.cancel_dirty_close(cx);
                 cx.stop_propagation();
                 return;
@@ -5685,6 +5732,121 @@ impl OveWorkbench {
             })
     }
 
+    fn render_close_prompt(&self, id: TabId, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let tab = self.tabs.tabs().iter().find(|t| t.id == id);
+        let title = tab.map_or("this file", |t| t.title.as_str());
+        let detail = if self.close_conflict_path(id).is_some() {
+            "The file changed on disk. Save opens a comparison first."
+        } else {
+            "Saving failed. Choose Save to retry."
+        };
+        let button = |choice, label: &'static str, key: &'static str| {
+            let primary = choice == CloseChoice::Save;
+            div()
+                .id(key)
+                .h(px(29.))
+                .px(px(13.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(if self.close_choice == choice {
+                    p.accent
+                } else if primary {
+                    p.text
+                } else if choice == CloseChoice::Discard {
+                    p.bg
+                } else {
+                    p.border2
+                })
+                .bg(if primary { p.text } else { p.bg })
+                .text_color(if primary { p.bg } else { p.text })
+                .hover(move |s| s.bg(if primary { p.muted } else { p.hover }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.answer_close_prompt(id, choice, window, cx);
+                }))
+                .child(label)
+        };
+        deferred(
+            div()
+                .id("save-close-overlay")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x2D271E26))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .w(px(366.))
+                        .p(px(20.))
+                        .rounded(px(11.))
+                        .border_1()
+                        .border_color(p.border2)
+                        .bg(p.bg)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(19.))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .size(px(34.))
+                                        .flex_none()
+                                        .rounded(px(9.))
+                                        .bg(p.hover)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(ove_color_icon(file_icon_asset(
+                                            title, None, false, false,
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.))
+                                        .child(
+                                            div()
+                                                .text_size(px(15.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .truncate()
+                                                .child(format!("Save changes to “{title}”?")),
+                                        )
+                                        .child(div().text_color(p.muted).child(detail)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(button(CloseChoice::Discard, "Don't Save", "close-discard"))
+                                .child(div().flex_1())
+                                .child(button(CloseChoice::Cancel, "Cancel", "close-cancel"))
+                                .child(button(CloseChoice::Save, "Save", "close-save")),
+                        ),
+                ),
+        )
+        .with_priority(100)
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let sidebar_visible = self.show_sidebar;
@@ -5693,7 +5855,17 @@ impl OveWorkbench {
         } else {
             "Show Sidebar"
         };
-        let status_notice = self.last_status_notice.clone();
+        let waiting = self.waiting_close_tab().and_then(|id| {
+            self.tabs
+                .tabs()
+                .iter()
+                .find(|t| t.id == id)
+                .map(|tab| (id, tab.title.clone()))
+        });
+        let status_notice = self
+            .last_status_notice
+            .clone()
+            .filter(|_| waiting.is_none());
 
         let (ctx_primary, ctx_lang, ctx_eol) = match self.tabs.active_tab() {
             Some(tab) => match &tab.kind {
@@ -5757,6 +5929,23 @@ impl OveWorkbench {
                         if sidebar_visible { p.accent2 } else { p.muted },
                     )),
             )
+            .when_some(waiting, |bar, (id, title)| {
+                bar.child(
+                    div()
+                        .ml(px(6.))
+                        .max_w(px(220.))
+                        .truncate()
+                        .child(format!("Saving {title}…")),
+                )
+                .child(
+                    status_btn("cancel-close", false, p)
+                        .child("Cancel close")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_intents.cancel_tab_close(id);
+                            cx.notify();
+                        })),
+                )
+            })
             .when_some(status_notice, |bar, msg| {
                 let is_err = msg.contains("failed")
                     || msg.contains("Failed")
@@ -5917,6 +6106,7 @@ impl Render for OveWorkbench {
             .id("ove-root")
             .relative()
             .track_focus(&self.root_focus)
+            .capture_key_down(cx.listener(Self::handle_close_prompt_key))
             .on_key_down(cx.listener(Self::handle_global_key_down))
             .on_mouse_down(
                 MouseButton::Left,
@@ -5952,6 +6142,9 @@ impl Render for OveWorkbench {
             // 4. Window-anchored floating context menu (may overlay center editor stage)
             .when_some(files_context_menu, |root, (target, bounds)| {
                 root.child(render_files_context_menu(target, bounds, p, cx))
+            })
+            .when_some(self.close_intents.close_prompt(), |root, id| {
+                root.child(self.render_close_prompt(id, cx))
             })
     }
 }
@@ -7459,6 +7652,53 @@ mod web_focus_tests {
         assert_eq!(intents.waiting_quit_count(), 0);
         assert_eq!(
             intents.on_tab_save_attempt(1, SaveAttemptResult::Saved, false),
+            PostSaveCloseAction::None
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn close_prompt_keyboard_navigation_cycles_in_both_directions() {
+        use super::CloseChoice::{Cancel, Discard, Save};
+        assert!(Cancel.next(false) == Save);
+        assert!(Cancel.next(true) == Discard);
+        assert!(Save.next(false) == Discard);
+        assert!(Discard.next(true) == Save);
+        for choice in [Cancel, Discard, Save] {
+            assert!(choice.next(false).next(true) == choice);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn close_prompts_only_for_failed_closes_and_keeps_each_failure_separate() {
+        use super::{CloseIntentTracker, PostSaveCloseAction, SaveAttemptResult::*};
+
+        let mut intents = CloseIntentTracker::default();
+        intents.on_tab_save_attempt(7, Failed, true); // unrelated background autosave
+        intents.apply_single_tab_save_and_close(1, WaitingRetry);
+        intents.apply_single_tab_save_and_close(2, WaitingRetry);
+        assert_eq!(intents.close_prompt(), None);
+        intents.on_tab_save_attempt(1, Failed, true);
+        intents.on_tab_save_attempt(2, DiskConflict, true);
+        assert_eq!(intents.close_prompt(), Some(1));
+        intents.cancel_tab_close(1);
+        assert_eq!(intents.close_prompt(), Some(2));
+        intents.on_tab_closed(2);
+        assert_eq!(intents.close_prompt(), None);
+
+        intents.apply_single_tab_save_and_close(3, Failed);
+        assert_eq!(intents.close_prompt(), Some(3));
+        intents.apply_single_tab_save_and_close(3, WaitingRetry);
+        assert_eq!(intents.close_prompt(), None);
+        assert_eq!(
+            intents.on_tab_save_attempt(3, Saved, false),
+            PostSaveCloseAction::CloseTab(3)
+        );
+
+        intents.apply_single_tab_save_and_close(4, DiskConflict);
+        intents.cancel_for_tab(4); // buffer changed while the close was pending
+        assert_eq!(intents.close_prompt(), None);
+        assert_eq!(
+            intents.on_tab_save_attempt(4, Saved, false),
             PostSaveCloseAction::None
         );
     }
