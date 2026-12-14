@@ -30,12 +30,20 @@ jobs:
 
       - name: Install Rust toolchain (MSRV >= 1.92)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Verify locked workspace check
         run: cargo check --locked --workspace
+
+      - name: Lint all workspace targets
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run locked workspace unit & PTY/Git tests
         run: cargo test --locked --workspace

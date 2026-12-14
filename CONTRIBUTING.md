@@ -5,7 +5,9 @@
 在项目根目录运行基础检查：
 
 ```sh
+cargo fmt --all -- --check
 cargo check --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 ```
 
