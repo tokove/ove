@@ -1,0 +1,145 @@
+{
+  "name": "ove Pine Ink",
+  "appearance": "light",
+  "style": {
+    "editor.foreground": "#232933",
+    "editor.background": "#FAF9F5",
+    "editor.gutter.background": "#FAF9F5",
+    "editor.active_line.background": "#F0EFE9",
+    "editor.line_number": "#767B70",
+    "editor.active_line_number": "#232933",
+    "editor.invisible": "#C2BBB0",
+    "conflict": "#B01744",
+    "created": "#427310",
+    "deleted": "#B01744",
+    "hidden": "#676D70",
+    "hint": "#1855C7",
+    "modified": "#8E5B10",
+    "predictive": "#676D70",
+    "warning": "#8E5B10",
+    "syntax": {
+      "attribute": {
+        "color": "#1855C7"
+      },
+      "boolean": {
+        "color": "#AF5000"
+      },
+      "comment": {
+        "color": "#676D70",
+        "font_style": "italic"
+      },
+      "comment.doc": {
+        "color": "#676D70",
+        "font_style": "italic"
+      },
+      "constant": {
+        "color": "#232933"
+      },
+      "constructor": {
+        "color": "#006F77"
+      },
+      "embedded": {
+        "color": "#232933"
+      },
+      "emphasis": {
+        "font_style": "italic"
+      },
+      "emphasis.strong": {
+        "font_weight": 700
+      },
+      "enum": {
+        "color": "#006F77"
+      },
+      "function": {
+        "color": "#1855C7"
+      },
+      "hint": {
+        "color": "#676D70"
+      },
+      "keyword": {
+        "color": "#B01744",
+        "font_weight": 600
+      },
+      "label": {
+        "color": "#1855C7"
+      },
+      "link_text": {
+        "color": "#1855C7"
+      },
+      "link_uri": {
+        "color": "#1855C7"
+      },
+      "number": {
+        "color": "#AF5000"
+      },
+      "operator": {
+        "color": "#535861"
+      },
+      "predictive": {
+        "color": "#676D70"
+      },
+      "preproc": {
+        "color": "#1855C7"
+      },
+      "primary": {
+        "color": "#232933"
+      },
+      "property": {
+        "color": "#232933"
+      },
+      "punctuation": {
+        "color": "#535861"
+      },
+      "punctuation.bracket": {
+        "color": "#535861"
+      },
+      "punctuation.delimiter": {
+        "color": "#535861"
+      },
+      "punctuation.list_marker": {
+        "color": "#B01744"
+      },
+      "punctuation.special": {
+        "color": "#1855C7"
+      },
+      "string": {
+        "color": "#427310"
+      },
+      "string.escape": {
+        "color": "#AF5000"
+      },
+      "string.regex": {
+        "color": "#427310"
+      },
+      "string.special": {
+        "color": "#427310"
+      },
+      "string.special.symbol": {
+        "color": "#1855C7"
+      },
+      "tag": {
+        "color": "#B01744"
+      },
+      "tag.doctype": {
+        "color": "#676D70"
+      },
+      "text.code.span": {
+        "color": "#1855C7"
+      },
+      "text.literal": {
+        "color": "#427310"
+      },
+      "title": {
+        "color": "#232933",
+        "font_weight": 600
+      },
+      "type": {
+        "color": "#006F77"
+      },
+      "variable": {
+        "color": "#783D29",
+        "font_weight": 500
+      }
+    }
+  }
+}

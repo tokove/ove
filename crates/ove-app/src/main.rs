@@ -4,6 +4,7 @@ mod center_stage;
 #[cfg(target_os = "windows")]
 mod folder_picker;
 mod sidebar;
+mod syntax;
 mod terminal_dock;
 mod theme;
 mod workbench;
@@ -75,6 +76,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             register_ove_fonts(cx);
+            syntax::init();
             apply_ove_theme(cx);
 
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);

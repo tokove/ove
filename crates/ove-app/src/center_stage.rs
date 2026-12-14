@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Cut, Editor, Input, Redo, Undo};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::theme::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -401,8 +402,9 @@ fn render_code_view(
                     ),
             )
         })
-        // GPUI Kit Source Code Editor styled with warm-paper HighlightTheme
         .child(if let Some(editor_state) = editor_entity {
+            let syntax = &Theme::global(cx).highlight_theme.style;
+            let foreground = syntax.editor_foreground.unwrap_or(p.text);
             div()
                 .flex_1()
                 .min_h_0()
@@ -431,6 +433,7 @@ fn render_code_view(
                 )
                 .child(
                     Editor::new(&editor_state)
+                        .text_color(foreground)
                         .text_size(scaled(12.5))
                         .appearance(false)
                         .bordered(false)

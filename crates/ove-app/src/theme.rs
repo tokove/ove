@@ -615,69 +615,7 @@ pub fn file_icon_asset(name: &str, ext: Option<&str>, is_dir: bool, collapsed: b
     }
 }
 
-/// Warm-paper syntax highlight theme for GPUI Kit's `Editor`.
-const OVE_HIGHLIGHT_THEME_JSON: &str = r##"{
-  "name": "ove Warm Paper",
-  "appearance": "light",
-  "style": {
-    "editor.foreground": "#2D2A24",
-    "editor.background": "#FAF9F5",
-    "editor.gutter.background": "#FAF9F5",
-    "editor.active_line.background": "#F2EFE6",
-    "editor.line_number": "#756F62",
-    "editor.active_line_number": "#2D2A24",
-    "editor.invisible": "#C2BBB0",
-    "conflict": "#B9493A",
-    "created": "#456F2E",
-    "deleted": "#B9493A",
-    "hidden": "#706A5E",
-    "hint": "#7B508A",
-    "modified": "#8E5B10",
-    "predictive": "#706A5E",
-    "warning": "#8E5B10",
-    "syntax": {
-      "attribute": { "color": "#7B508A" },
-      "boolean": { "color": "#A54E33" },
-      "comment": { "color": "#716B5E", "font_style": "italic" },
-      "comment.doc": { "color": "#716B5E", "font_style": "italic" },
-      "constant": { "color": "#945420" },
-      "constructor": { "color": "#825C12" },
-      "embedded": { "color": "#2D2A24" },
-      "emphasis": { "font_style": "italic" },
-      "emphasis.strong": { "font_weight": 700 },
-      "enum": { "color": "#825C12" },
-      "function": { "color": "#375E7C" },
-      "hint": { "color": "#615C51" },
-      "keyword": { "color": "#A54E33" },
-      "label": { "color": "#7B508A" },
-      "link_text": { "color": "#375E7C" },
-      "link_uri": { "color": "#3D6182" },
-      "number": { "color": "#945420" },
-      "operator": { "color": "#615B4E" },
-      "predictive": { "color": "#706A5E" },
-      "preproc": { "color": "#7B508A" },
-      "primary": { "color": "#2D2A24" },
-      "property": { "color": "#5C564B" },
-      "punctuation": { "color": "#615B4E" },
-      "punctuation.bracket": { "color": "#615B4E" },
-      "punctuation.delimiter": { "color": "#615B4E" },
-      "punctuation.list_marker": { "color": "#A54E33" },
-      "punctuation.special": { "color": "#7B508A" },
-      "string": { "color": "#456F2E" },
-      "string.escape": { "color": "#945420" },
-      "string.regex": { "color": "#456F2E" },
-      "string.special": { "color": "#456F2E" },
-      "string.special.symbol": { "color": "#7B508A" },
-      "tag": { "color": "#A54E33" },
-      "tag.doctype": { "color": "#615C51" },
-      "text.code.span": { "color": "#375E7C" },
-      "text.literal": { "color": "#456F2E" },
-      "title": { "color": "#1F1D1A", "font_weight": 600 },
-      "type": { "color": "#825C12" },
-      "variable": { "color": "#2D2A24" }
-    }
-  }
-}"##;
+const OVE_HIGHLIGHT_THEME_JSON: &str = include_str!("../assets/themes/pine-ink.json");
 
 pub fn build_ove_highlight_theme() -> HighlightTheme {
     serde_json::from_str(OVE_HIGHLIGHT_THEME_JSON)
@@ -771,7 +709,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn parses_ove_highlight_theme_and_embeds_eb_garamond() {
         let theme = build_ove_highlight_theme();
-        assert_eq!(theme.name, "ove Warm Paper");
+        assert_eq!(theme.name, "ove Pine Ink");
         assert!(theme.style.editor_background.is_some());
         assert!(theme.style.editor_active_line.is_some());
         assert!(theme.style.syntax.keyword.is_some());
