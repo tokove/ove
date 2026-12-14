@@ -712,7 +712,11 @@ impl Render for TerminalPaneView {
         let pane_id = self.pane_id;
         let alt_screen = self.snapshot.as_ref().is_some_and(|s| s.alt_screen);
         let exited = self.snapshot.as_ref().is_some_and(|s| s.exited);
-        let display_offset = self.snapshot.as_ref().map(|s| s.display_offset).unwrap_or(0);
+        let display_offset = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.display_offset)
+            .unwrap_or(0);
 
         let snapshot_for_paint = self.snapshot.clone();
         let selection_for_paint = self.selection;
@@ -769,20 +773,15 @@ impl Render for TerminalPaneView {
                     .items_center()
                     .gap(px(5.))
                     .bg(p.bg)
-                    .child(
-                        div()
-                            .w(px(6.))
-                            .h(px(6.))
-                            .rounded_full()
-                            .flex_none()
-                            .bg(if exited || self.spawn_error.is_some() {
-                                p.red
-                            } else if is_focused {
-                                p.accent
-                            } else {
-                                p.dim
-                            }),
-                    )
+                    .child(div().w(px(6.)).h(px(6.)).rounded_full().flex_none().bg(
+                        if exited || self.spawn_error.is_some() {
+                            p.red
+                        } else if is_focused {
+                            p.accent
+                        } else {
+                            p.dim
+                        },
+                    ))
                     .child(
                         div()
                             .id(("term-pane-title", pane_id))
@@ -1136,14 +1135,7 @@ fn paint_terminal_grid(
                     &[text_run],
                     forced_width,
                 );
-                let _ = shaped.paint(
-                    point(x, y),
-                    line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
+                let _ = shaped.paint(point(x, y), line_height, TextAlign::Left, None, window, cx);
             }
 
             // Warm terracotta translucent selection highlight overlay

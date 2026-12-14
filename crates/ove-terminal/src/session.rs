@@ -705,14 +705,24 @@ fn resolve_color(
                     }
                 }
                 NamedColor::Cursor => TerminalCellColor::rgb(0x2D, 0x2A, 0x24),
-                NamedColor::Black | NamedColor::DimBlack => TerminalCellColor::rgb(0x1F, 0x1D, 0x1A),
+                NamedColor::Black | NamedColor::DimBlack => {
+                    TerminalCellColor::rgb(0x1F, 0x1D, 0x1A)
+                }
                 NamedColor::Red | NamedColor::DimRed => TerminalCellColor::rgb(0xCC, 0x4B, 0x3F),
-                NamedColor::Green | NamedColor::DimGreen => TerminalCellColor::rgb(0x23, 0x84, 0x5A),
-                NamedColor::Yellow | NamedColor::DimYellow => TerminalCellColor::rgb(0xC7, 0x7A, 0x12),
+                NamedColor::Green | NamedColor::DimGreen => {
+                    TerminalCellColor::rgb(0x23, 0x84, 0x5A)
+                }
+                NamedColor::Yellow | NamedColor::DimYellow => {
+                    TerminalCellColor::rgb(0xC7, 0x7A, 0x12)
+                }
                 NamedColor::Blue | NamedColor::DimBlue => TerminalCellColor::rgb(0x3E, 0x6D, 0xB5),
-                NamedColor::Magenta | NamedColor::DimMagenta => TerminalCellColor::rgb(0x8A, 0x5D, 0x99),
+                NamedColor::Magenta | NamedColor::DimMagenta => {
+                    TerminalCellColor::rgb(0x8A, 0x5D, 0x99)
+                }
                 NamedColor::Cyan | NamedColor::DimCyan => TerminalCellColor::rgb(0x3F, 0x6A, 0x8A),
-                NamedColor::White | NamedColor::DimWhite => TerminalCellColor::rgb(0x85, 0x7F, 0x72),
+                NamedColor::White | NamedColor::DimWhite => {
+                    TerminalCellColor::rgb(0x85, 0x7F, 0x72)
+                }
                 NamedColor::BrightBlack => TerminalCellColor::rgb(0xA1, 0x9C, 0x91),
                 NamedColor::BrightRed => TerminalCellColor::rgb(0xD9, 0x60, 0x4E),
                 NamedColor::BrightGreen => TerminalCellColor::rgb(0x4E, 0x8A, 0x6E),

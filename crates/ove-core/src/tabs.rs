@@ -326,9 +326,11 @@ impl TabManager {
     /// Opens a code tab or activates the existing tab for `relative_path`.
     /// Returns `(tab_id, was_newly_created)`.
     pub fn open_code_tab(&mut self, code: CodeTab) -> (TabId, bool) {
-        if let Some(existing) = self.tabs.iter().find(|t| {
-            matches!(&t.kind, TabKind::Code(c) if c.relative_path == code.relative_path)
-        }) {
+        if let Some(existing) = self
+            .tabs
+            .iter()
+            .find(|t| matches!(&t.kind, TabKind::Code(c) if c.relative_path == code.relative_path))
+        {
             let id = existing.id;
             self.active_id = Some(id);
             return (id, false);
@@ -352,9 +354,11 @@ impl TabManager {
 
     /// Opens a diff tab or activates the existing diff tab for `relative_path`.
     pub fn open_diff_tab(&mut self, diff: DiffTab) -> (TabId, bool) {
-        if let Some(existing) = self.tabs.iter_mut().find(|t| {
-            matches!(&t.kind, TabKind::Diff(d) if d.relative_path == diff.relative_path)
-        }) {
+        if let Some(existing) = self
+            .tabs
+            .iter_mut()
+            .find(|t| matches!(&t.kind, TabKind::Diff(d) if d.relative_path == diff.relative_path))
+        {
             let id = existing.id;
             existing.kind = TabKind::Diff(diff);
             self.active_id = Some(id);
@@ -470,7 +474,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn edit_savepoint_tracker_clears_dirty_on_undo_to_savepoint_and_invalidates_branched_savepoint() {
+    fn edit_savepoint_tracker_clears_dirty_on_undo_to_savepoint_and_invalidates_branched_savepoint()
+    {
         let mut tracker = EditSavepointTracker::clean(10, 10);
         assert!(!tracker.is_dirty());
         assert_eq!(tracker.current_revision(), 0);
@@ -506,7 +511,10 @@ mod tests {
         assert!(tracker.could_match_saved_len(14));
         assert!(!tracker.could_match_saved_len(13));
         assert!(tracker.record_undo());
-        assert!(tracker.is_dirty(), "branched edit invalidated old savepoint");
+        assert!(
+            tracker.is_dirty(),
+            "branched edit invalidated old savepoint"
+        );
         assert!(tracker.record_edit());
         tracker.snap_to_savepoint();
         assert!(!tracker.is_dirty(), "re-anchored savepoint clears dirty");

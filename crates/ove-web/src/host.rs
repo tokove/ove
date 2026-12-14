@@ -774,7 +774,9 @@ impl WebSurfaceHost {
                     drop(_web_context);
                     return true;
                 }
-                NativeBackend::Pending { .. } | NativeBackend::Failed(_) | NativeBackend::Disposed => {
+                NativeBackend::Pending { .. }
+                | NativeBackend::Failed(_)
+                | NativeBackend::Disposed => {
                     return false;
                 }
             }
@@ -1086,10 +1088,11 @@ impl WebSurfaceHost {
 
                 match built {
                     Ok(raw_webview) => {
-                        let events = crate::platform::windows_events::NativeEventSubscriptions::attach(
-                            &raw_webview,
-                            nav_state.clone(),
-                        );
+                        let events =
+                            crate::platform::windows_events::NativeEventSubscriptions::attach(
+                                &raw_webview,
+                                nav_state.clone(),
+                            );
                         let view = WebView::new(raw_webview, window, cx);
                         let _ = view.set_theme(wry::Theme::Light);
                         let mut events_slot = Some(events);
@@ -1269,12 +1272,7 @@ impl Render for WebSurfaceHost {
                             .text_color(rgb(0xB9493A))
                             .child("Could not open the webpage"),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x857F72))
-                            .child(err.clone()),
-                    )
+                    .child(div().text_xs().text_color(rgb(0x857F72)).child(err.clone()))
                     .into_any_element(),
                 NativeBackend::Disposed => div().size_full().bg(rgb(0xFFFEFB)).into_any_element(),
             }
@@ -1330,7 +1328,9 @@ impl Render for WebSurfaceHost {
 
 #[cfg(test)]
 mod tests {
-    use super::{SharedNavState, next_zoom_percent, web_error_status_label, zoom_factor_to_percent};
+    use super::{
+        SharedNavState, next_zoom_percent, web_error_status_label, zoom_factor_to_percent,
+    };
 
     #[::core::prelude::v1::test]
     fn nav_state_tracks_spa_source_history_loading_and_dirty_flag() {

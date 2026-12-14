@@ -45,11 +45,7 @@ impl LineEnding {
                 }
             }
         }
-        if has_crlf {
-            Self::Crlf
-        } else {
-            Self::Lf
-        }
+        if has_crlf { Self::Crlf } else { Self::Lf }
     }
 
     /// Normalizes line breaks for uniform `Lf` / `Crlf` files so saving a pure CRLF file
@@ -342,7 +338,8 @@ pub fn read_code_file_with_limit(path: &Path, limit_bytes: u64) -> anyhow::Resul
         });
     }
 
-    let mut file = fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut file =
+        fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut bytes = Vec::with_capacity(size_bytes.min(64 * 1024) as usize);
     file.read_to_end(&mut bytes)
         .with_context(|| format!("failed to read {}", path.display()))?;
@@ -587,9 +584,10 @@ pub fn resolve_workspace_rel_path(root: &Path, rel: &str) -> anyhow::Result<(Str
                 if text == ".git" {
                     bail!("modifying .git internals is not allowed");
                 }
-                if text.chars().any(|c| {
-                    c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
-                }) || text.ends_with('.')
+                if text
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+                    || text.ends_with('.')
                     || text.ends_with(' ')
                 {
                     bail!("invalid name: {text}");
@@ -661,7 +659,10 @@ pub fn delete_in_workspace(root: &Path, rel: &str) -> anyhow::Result<String> {
         bail!("the selected path changed during normalization: {rel}");
     }
     // Resolve the parent only: deleting a symlink must recycle the link itself.
-    let parent = full.parent().context("missing parent directory")?.canonicalize()?;
+    let parent = full
+        .parent()
+        .context("missing parent directory")?
+        .canonicalize()?;
     if !parent.starts_with(root.canonicalize()?) {
         bail!("path must stay inside workspace: {rel}");
     }
@@ -790,7 +791,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("ove_files_{tag}_{}_{nanos}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ove_files_{tag}_{}_{nanos}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -808,9 +810,24 @@ mod tests {
 
         let index = ProjectIndex::build(&dir, 1000);
         assert_eq!(index.file_paths, vec!["Cargo.toml", "src/main.rs"]);
-        assert!(index.tree.iter().any(|e| e.is_dir && e.relative_path == "empty_folder"));
-        assert!(index.tree.iter().any(|e| e.is_dir && e.relative_path == "empty_folder/nested_empty"));
-        assert!(!index.tree.iter().any(|e| e.relative_path.starts_with(".git")));
+        assert!(
+            index
+                .tree
+                .iter()
+                .any(|e| e.is_dir && e.relative_path == "empty_folder")
+        );
+        assert!(
+            index
+                .tree
+                .iter()
+                .any(|e| e.is_dir && e.relative_path == "empty_folder/nested_empty")
+        );
+        assert!(
+            !index
+                .tree
+                .iter()
+                .any(|e| e.relative_path.starts_with(".git"))
+        );
         assert_eq!(language_from_path("src/main.rs"), "rust");
         assert_eq!(language_from_path("cmd/app.go"), "go");
 
@@ -934,9 +951,16 @@ mod tests {
                 .env("XDG_DATA_HOME", &dir)
                 .output()
                 .unwrap();
-            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
             assert_eq!(fs::read(dir.join("Trash/files/a.rs")).unwrap(), b"file");
-            assert_eq!(fs::read(dir.join("Trash/files/notes/b.rs")).unwrap(), b"folder");
+            assert_eq!(
+                fs::read(dir.join("Trash/files/notes/b.rs")).unwrap(),
+                b"folder"
+            );
             fs::remove_dir_all(dir).unwrap();
             return;
         }
@@ -986,7 +1010,10 @@ mod tests {
             save_code_file_checked(&file, "v4_editor\n", "v3_editor\n", false).unwrap(),
             SaveCheckOutcome::DiskConflict
         );
-        assert!(!file.exists(), "non-force save must not recreate deleted file");
+        assert!(
+            !file.exists(),
+            "non-force save must not recreate deleted file"
+        );
 
         // Explicit forced overwrite (Overwrite Disk) recreates even if parent dir was removed.
         let nested = dir.join("removed_sub").join("nested.rs");
@@ -1161,7 +1188,10 @@ mod tests {
     fn logical_line_end_col_and_indent_handles_spaces_tabs_crlf_cjk_and_emoji() {
         // Space-indented CRLF lines + CJK + 4-byte emoji (1 Unicode scalar char each)
         let text = "fn main() {\r\n    let s = \"你好🚀\";\r\n\t\treturn;\r\n}";
-        assert_eq!(logical_line_end_col_and_indent(text, 0), (11, String::new()));
+        assert_eq!(
+            logical_line_end_col_and_indent(text, 0),
+            (11, String::new())
+        );
         assert_eq!(
             logical_line_end_col_and_indent(text, 1),
             (18, "    ".to_string())

@@ -84,9 +84,18 @@ enum ZoomRegion {
 fn next_panel_zoom(current: u16, increase: bool) -> u16 {
     const LEVELS: [u16; 8] = [75, 80, 90, 100, 110, 125, 150, 175];
     if increase {
-        LEVELS.iter().copied().find(|&level| level > current).unwrap_or(175)
+        LEVELS
+            .iter()
+            .copied()
+            .find(|&level| level > current)
+            .unwrap_or(175)
     } else {
-        LEVELS.iter().rev().copied().find(|&level| level < current).unwrap_or(75)
+        LEVELS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&level| level < current)
+            .unwrap_or(75)
     }
 }
 
@@ -349,7 +358,11 @@ impl RecentHistory {
                 .filter(|s| !s.is_empty())
             {
                 *label_counts.entry(q.to_lowercase()).or_insert(0) += 1;
-            } else if let Some(t) = entry.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            } else if let Some(t) = entry
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
                 *label_counts.entry(t.to_lowercase()).or_insert(0) += 1;
             }
@@ -371,7 +384,11 @@ impl RecentHistory {
                     }
                     return q.to_string();
                 }
-                if let Some(t) = entry.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                if let Some(t) = entry
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     && label_counts.get(&t.to_lowercase()).copied().unwrap_or(0) == 1
                 {
                     return t.to_string();
@@ -522,12 +539,16 @@ pub(crate) fn build_visible_tree_rows(
     file_action: Option<&FileTreeAction>,
     has_action_error: bool,
 ) -> Vec<VisibleTreeRow> {
-    let mut rows = Vec::with_capacity(if root_collapsed { 4 } else { tree.len().min(512) + 4 });
+    let mut rows = Vec::with_capacity(if root_collapsed {
+        4
+    } else {
+        tree.len().min(512) + 4
+    });
     rows.push(VisibleTreeRow::Root);
 
     if let Some(action) = file_action
         && let FileTreeAction::NewFile { parent_dir: None }
-            | FileTreeAction::NewFolder { parent_dir: None } = action
+        | FileTreeAction::NewFolder { parent_dir: None } = action
     {
         let is_dir = matches!(action, FileTreeAction::NewFolder { .. });
         rows.push(VisibleTreeRow::InlineInput { depth: 1, is_dir });
@@ -1304,7 +1325,8 @@ impl AutoSaveScheduler {
         current_target_path: &std::path::Path,
     ) -> Option<PendingFormattedSave> {
         let pending = self.pending_formatted.remove(&tab_id)?;
-        if pending.edit_version == current_edit_version && pending.target_path == current_target_path
+        if pending.edit_version == current_edit_version
+            && pending.target_path == current_target_path
         {
             Some(pending)
         } else {
@@ -1602,7 +1624,10 @@ impl OveWorkbench {
         let layout_state_path = dirs::data_local_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("ove")
-            .join(format!("layout-v2-{:x}.json", stable_hash(&config.workspace_root)));
+            .join(format!(
+                "layout-v2-{:x}.json",
+                stable_hash(&config.workspace_root)
+            ));
         let layout_state = WorkspaceLayoutState::load_or_default(&layout_state_path);
         let next_terminal_id = layout_state
             .terminal_tree
@@ -1867,7 +1892,11 @@ impl OveWorkbench {
     }
 
     pub(crate) fn workspace_icon_asset(&self) -> &'static str {
-        let name = self.workspace_root.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        let name = self
+            .workspace_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
         file_icon_asset(name, None, true, self.root_collapsed)
     }
 
@@ -1881,9 +1910,7 @@ impl OveWorkbench {
             }
             return format!("~/{rel_s}");
         }
-        self.workspace_root
-            .to_string_lossy()
-            .replace('\\', "/")
+        self.workspace_root.to_string_lossy().replace('\\', "/")
     }
 
     pub fn active_code_rel_path(&self) -> Option<String> {
@@ -2045,11 +2072,7 @@ impl OveWorkbench {
                             .or_insert_with(|| EditSavepointTracker::clean(0, 0));
                         let rope = state.read(cx).text();
                         let cur_bytes = rope.len();
-                        if let Some(tab) = this
-                            .tabs
-                            .tabs()
-                            .iter()
-                            .find(|t| t.id == tab_id)
+                        if let Some(tab) = this.tabs.tabs().iter().find(|t| t.id == tab_id)
                             && let TabKind::Code(code) = &tab.kind
                         {
                             reconcile_editor_dirty_after_change(
@@ -2259,11 +2282,19 @@ impl OveWorkbench {
         self.latest_format_seq.remove(&tab_id);
         let current_edit_ver = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
         let res = if let Some(path) = self.code_tab_path(tab_id)
-            && let Some(pending) = self
-                .auto_save_scheduler
-                .take_valid_pending_formatted(tab_id, current_edit_ver, &path)
-        {
-            self.commit_formatted_save(tab_id, pending, true, SaveOrigin::ForceOverwrite, window, cx)
+            && let Some(pending) = self.auto_save_scheduler.take_valid_pending_formatted(
+                tab_id,
+                current_edit_ver,
+                &path,
+            ) {
+            self.commit_formatted_save(
+                tab_id,
+                pending,
+                true,
+                SaveOrigin::ForceOverwrite,
+                window,
+                cx,
+            )
         } else {
             self.save_code_tab_inner(tab_id, true, SaveOrigin::ForceOverwrite, cx)
         };
@@ -2286,11 +2317,9 @@ impl OveWorkbench {
         };
         let meta = match self.tabs.tabs().iter().find(|t| t.id == tab_id) {
             Some(tab) => match &tab.kind {
-                TabKind::Code(code) => Some((
-                    code.path.clone(),
-                    code.language.clone(),
-                    code.disk_conflict,
-                )),
+                TabKind::Code(code) => {
+                    Some((code.path.clone(), code.language.clone(), code.disk_conflict))
+                }
                 _ => None,
             },
             None => None,
@@ -2317,9 +2346,9 @@ impl OveWorkbench {
         }
 
         let edit_version = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
-        if let Some(cached) = self
-            .auto_save_scheduler
-            .take_valid_pending_formatted(tab_id, edit_version, &path)
+        if let Some(cached) =
+            self.auto_save_scheduler
+                .take_valid_pending_formatted(tab_id, edit_version, &path)
         {
             if cached.skipped_formatter.is_none() {
                 self.latest_format_seq.remove(&tab_id);
@@ -2377,11 +2406,7 @@ impl OveWorkbench {
         }
     }
 
-    pub fn format_and_save_active_code_tab(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn format_and_save_active_code_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.tabs.active_id()
             && self.code_editors.contains_key(&id)
         {
@@ -2398,18 +2423,14 @@ impl OveWorkbench {
     ) -> bool {
         let current_edit_ver = self.tab_edit_versions.get(&tab_id).copied().unwrap_or(0);
         if let Some(path) = self.code_tab_path(tab_id)
-            && let Some(pending) = self
-                .auto_save_scheduler
-                .take_valid_pending_formatted(tab_id, current_edit_ver, &path)
-        {
-            let res = self.commit_formatted_save(
+            && let Some(pending) = self.auto_save_scheduler.take_valid_pending_formatted(
                 tab_id,
-                pending,
-                false,
-                SaveOrigin::Auto,
-                window,
-                cx,
-            );
+                current_edit_ver,
+                &path,
+            )
+        {
+            let res =
+                self.commit_formatted_save(tab_id, pending, false, SaveOrigin::Auto, window, cx);
             return self.apply_post_save_close_action(tab_id, res, window, cx);
         }
 
@@ -2777,7 +2798,9 @@ impl OveWorkbench {
                 }
                 self.code_savepoints
                     .entry(tab_id)
-                    .or_insert_with(|| EditSavepointTracker::clean(saved_buf_bytes, saved_disk_bytes))
+                    .or_insert_with(|| {
+                        EditSavepointTracker::clean(saved_buf_bytes, saved_disk_bytes)
+                    })
                     .mark_saved(saved_buf_bytes, saved_disk_bytes);
                 self.bg_disk_sync_state
                     .lock()
@@ -3033,7 +3056,8 @@ impl OveWorkbench {
     }
 
     pub fn visible_web_zoom_toast(&self, tab_id: TabId) -> Option<u16> {
-        self.web_zoom_toasts.visible_percent(tab_id, self.current_tick)
+        self.web_zoom_toasts
+            .visible_percent(tab_id, self.current_tick)
     }
 
     pub fn web_zoom_reset(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
@@ -3374,9 +3398,9 @@ impl OveWorkbench {
         }
         let current_edit_ver = self.tab_edit_versions.get(&id).copied().unwrap_or(0);
         if let Some(path) = self.code_tab_path(id)
-            && let Some(pending) = self
-                .auto_save_scheduler
-                .take_valid_pending_formatted(id, current_edit_ver, &path)
+            && let Some(pending) =
+                self.auto_save_scheduler
+                    .take_valid_pending_formatted(id, current_edit_ver, &path)
         {
             self.commit_formatted_save(id, pending, false, SaveOrigin::ManualDirect, window, cx)
         } else {
@@ -3866,12 +3890,14 @@ impl OveWorkbench {
 
     fn focus_file_action_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_all_webview_focus(cx);
-        self.file_action_input.update(cx, |s, cx| s.focus(window, cx));
+        self.file_action_input
+            .update(cx, |s, cx| s.focus(window, cx));
         let weak = cx.entity().downgrade();
         window.defer(cx, move |window, cx| {
             let _ = weak.update(cx, |this, cx| {
                 if this.file_action.is_some() {
-                    this.file_action_input.update(cx, |s, cx| s.focus(window, cx));
+                    this.file_action_input
+                        .update(cx, |s, cx| s.focus(window, cx));
                 }
             });
         });
@@ -3963,9 +3989,14 @@ impl OveWorkbench {
         self.cancel_file_tree_action(cx);
         self.focus_files(window, cx);
 
-        let dirty = self.dirty_tabs_for_delete_target(&target).into_iter().next();
+        let dirty = self
+            .dirty_tabs_for_delete_target(&target)
+            .into_iter()
+            .next();
         let generation = self.workspace_generation;
-        let version = dirty.as_ref().and_then(|(id, _)| self.tab_edit_versions.get(id).copied());
+        let version = dirty
+            .as_ref()
+            .and_then(|(id, _)| self.tab_edit_versions.get(id).copied());
         let receiver = if let Some((_, path)) = &dirty {
             window.prompt(
                 PromptLevel::Warning,
@@ -4012,7 +4043,9 @@ impl OveWorkbench {
                             _ => return,
                         }
                         // Autosave or an external change may have resolved the prompt.
-                        if this.dirty_tabs_for_delete_target(&target).contains(&(id, path))
+                        if this
+                            .dirty_tabs_for_delete_target(&target)
+                            .contains(&(id, path))
                             && this.tab_edit_versions.get(&id).copied() == version
                         {
                             if choice == 1 {
@@ -4110,7 +4143,8 @@ impl OveWorkbench {
                     Err(err) => {
                         self.file_action_error = Some(format_file_tree_error(&err));
                         self.rebuild_visible_tree_rows();
-                        self.file_action_input.update(cx, |s, cx| s.focus(window, cx));
+                        self.file_action_input
+                            .update(cx, |s, cx| s.focus(window, cx));
                     }
                 }
             }
@@ -4132,7 +4166,8 @@ impl OveWorkbench {
                     Err(err) => {
                         self.file_action_error = Some(format_file_tree_error(&err));
                         self.rebuild_visible_tree_rows();
-                        self.file_action_input.update(cx, |s, cx| s.focus(window, cx));
+                        self.file_action_input
+                            .update(cx, |s, cx| s.focus(window, cx));
                     }
                 }
             }
@@ -4174,11 +4209,8 @@ impl OveWorkbench {
                                         });
                                     }
                                 }
-                                tab.title = next_rel
-                                    .rsplit('/')
-                                    .next()
-                                    .unwrap_or(&next_rel)
-                                    .to_string();
+                                tab.title =
+                                    next_rel.rsplit('/').next().unwrap_or(&next_rel).to_string();
                                 code.relative_path = next_rel;
                                 renamed_tab = Some((code.dirty, code.disk_conflict));
                             }
@@ -4199,7 +4231,8 @@ impl OveWorkbench {
                     Err(err) => {
                         self.file_action_error = Some(format_file_tree_error(&err));
                         self.rebuild_visible_tree_rows();
-                        self.file_action_input.update(cx, |s, cx| s.focus(window, cx));
+                        self.file_action_input
+                            .update(cx, |s, cx| s.focus(window, cx));
                     }
                 }
             }
@@ -4619,9 +4652,8 @@ impl OveWorkbench {
     pub fn open_fresh_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fresh_id = self.next_terminal_id;
         self.next_terminal_id += 1;
-        self.layout_state.terminal_tree = Some(ove_core::TerminalLayoutNode::Leaf {
-            pane_id: fresh_id,
-        });
+        self.layout_state.terminal_tree =
+            Some(ove_core::TerminalLayoutNode::Leaf { pane_id: fresh_id });
         let root = self.workspace_root.clone();
         let pane = cx.new(|cx| TerminalPaneView::new(fresh_id, root, self.terminal_zoom, cx));
         let focus = pane.read(cx).focus_handle(cx);
@@ -4696,12 +4728,7 @@ impl OveWorkbench {
         }
     }
 
-    fn close_terminal_pane(
-        &mut self,
-        pane_id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn close_terminal_pane(&mut self, pane_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_subscriptions.remove(&pane_id);
         if let Some(pane) = self.terminal_panes.remove(&pane_id) {
             pane.update(cx, |view, _| view.shutdown());
@@ -5074,9 +5101,8 @@ impl OveWorkbench {
                             code.eol = item.eol;
                         }
                         if let Some(editor) = self.code_editors.get(&tab_id).cloned() {
-                            editor.update(cx, |s, cx| {
-                                s.set_value(item.content.clone(), window, cx)
-                            });
+                            editor
+                                .update(cx, |s, cx| s.set_value(item.content.clone(), window, cx));
                             let buf_bytes = editor.read(cx).text().len();
                             self.pending_editor_history_op.remove(&tab_id);
                             self.code_savepoints
@@ -5222,9 +5248,7 @@ impl OveWorkbench {
                             });
                         }
                     }
-                    let next = state
-                        .lock()
-                        .finish_batch(run_gen, batch_epoch, read_items);
+                    let next = state.lock().finish_batch(run_gen, batch_epoch, read_items);
                     match next {
                         Some(next_job) => current = next_job,
                         None => break,
@@ -5318,25 +5342,28 @@ impl OveWorkbench {
         if !line.ends_with('\n') {
             line.push('\n');
             if start != 0 {
-                delete_start -= if text[..start].ends_with("\r\n") { 2 } else { 1 };
+                delete_start -= if text[..start].ends_with("\r\n") {
+                    2
+                } else {
+                    1
+                };
             }
         }
-        let range = text[..delete_start].encode_utf16().count()
-            ..text[..end].encode_utf16().count();
+        let range = text[..delete_start].encode_utf16().count()..text[..end].encode_utf16().count();
         cx.write_to_clipboard(ClipboardItem::new_string(line));
         editor.update(cx, |state, cx| {
             <EditorState as EntityInputHandler>::replace_text_in_range(
-                state, Some(range), "", window, cx,
+                state,
+                Some(range),
+                "",
+                window,
+                cx,
             );
         });
         true
     }
 
-    pub(crate) fn mark_pending_editor_history_op(
-        &mut self,
-        tab_id: TabId,
-        op: EditorHistoryOp,
-    ) {
+    pub(crate) fn mark_pending_editor_history_op(&mut self, tab_id: TabId, op: EditorHistoryOp) {
         if self.code_editors.contains_key(&tab_id) {
             self.pending_editor_history_op.insert(tab_id, op);
         }
@@ -5510,10 +5537,12 @@ impl OveWorkbench {
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let ws_path = self.workspace_display_path();
-        let git_branch = self
-            .git_summary
-            .is_git_repo
-            .then(|| self.git_summary.branch.clone().unwrap_or_else(|| "HEAD".to_string()));
+        let git_branch = self.git_summary.is_git_repo.then(|| {
+            self.git_summary
+                .branch
+                .clone()
+                .unwrap_or_else(|| "HEAD".to_string())
+        });
 
         // Titlebar: height 34px, bg `--panel`, border-bottom `--border`
         div()
@@ -5582,7 +5611,12 @@ impl OveWorkbench {
                     )
             })
             // Draggable spacer
-            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
             // Windows 46×34 window controls with 10×10 1px-stroke SVGs
             .child(
                 div()
@@ -5595,7 +5629,11 @@ impl OveWorkbench {
                     .justify_center()
                     .hover(|s| s.bg(p.hover))
                     .on_click(|_, window, _| window.minimize_window())
-                    .child(ove_custom_svg("ove-icons/wc-min.svg", 10., rgb(0x3B372F).into())),
+                    .child(ove_custom_svg(
+                        "ove-icons/wc-min.svg",
+                        10.,
+                        rgb(0x3B372F).into(),
+                    )),
             )
             .child(
                 div()
@@ -5608,7 +5646,11 @@ impl OveWorkbench {
                     .justify_center()
                     .hover(|s| s.bg(p.hover))
                     .on_click(|_, window, _| window.zoom_window())
-                    .child(ove_custom_svg("ove-icons/wc-max.svg", 10., rgb(0x3B372F).into())),
+                    .child(ove_custom_svg(
+                        "ove-icons/wc-max.svg",
+                        10.,
+                        rgb(0x3B372F).into(),
+                    )),
             )
             .child(
                 div()
@@ -5658,14 +5700,17 @@ impl OveWorkbench {
         let scaled = |value| px(value * f32::from(self.terminal_zoom) / 100.0);
         let pane_count = self.terminal_panes.len();
         let avail_w = self.layout_state.terminal_dock_width.max(260.0);
-        let avail_h = (f32::from(window.viewport_size().height) - 34.0 - 26.0 - f32::from(scaled(32.))).max(200.0);
+        let avail_h =
+            (f32::from(window.viewport_size().height) - 34.0 - 26.0 - f32::from(scaled(32.)))
+                .max(200.0);
         let term_rev = self.terminal_layout_rev;
         let weak_wb = cx.entity().downgrade();
-        let on_ratio_change: Arc<dyn Fn(&[bool], f32, &mut App)> = Arc::new(move |path, ratio, cx| {
-            let _ = weak_wb.update(cx, |this, _| {
-                this.update_terminal_split_ratio(path, ratio);
+        let on_ratio_change: Arc<dyn Fn(&[bool], f32, &mut App)> =
+            Arc::new(move |path, ratio, cx| {
+                let _ = weak_wb.update(cx, |this, _| {
+                    this.update_terminal_split_ratio(path, ratio);
+                });
             });
-        });
 
         div()
             .id("ove-right-terminal-col")
@@ -5709,65 +5754,67 @@ impl OveWorkbench {
                     ),
             )
             // Resizable terminal split panes or empty-dock launch prompt
-            .child(if let Some(tree) = self.layout_state.terminal_tree.as_ref()
-                && !self.terminal_panes.is_empty()
-            {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(render_terminal_split_tree(
-                        tree,
-                        &self.terminal_panes,
-                        "root".to_string(),
-                        Vec::new(),
-                        avail_w,
-                        avail_h,
-                        term_rev,
-                        on_ratio_change,
-                    ))
-                    .into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px(px(16.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.))
-                    .child(ove_icon(IconName::Terminal, 22., p.dim))
-                    .child(
-                        div()
-                            .text_size(scaled(12.))
-                            .text_color(p.muted)
-                            .child("No active terminal session"),
-                    )
-                    .child(
-                        div()
-                            .id("term-open-fresh-btn")
-                            .h(px(28.))
-                            .px(px(12.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .bg(p.accent)
-                            .hover(|s| s.bg(p.accent2))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(scaled(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xFFFFFF))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_fresh_terminal(window, cx);
-                            }))
-                            .child(ove_icon(IconName::Terminal, 13., rgb(0xFFFFFF).into()))
-                            .child("Open Terminal"),
-                    )
-                    .into_any_element()
-            })
+            .child(
+                if let Some(tree) = self.layout_state.terminal_tree.as_ref()
+                    && !self.terminal_panes.is_empty()
+                {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(render_terminal_split_tree(
+                            tree,
+                            &self.terminal_panes,
+                            "root".to_string(),
+                            Vec::new(),
+                            avail_w,
+                            avail_h,
+                            term_rev,
+                            on_ratio_change,
+                        ))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px(px(16.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.))
+                        .child(ove_icon(IconName::Terminal, 22., p.dim))
+                        .child(
+                            div()
+                                .text_size(scaled(12.))
+                                .text_color(p.muted)
+                                .child("No active terminal session"),
+                        )
+                        .child(
+                            div()
+                                .id("term-open-fresh-btn")
+                                .h(px(28.))
+                                .px(px(12.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .bg(p.accent)
+                                .hover(|s| s.bg(p.accent2))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(scaled(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xFFFFFF))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_fresh_terminal(window, cx);
+                                }))
+                                .child(ove_icon(IconName::Terminal, 13., rgb(0xFFFFFF).into()))
+                                .child("Open Terminal"),
+                        )
+                        .into_any_element()
+                },
+            )
     }
 
     fn render_close_prompt(&self, id: TabId, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5915,10 +5962,8 @@ impl OveWorkbench {
                             .map(|_| "Error".to_string())
                             .or(snapshot.last_nav_error)
                     });
-                    let title = error.map_or_else(
-                        || w.title.clone(),
-                        |error| format!("{} · {error}", w.title),
-                    );
+                    let title = error
+                        .map_or_else(|| w.title.clone(), |error| format!("{} · {error}", w.title));
                     (title, "Web".to_string(), None)
                 }
                 TabKind::Code(c) => {
@@ -6034,7 +6079,11 @@ impl OveWorkbench {
                     .child(ove_icon(
                         IconName::Terminal,
                         13.,
-                        if self.show_terminals { p.accent2 } else { p.muted },
+                        if self.show_terminals {
+                            p.accent2
+                        } else {
+                            p.muted
+                        },
                     )),
             )
     }
@@ -6065,7 +6114,10 @@ impl Render for OveWorkbench {
             .then_some(self.files_context_menu.as_ref())
             .flatten()
             .map(|(target, position)| {
-                (target.clone(), files_context_menu_bounds(target, *position, window.viewport_size()))
+                (
+                    target.clone(),
+                    files_context_menu_bounds(target, *position, window.viewport_size()),
+                )
             });
         let menu_bounds = files_context_menu.as_ref().map(|(_, bounds)| *bounds);
 
@@ -6138,7 +6190,6 @@ impl Render for OveWorkbench {
                         zoom_owner.clone(),
                     )),
             );
-
 
         div()
             .id("ove-root")
@@ -6260,7 +6311,10 @@ pub(crate) fn should_dismiss_file_action_on_outside_click(
     ) && input_value.trim().is_empty()
 }
 
-pub(crate) fn join_create_path(parent_dir: Option<&str>, name: &str) -> Result<String, &'static str> {
+pub(crate) fn join_create_path(
+    parent_dir: Option<&str>,
+    name: &str,
+) -> Result<String, &'static str> {
     let trimmed = name.trim().replace('\\', "/");
     let trimmed = trimmed.trim_matches('/');
     if trimmed.is_empty() {
@@ -6274,7 +6328,10 @@ pub(crate) fn join_create_path(parent_dir: Option<&str>, name: &str) -> Result<S
 }
 
 fn rename_selection(name: &str, is_dir: bool) -> std::ops::Range<usize> {
-    let end = name.rfind('.').filter(|&dot| !is_dir && dot > 0).unwrap_or(name.len());
+    let end = name
+        .rfind('.')
+        .filter(|&dot| !is_dir && dot > 0)
+        .unwrap_or(name.len());
     0..end
 }
 
@@ -6314,7 +6371,8 @@ pub(crate) fn collect_dirty_tabs_under_target(
     tabs.iter()
         .filter_map(|t| match &t.kind {
             TabKind::Code(c)
-                if c.dirty && (c.relative_path == target || c.relative_path.starts_with(&prefix)) =>
+                if c.dirty
+                    && (c.relative_path == target || c.relative_path.starts_with(&prefix)) =>
             {
                 Some((t.id, c.relative_path.clone()))
             }
@@ -6483,8 +6541,8 @@ mod web_focus_tests {
 
     #[::core::prelude::v1::test]
     fn bg_git_sync_state_never_loses_queued_refresh_across_thread_interleavings() {
-        use std::sync::{Arc, Barrier};
         use ove_core::GitDiffSummary;
+        use std::sync::{Arc, Barrier};
 
         let state = Arc::new(parking_lot::Mutex::new(BgGitSyncState::default()));
         let root = PathBuf::from("/repo");
@@ -6502,7 +6560,10 @@ mod web_focus_tests {
         let finished_run1_publish = Arc::new(Barrier::new(2));
         let proceed_run2 = Arc::new(Barrier::new(2));
 
-        let initial = state.lock().request(root.clone(), 1).expect("spawns worker");
+        let initial = state
+            .lock()
+            .request(root.clone(), 1)
+            .expect("spawns worker");
         let state_bg = state.clone();
         let b_enter = entered_run1.clone();
         let b_proc1 = proceed_run1.clone();
@@ -6633,11 +6694,8 @@ mod web_focus_tests {
         );
         assert!(resolve_rename_path("src/old.rs", "a/b.rs").is_err());
 
-        let mut collapsed = HashSet::from([
-            "a".to_string(),
-            "a/b".to_string(),
-            "other".to_string(),
-        ]);
+        let mut collapsed =
+            HashSet::from(["a".to_string(), "a/b".to_string(), "other".to_string()]);
         expand_ancestors(&mut collapsed, "a/b/file.rs");
         assert!(!collapsed.contains("a"));
         assert!(!collapsed.contains("a/b"));
@@ -6746,11 +6804,19 @@ mod web_focus_tests {
         );
         // Already in sync -> no-op.
         assert_eq!(
-            plan_address_bar_sync(false, "http://localhost:3000/spa", "http://localhost:3000/spa"),
+            plan_address_bar_sync(
+                false,
+                "http://localhost:3000/spa",
+                "http://localhost:3000/spa"
+            ),
             AddressBarSyncAction::Noop
         );
         assert_eq!(
-            plan_address_bar_sync(true, "http://localhost:3000/spa", "http://localhost:3000/spa"),
+            plan_address_bar_sync(
+                true,
+                "http://localhost:3000/spa",
+                "http://localhost:3000/spa"
+            ),
             AddressBarSyncAction::Noop
         );
     }
@@ -7069,7 +7135,8 @@ mod web_focus_tests {
         );
 
         // 3. Collapsing root hides all 40,000+ entries immediately.
-        let root_closed = super::build_visible_tree_rows(&tree, true, &HashSet::new(), true, None, false);
+        let root_closed =
+            super::build_visible_tree_rows(&tree, true, &HashSet::new(), true, None, false);
         assert_eq!(root_closed, vec![super::VisibleTreeRow::Root]);
     }
 
@@ -7100,11 +7167,8 @@ mod web_focus_tests {
 
         // Case-insensitive matching (Windows watcher casing variance) selects matching open tab.
         let changed = HashSet::from(["SRC/LIB.RS".to_string(), "unopened.rs".to_string()]);
-        let targets = super::filter_open_code_tabs_for_changed_paths_with_case(
-            &tabs,
-            Some(&changed),
-            true,
-        );
+        let targets =
+            super::filter_open_code_tabs_for_changed_paths_with_case(&tabs, Some(&changed), true);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].0, "src/lib.rs");
 
@@ -7170,12 +7234,18 @@ mod web_focus_tests {
         // BgDiskSyncState coalesces overlapping batches into one worker and filters stale generations.
         let mut sync = super::BgDiskSyncState::default();
         let (gen1, ep1, _) = sync
-            .queue_targets(1, vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))])
+            .queue_targets(
+                1,
+                vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))],
+            )
             .expect("spawns worker");
         assert_eq!(gen1, 1);
         assert!(
-            sync.queue_targets(1, vec![("src/b.rs".into(), PathBuf::from("/repo/src/b.rs"))])
-                .is_none(),
+            sync.queue_targets(
+                1,
+                vec![("src/b.rs".into(), PathBuf::from("/repo/src/b.rs"))]
+            )
+            .is_none(),
             "while in-flight, new targets coalesce into trailing batch"
         );
         let (gen2, ep2, trailing_batch) = sync
@@ -7217,7 +7287,10 @@ mod web_focus_tests {
         // Interleaving 1: background worker starts and reads old V1, then user saves V2,
         // then worker finishes and tries to publish V1.
         let (gen1, ep1, _) = sync
-            .queue_targets(1, vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))])
+            .queue_targets(
+                1,
+                vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))],
+            )
             .expect("spawns worker");
         sync.invalidate_path("src/a.rs"); // User saves V2 (matches CodeTab::relative_path)
         assert!(
@@ -7240,7 +7313,10 @@ mod web_focus_tests {
         // Interleaving 2: background worker finishes publishing V2_old before UI tick drains,
         // then user saves V3 before take_completed runs.
         let (gen2, ep2, _) = sync
-            .queue_targets(1, vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))])
+            .queue_targets(
+                1,
+                vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))],
+            )
             .expect("spawns worker");
         assert!(
             sync.finish_batch(
@@ -7262,7 +7338,10 @@ mod web_focus_tests {
 
         // Subsequent external change V4 queued AFTER the save gets a newer epoch and IS delivered.
         let (gen3, ep3, _) = sync
-            .queue_targets(1, vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))])
+            .queue_targets(
+                1,
+                vec![("src/a.rs".into(), PathBuf::from("/repo/src/a.rs"))],
+            )
             .expect("spawns worker");
         assert!(
             sync.finish_batch(
@@ -7381,7 +7460,10 @@ mod web_focus_tests {
 
     #[::core::prelude::v1::test]
     fn files_mode_searches_domain_like_filenames_without_opening_web() {
-        assert_eq!(super::files_mode_search_intent("   "), super::SearchIntent::Empty);
+        assert_eq!(
+            super::files_mode_search_intent("   "),
+            super::SearchIntent::Empty
+        );
         assert_eq!(
             super::files_mode_search_intent("release.dev"),
             super::SearchIntent::FindFiles {
@@ -7436,8 +7518,7 @@ mod web_focus_tests {
             ""
         ));
         assert!(!super::should_dismiss_file_action_on_outside_click(
-            None,
-            ""
+            None, ""
         ));
     }
 
@@ -7551,7 +7632,10 @@ mod web_focus_tests {
             !sched.has_pending_formatted_save(6, 7, &path_renamed),
             "renaming target path must invalidate cached formatted result"
         );
-        assert_eq!(sched.take_valid_pending_formatted(6, 7, &path_renamed), None);
+        assert_eq!(
+            sched.take_valid_pending_formatted(6, 7, &path_renamed),
+            None
+        );
         assert!(!sched.has_pending_formatted_save(6, 7, &path_a));
 
         // Stopping retries (e.g. DiskConflict or write failure) preserves pending_formatted.
@@ -7590,7 +7674,14 @@ mod web_focus_tests {
 
         // Format result guard accepts matching workspace/edit/seq/path and rejects stale ones.
         assert!(super::should_apply_bg_format_result(
-            1, 1, 5, 5, 10, Some(10), &path_a, &path_a
+            1,
+            1,
+            5,
+            5,
+            10,
+            Some(10),
+            &path_a,
+            &path_a
         ));
         assert!(
             !super::should_apply_bg_format_result(1, 2, 5, 5, 10, Some(10), &path_a, &path_a),
@@ -7609,9 +7700,7 @@ mod web_focus_tests {
             "invalidated by Discard & Close or edit"
         );
         assert!(
-            !super::should_apply_bg_format_result(
-                1, 1, 5, 5, 10, Some(10), &path_a, &path_renamed
-            ),
+            !super::should_apply_bg_format_result(1, 1, 5, 5, 10, Some(10), &path_a, &path_renamed),
             "file renamed while formatter was running"
         );
 
@@ -7875,7 +7964,10 @@ mod web_focus_tests {
         // Scenario 4a: Save All & Quit with multiple files where one fails or conflicts keeps window open.
         assert_eq!(
             intents.begin_save_all_and_quit(
-                &[(10, SaveAttemptResult::Saved), (11, SaveAttemptResult::Failed)],
+                &[
+                    (10, SaveAttemptResult::Saved),
+                    (11, SaveAttemptResult::Failed)
+                ],
                 true,
             ),
             PostSaveCloseAction::None

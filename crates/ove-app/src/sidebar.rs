@@ -144,11 +144,7 @@ fn seg_button(
         } else {
             rgba(0x00000000).into()
         })
-        .bg(if is_on {
-            p.bg
-        } else {
-            rgba(0x00000000).into()
-        })
+        .bg(if is_on { p.bg } else { rgba(0x00000000).into() })
         .when(is_on, |btn| {
             btn.shadow(vec![BoxShadow {
                 color: rgba(0x00000008).into(),
@@ -272,7 +268,11 @@ fn render_visible_tree_range(
         wb.files_context_menu.as_ref(),
         Some((FilesContextMenuTarget::Root, _))
     );
-    let action_focused = wb.file_action_input.read(cx).focus_handle(cx).is_focused(window);
+    let action_focused = wb
+        .file_action_input
+        .read(cx)
+        .focus_handle(cx)
+        .is_focused(window);
     let action_error = wb.file_action_error.as_deref();
     let sidebar_w = wb.layout_state.sidebar_width / scale;
 
@@ -300,13 +300,7 @@ fn render_visible_tree_range(
                         } else {
                             rgba(0x00000000).into()
                         })
-                        .hover(move |s| {
-                            if root_menu_active {
-                                s
-                            } else {
-                                s.bg(p.hover)
-                            }
-                        })
+                        .hover(move |s| if root_menu_active { s } else { s.bg(p.hover) })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dismiss_files_context_menu(cx);
                             this.toggle_root_dir(cx);
@@ -339,10 +333,11 @@ fn render_visible_tree_range(
                                     p.dim,
                                 )),
                         )
-                        .child(div().mr(px(6.)).child(scaled_color_icon(
-                            wb.workspace_icon_asset(),
-                            scale,
-                        )))
+                        .child(
+                            div()
+                                .mr(px(6.))
+                                .child(scaled_color_icon(wb.workspace_icon_asset(), scale)),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -479,13 +474,7 @@ fn render_visible_tree_range(
                         .when(is_selected, |row| {
                             row.border_1().border_color(p.accent_border)
                         })
-                        .hover(move |s| {
-                            if is_selected {
-                                s
-                            } else {
-                                s.bg(p.hover)
-                            }
-                        })
+                        .hover(move |s| if is_selected { s } else { s.bg(p.hover) })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.dismiss_files_context_menu(cx);
                             if is_dir {
@@ -1406,10 +1395,14 @@ fn render_search_panel(
                         )
                         .into_any_element()
                 }
-                WebSearchTarget::Empty => {
-                    render_recent_list(&wb.recent_history, wb.layout_state.sidebar_width, scale, p, cx)
-                        .into_any_element()
-                }
+                WebSearchTarget::Empty => render_recent_list(
+                    &wb.recent_history,
+                    wb.layout_state.sidebar_width,
+                    scale,
+                    p,
+                    cx,
+                )
+                .into_any_element(),
             },
             SearchMode::Files => match intent {
                 SearchIntent::FindFiles { query } => render_fuzzy_matches(
@@ -1424,10 +1417,14 @@ fn render_search_panel(
                     cx,
                 )
                 .into_any_element(),
-                _ => {
-                    render_recent_list(&wb.recent_history, wb.layout_state.sidebar_width, scale, p, cx)
-                        .into_any_element()
-                }
+                _ => render_recent_list(
+                    &wb.recent_history,
+                    wb.layout_state.sidebar_width,
+                    scale,
+                    p,
+                    cx,
+                )
+                .into_any_element(),
             },
         })
 }
@@ -1462,7 +1459,13 @@ fn search_mode_pill(
             rgba(0x00000000).into()
         })
         .text_color(if active { p.text } else { p.muted })
-        .hover(move |s| if active { s } else { s.bg(p.hover).text_color(p.text) })
+        .hover(move |s| {
+            if active {
+                s
+            } else {
+                s.bg(p.hover).text_color(p.text)
+            }
+        })
         .on_click(on_click)
         .child(label)
 }
@@ -1633,7 +1636,6 @@ fn render_highlighted_name(
     }
     row
 }
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RecentSectionsVisibility {
@@ -1856,7 +1858,8 @@ fn render_recent_list(
                                             .child(ove_icon(IconName::Search, 12.5 * scale, p.dim))
                                             .into_any_element()
                                     } else {
-                                        scaled_color_icon("ove-icons/globe.svg", scale).into_any_element()
+                                        scaled_color_icon("ove-icons/globe.svg", scale)
+                                            .into_any_element()
                                     })
                                     .child(
                                         div()
@@ -1882,8 +1885,7 @@ fn render_recent_list(
                                             .group_hover(group_name, |s| s.opacity(1.0))
                                             .hover(move |s| s.bg(p.border))
                                             .tooltip(|window, cx| {
-                                                Tooltip::new("Remove from recent")
-                                                    .build(window, cx)
+                                                Tooltip::new("Remove from recent").build(window, cx)
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -1952,7 +1954,10 @@ pub(crate) fn files_context_menu_bounds(
         menu_width,
         menu_height,
     );
-    Bounds::new(point(px(left), px(top)), size(px(menu_width), px(menu_height)))
+    Bounds::new(
+        point(px(left), px(top)),
+        size(px(menu_width), px(menu_height)),
+    )
 }
 
 pub(crate) fn render_files_context_menu(
@@ -1995,10 +2000,16 @@ pub(crate) fn render_files_context_menu(
         FilesContextMenuTarget::Root => {
             menu = menu
                 .child(
-                    ctx_menu_row("ctx-root-new-file", IconName::FilePlus, "New File", p.text, p)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.begin_new_file_in(None, window, cx);
-                        })),
+                    ctx_menu_row(
+                        "ctx-root-new-file",
+                        IconName::FilePlus,
+                        "New File",
+                        p.text,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.begin_new_file_in(None, window, cx);
+                    })),
                 )
                 .child(
                     ctx_menu_row(
@@ -2013,11 +2024,17 @@ pub(crate) fn render_files_context_menu(
                     })),
                 )
                 .child(
-                    ctx_menu_row("ctx-root-refresh", IconName::RefreshCw, "Refresh", p.text, p)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dismiss_files_context_menu(cx);
-                            this.refresh_workspace_index(cx);
-                        })),
+                    ctx_menu_row(
+                        "ctx-root-refresh",
+                        IconName::RefreshCw,
+                        "Refresh",
+                        p.text,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dismiss_files_context_menu(cx);
+                        this.refresh_workspace_index(cx);
+                    })),
                 );
         }
         FilesContextMenuTarget::Dir(dir) => {
@@ -2027,10 +2044,16 @@ pub(crate) fn render_files_context_menu(
             let dir_del = dir;
             menu = menu
                 .child(
-                    ctx_menu_row("ctx-dir-new-file", IconName::FilePlus, "New File", p.text, p)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.begin_new_file_in(Some(dir_file.clone()), window, cx);
-                        })),
+                    ctx_menu_row(
+                        "ctx-dir-new-file",
+                        IconName::FilePlus,
+                        "New File",
+                        p.text,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.begin_new_file_in(Some(dir_file.clone()), window, cx);
+                    })),
                 )
                 .child(
                     ctx_menu_row(
@@ -2155,7 +2178,12 @@ fn render_inline_tree_input(
                 .child(div().w(px(1.)).h_full().bg(p.guide))
         }))
         .child(div().w(px(16.)).flex_none())
-        .child(div().mr(px(6.)).flex_none().child(scaled_color_icon(icon_asset, scale)))
+        .child(
+            div()
+                .mr(px(6.))
+                .flex_none()
+                .child(scaled_color_icon(icon_asset, scale)),
+        )
         .child(
             div()
                 .flex_1()
@@ -2301,7 +2329,8 @@ mod tests {
         assert!(x + 136.0 > 240.0);
 
         // Near window right edge (1200 + 6 + 136 = 1342 > 1274) -> flips left of cursor with 6px gap.
-        let (x_left, y_down) = compute_context_menu_origin(1200.0, 140.0, 1280.0, 800.0, 136.0, 114.0);
+        let (x_left, y_down) =
+            compute_context_menu_origin(1200.0, 140.0, 1280.0, 800.0, 136.0, 114.0);
         assert_eq!((x_left, y_down), (1058.0, 146.0));
         assert!(x_left + 136.0 <= 1200.0 - 6.0 + 0.01);
 

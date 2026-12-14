@@ -496,7 +496,12 @@ pub fn scaled_color_icon(asset_path: &'static str, scale: f32) -> Img {
 }
 
 /// Maps a file or folder name to its embedded SVG icon asset path.
-pub fn file_icon_asset(name: &str, ext: Option<&str>, is_dir: bool, collapsed: bool) -> &'static str {
+pub fn file_icon_asset(
+    name: &str,
+    ext: Option<&str>,
+    is_dir: bool,
+    collapsed: bool,
+) -> &'static str {
     let lower_name = name.to_ascii_lowercase();
     if is_dir {
         return match lower_name.as_str() {
@@ -751,7 +756,13 @@ mod tests {
             ("main.rs", Some("rs"), false, false, "ove-icons/rs.svg"),
             ("index.ts", Some("ts"), false, false, "ove-icons/ts.svg"),
             ("mod.mts", Some("mts"), false, false, "ove-icons/ts.svg"),
-            ("vite.config.js", Some("js"), false, false, "ove-icons/js.svg"),
+            (
+                "vite.config.js",
+                Some("js"),
+                false,
+                false,
+                "ove-icons/js.svg",
+            ),
             ("App.tsx", Some("tsx"), false, false, "ove-icons/tsx.svg"),
             ("Button.jsx", Some("jsx"), false, false, "ove-icons/jsx.svg"),
             ("build.py", Some("py"), false, false, "ove-icons/py.svg"),
@@ -762,35 +773,113 @@ mod tests {
             ("header.h", Some("h"), false, false, "ove-icons/c.svg"),
             ("pty.cpp", Some("cpp"), false, false, "ove-icons/cpp.svg"),
             ("Program.cs", Some("cs"), false, false, "ove-icons/cs.svg"),
-            ("App.swift", Some("swift"), false, false, "ove-icons/swift.svg"),
+            (
+                "App.swift",
+                Some("swift"),
+                false,
+                false,
+                "ove-icons/swift.svg",
+            ),
             ("Rakefile.rb", Some("rb"), false, false, "ove-icons/rb.svg"),
             ("Gemfile", None, false, false, "ove-icons/rb.svg"),
             ("index.php", Some("php"), false, false, "ove-icons/php.svg"),
             ("init.lua", Some("lua"), false, false, "ove-icons/lua.svg"),
-            ("main.dart", Some("dart"), false, false, "ove-icons/dart.svg"),
+            (
+                "main.dart",
+                Some("dart"),
+                false,
+                false,
+                "ove-icons/dart.svg",
+            ),
             ("build.zig", Some("zig"), false, false, "ove-icons/zig.svg"),
-            ("index.html", Some("html"), false, false, "ove-icons/html.svg"),
+            (
+                "index.html",
+                Some("html"),
+                false,
+                false,
+                "ove-icons/html.svg",
+            ),
             ("app.css", Some("css"), false, false, "ove-icons/css.svg"),
-            ("theme.scss", Some("scss"), false, false, "ove-icons/scss.svg"),
+            (
+                "theme.scss",
+                Some("scss"),
+                false,
+                false,
+                "ove-icons/scss.svg",
+            ),
             ("App.vue", Some("vue"), false, false, "ove-icons/vue.svg"),
-            ("Nav.svelte", Some("svelte"), false, false, "ove-icons/svelte.svg"),
+            (
+                "Nav.svelte",
+                Some("svelte"),
+                false,
+                false,
+                "ove-icons/svelte.svg",
+            ),
             ("schema.sql", Some("sql"), false, false, "ove-icons/sql.svg"),
             // Scripts, Docker, config & assets
             ("install.sh", Some("sh"), false, false, "ove-icons/sh.svg"),
             ("setup.ps1", Some("ps1"), false, false, "ove-icons/ps1.svg"),
             ("build.cmd", Some("cmd"), false, false, "ove-icons/cmd.svg"),
             ("Dockerfile", None, false, false, "ove-icons/docker.svg"),
-            ("Dockerfile.dev", Some("dev"), false, false, "ove-icons/docker.svg"),
-            ("docker-compose.yml", Some("yml"), false, false, "ove-icons/docker.svg"),
-            ("package.json", Some("json"), false, false, "ove-icons/json.svg"),
+            (
+                "Dockerfile.dev",
+                Some("dev"),
+                false,
+                false,
+                "ove-icons/docker.svg",
+            ),
+            (
+                "docker-compose.yml",
+                Some("yml"),
+                false,
+                false,
+                "ove-icons/docker.svg",
+            ),
+            (
+                "package.json",
+                Some("json"),
+                false,
+                false,
+                "ove-icons/json.svg",
+            ),
             ("ci.yml", Some("yml"), false, false, "ove-icons/yaml.svg"),
-            ("Cargo.toml", Some("toml"), false, false, "ove-icons/toml.svg"),
-            ("ove.csproj", Some("csproj"), false, false, "ove-icons/xml.svg"),
+            (
+                "Cargo.toml",
+                Some("toml"),
+                false,
+                false,
+                "ove-icons/toml.svg",
+            ),
+            (
+                "ove.csproj",
+                Some("csproj"),
+                false,
+                false,
+                "ove-icons/xml.svg",
+            ),
             ("README.md", Some("md"), false, false, "ove-icons/md.svg"),
             (".env", None, false, false, "ove-icons/env.svg"),
-            (".env.local", Some("local"), false, false, "ove-icons/env.svg"),
-            ("Cargo.lock", Some("lock"), false, false, "ove-icons/lock.svg"),
-            ("package-lock.json", Some("json"), false, false, "ove-icons/lock.svg"),
+            (
+                ".env.local",
+                Some("local"),
+                false,
+                false,
+                "ove-icons/env.svg",
+            ),
+            (
+                "Cargo.lock",
+                Some("lock"),
+                false,
+                false,
+                "ove-icons/lock.svg",
+            ),
+            (
+                "package-lock.json",
+                Some("json"),
+                false,
+                false,
+                "ove-icons/lock.svg",
+            ),
             (".gitignore", None, false, false, "ove-icons/git.svg"),
             ("icon.ico", Some("ico"), false, false, "ove-icons/img.svg"),
             ("logo.svg", Some("svg"), false, false, "ove-icons/svg.svg"),
@@ -848,7 +937,11 @@ mod tests {
         }
 
         let renderer = SvgRenderer::new(Arc::new(OveAssets));
-        for asset_path in ["ove-icons/rs.svg", "ove-icons/docker.svg", "ove-icons/cpp.svg"] {
+        for asset_path in [
+            "ove-icons/rs.svg",
+            "ove-icons/docker.svg",
+            "ove-icons/cpp.svg",
+        ] {
             let bytes = custom_svg_bytes(asset_path).expect("embedded icon bytes");
             for (scale, expected) in [(1.0_f32, 16), (1.25, 20), (1.5, 24), (2.0, 32)] {
                 let device_px = color_icon_device_px(COLOR_ICON_SIZE_PX, scale);

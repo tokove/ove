@@ -179,7 +179,13 @@ pub fn encode_mouse_event(
         TerminalMouseButton::WheelUp => 64,
         TerminalMouseButton::WheelDown => 65,
     };
-    if !pressed && !sgr && !matches!(button, TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown) {
+    if !pressed
+        && !sgr
+        && !matches!(
+            button,
+            TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown
+        )
+    {
         cb = 3;
     }
     if mods.shift {
@@ -199,7 +205,12 @@ pub fn encode_mouse_event(
     let row_1 = row_0.saturating_add(1);
 
     if sgr {
-        let suffix = if pressed || motion || matches!(button, TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown) {
+        let suffix = if pressed
+            || motion
+            || matches!(
+                button,
+                TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown
+            ) {
             'M'
         } else {
             'm'
@@ -286,7 +297,10 @@ mod tests {
         assert_eq!(encode_key("d", Some("d"), ctrl, false), Some(vec![0x04]));
 
         let none = KeyModifiers::default();
-        assert_eq!(encode_key("up", None, none, false), Some(b"\x1b[A".to_vec()));
+        assert_eq!(
+            encode_key("up", None, none, false),
+            Some(b"\x1b[A".to_vec())
+        );
         assert_eq!(encode_key("up", None, none, true), Some(b"\x1bOA".to_vec()));
         assert_eq!(
             encode_key("left", None, ctrl, false),

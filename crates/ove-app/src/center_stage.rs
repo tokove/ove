@@ -208,7 +208,9 @@ fn render_unified_tab_bar(
                                 c.relative_path.clone(),
                             )
                         }
-                        TabKind::Web(w) => ("ove-icons/globe.svg", w.title.clone(), None, w.url.clone()),
+                        TabKind::Web(w) => {
+                            ("ove-icons/globe.svg", w.title.clone(), None, w.url.clone())
+                        }
                         TabKind::Diff(d) => {
                             let name = d
                                 .relative_path
@@ -242,14 +244,10 @@ fn render_unified_tab_bar(
                         .border_color(p.border)
                         .text_size(scaled(12.5))
                         .text_color(if is_active { p.text } else { p.muted })
-                        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
-                        .hover(move |s| {
-                            if is_active {
-                                s
-                            } else {
-                                s.text_color(p.text)
-                            }
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(tooltip_text.clone()).build(window, cx)
                         })
+                        .hover(move |s| if is_active { s } else { s.text_color(p.text) })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.activate_tab(id, window, cx);
                         }))
@@ -377,15 +375,22 @@ fn render_code_view(
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                conflict_btn(("conflict-cmp", tab_id), "Compare Disk", p.accent2, p)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                conflict_btn(
+                                    ("conflict-cmp", tab_id),
+                                    "Compare Disk",
+                                    p.accent2,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         this.open_disk_conflict_diff(
                                             tab_id,
                                             rel_for_compare.clone(),
                                             window,
                                             cx,
                                         );
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
                                 conflict_btn(("conflict-rel", tab_id), "Reload Disk", p.text, p)
@@ -394,10 +399,17 @@ fn render_code_view(
                                     })),
                             )
                             .child(
-                                conflict_btn(("conflict-overwrite", tab_id), "Overwrite Disk", p.red, p)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                conflict_btn(
+                                    ("conflict-overwrite", tab_id),
+                                    "Overwrite Disk",
+                                    p.red,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         this.force_save_code_tab(tab_id, window, cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -530,7 +542,11 @@ fn render_web_view(
                         .rounded(px(6.))
                         .bg(p.panel)
                         .border_1()
-                        .border_color(if addr_focused { p.accent_ring } else { p.border })
+                        .border_color(if addr_focused {
+                            p.accent_ring
+                        } else {
+                            p.border
+                        })
                         .flex()
                         .items_center()
                         .tooltip(move |window, cx| {
@@ -624,16 +640,11 @@ fn render_web_view(
                     .items_center()
                     .gap(px(6.))
                     .child(
-                        web_menu_action(
-                            ("web-devtools", tab_id),
-                            IconName::Bug,
-                            "DevTools",
-                            p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.show_web_menu = false;
-                            this.web_open_devtools(tab_id, cx);
-                        })),
+                        web_menu_action(("web-devtools", tab_id), IconName::Bug, "DevTools", p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.show_web_menu = false;
+                                this.web_open_devtools(tab_id, cx);
+                            })),
                     )
                     .child(
                         web_menu_action(
@@ -791,7 +802,9 @@ fn render_diff_view(
                     let (row_bg, gutter_bg, sign, sign_color) = match line.kind {
                         DiffLineKind::Added => (p.diff_add_bg, p.diff_add_gutter, "+", p.green),
                         DiffLineKind::Removed => (p.diff_del_bg, p.diff_del_gutter, "−", p.red),
-                        DiffLineKind::Context | DiffLineKind::HunkHeader => (p.bg, p.bg, " ", p.dim),
+                        DiffLineKind::Context | DiffLineKind::HunkHeader => {
+                            (p.bg, p.bg, " ", p.dim)
+                        }
                     };
                     let old_ln = line
                         .old_line
@@ -888,7 +901,12 @@ fn web_menu_action(
         .child(label)
 }
 
-fn nav_btn(id: impl Into<ElementId>, icon: IconName, enabled: bool, p: OvePalette) -> Stateful<Div> {
+fn nav_btn(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    enabled: bool,
+    p: OvePalette,
+) -> Stateful<Div> {
     div()
         .id(id)
         .w(px(24.))

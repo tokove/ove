@@ -104,9 +104,8 @@ pub fn classify_search_input(input: &str) -> SearchIntent {
     }
 
     // 2. localhost / loopback IP (e.g., localhost:3000, 127.0.0.1:5173/demo, [::1]:8080).
-    let is_localhost = lower == "localhost"
-        || lower.starts_with("localhost:")
-        || lower.starts_with("localhost/");
+    let is_localhost =
+        lower == "localhost" || lower.starts_with("localhost:") || lower.starts_with("localhost/");
     let is_loopback_ip = looks_like_ipv4_host(&lower) || lower.starts_with("[::1]");
     if is_localhost || is_loopback_ip {
         let candidate = format!("http://{trimmed}");
@@ -411,22 +410,21 @@ fn try_parse_web_mode_url(trimmed: &str) -> Option<Url> {
 /// (e.g. `www.example.ch`, `docs.rs`, `bun.sh`) opens directly while non-TLD 2-letter code
 /// extensions (e.g. `.go`, `.ts`, `.js`, `.kt`, `.rb`, `.cs`) fall back to web search.
 const IANA_CCTLDS: &[&str] = &[
-    "ac", "ad", "ae", "af", "ag", "ai", "al", "am", "ao", "aq", "ar", "as", "at", "au", "aw",
-    "ax", "az", "ba", "bb", "bd", "be", "bf", "bg", "bh", "bi", "bj", "bm", "bn", "bo", "br",
-    "bs", "bt", "bv", "bw", "by", "bz", "ca", "cc", "cd", "cf", "cg", "ch", "ci", "ck", "cl",
-    "cm", "cn", "co", "cr", "cu", "cv", "cw", "cx", "cy", "cz", "de", "dj", "dk", "dm", "do",
-    "dz", "ec", "ee", "eg", "er", "es", "et", "eu", "fi", "fj", "fk", "fm", "fo", "fr", "ga",
-    "gb", "gd", "ge", "gf", "gg", "gh", "gi", "gl", "gm", "gn", "gp", "gq", "gr", "gs", "gt",
-    "gu", "gw", "gy", "hk", "hm", "hn", "hr", "ht", "hu", "id", "ie", "il", "im", "in", "io",
-    "iq", "ir", "is", "it", "je", "jm", "jo", "jp", "ke", "kg", "kh", "ki", "km", "kn", "kp",
-    "kr", "kw", "ky", "kz", "la", "lb", "lc", "li", "lk", "lr", "ls", "lt", "lu", "lv", "ly",
-    "ma", "mc", "md", "me", "mg", "mh", "mk", "ml", "mm", "mn", "mo", "mp", "mq", "mr", "ms",
-    "mt", "mu", "mv", "mw", "mx", "my", "mz", "na", "nc", "ne", "nf", "ng", "ni", "nl", "no",
-    "np", "nr", "nu", "nz", "om", "pa", "pe", "pf", "pg", "ph", "pk", "pl", "pm", "pn", "pr",
-    "ps", "pt", "pw", "py", "qa", "re", "ro", "rs", "ru", "rw", "sa", "sb", "sc", "sd", "se",
-    "sg", "sh", "si", "sj", "sk", "sl", "sm", "sn", "so", "sr", "ss", "st", "su", "sv", "sx",
-    "sy", "sz", "tc", "td", "tf", "tg", "th", "tj", "tk", "tl", "tm", "tn", "to", "tr", "tt",
-    "tv", "tw", "tz", "ua", "ug", "uk", "us", "uy", "uz", "va", "vc", "ve", "vg", "vi", "vn",
+    "ac", "ad", "ae", "af", "ag", "ai", "al", "am", "ao", "aq", "ar", "as", "at", "au", "aw", "ax",
+    "az", "ba", "bb", "bd", "be", "bf", "bg", "bh", "bi", "bj", "bm", "bn", "bo", "br", "bs", "bt",
+    "bv", "bw", "by", "bz", "ca", "cc", "cd", "cf", "cg", "ch", "ci", "ck", "cl", "cm", "cn", "co",
+    "cr", "cu", "cv", "cw", "cx", "cy", "cz", "de", "dj", "dk", "dm", "do", "dz", "ec", "ee", "eg",
+    "er", "es", "et", "eu", "fi", "fj", "fk", "fm", "fo", "fr", "ga", "gb", "gd", "ge", "gf", "gg",
+    "gh", "gi", "gl", "gm", "gn", "gp", "gq", "gr", "gs", "gt", "gu", "gw", "gy", "hk", "hm", "hn",
+    "hr", "ht", "hu", "id", "ie", "il", "im", "in", "io", "iq", "ir", "is", "it", "je", "jm", "jo",
+    "jp", "ke", "kg", "kh", "ki", "km", "kn", "kp", "kr", "kw", "ky", "kz", "la", "lb", "lc", "li",
+    "lk", "lr", "ls", "lt", "lu", "lv", "ly", "ma", "mc", "md", "me", "mg", "mh", "mk", "ml", "mm",
+    "mn", "mo", "mp", "mq", "mr", "ms", "mt", "mu", "mv", "mw", "mx", "my", "mz", "na", "nc", "ne",
+    "nf", "ng", "ni", "nl", "no", "np", "nr", "nu", "nz", "om", "pa", "pe", "pf", "pg", "ph", "pk",
+    "pl", "pm", "pn", "pr", "ps", "pt", "pw", "py", "qa", "re", "ro", "rs", "ru", "rw", "sa", "sb",
+    "sc", "sd", "se", "sg", "sh", "si", "sj", "sk", "sl", "sm", "sn", "so", "sr", "ss", "st", "su",
+    "sv", "sx", "sy", "sz", "tc", "td", "tf", "tg", "th", "tj", "tk", "tl", "tm", "tn", "to", "tr",
+    "tt", "tv", "tw", "tz", "ua", "ug", "uk", "us", "uy", "uz", "va", "vc", "ve", "vg", "vi", "vn",
     "vu", "wf", "ws", "ye", "yt", "za", "zm", "zw",
 ];
 
@@ -434,20 +432,165 @@ const IANA_CCTLDS: &[&str] = &[
 /// (sorted for binary search), so queries like `Cargo.toml`, `package.json`, `index.html`
 /// go to the search engine instead of trying to navigate to `https://Cargo.toml/`.
 const NON_TLD_FILE_EXTENSIONS: &[&str] = &[
-    "adoc", "apk", "asc", "avi", "avif", "bak", "bash", "bat", "bib", "bin", "bmp", "bz2", "cer",
-    "cfg", "cjs", "class", "cmake", "cmd", "conf", "config", "cpp", "crate", "crt", "csproj",
-    "css", "csv", "cxx", "dart", "deb", "diff", "dll", "dmg", "doc", "docx", "ear", "egg", "elf",
-    "env", "eot", "exe", "fish", "flac", "fsproj", "gem", "gif", "gql", "gradle", "graphql",
-    "groovy", "hcl", "hpp", "htm", "html", "hxx", "ico", "ini", "ipa", "jar", "java", "jpeg",
-    "jpg", "json", "json5", "jsonc", "jsx", "less", "lib", "lock", "log", "lua", "md5", "mdb",
-    "mdx", "mjs", "mkv", "mp3", "mp4", "msi", "nix", "nupkg", "obj", "ogg", "orig", "otf", "out",
-    "patch", "pbxproj", "pdb", "pdf", "pem", "perl", "php", "pkg", "png", "pptx", "prisma",
-    "proto", "ps1", "psm1", "pyc", "pyo", "rar", "rej", "rlib", "rmeta", "rpm", "rst", "rtf",
-    "sass", "scala", "scss", "sha256", "sig", "sln", "sql", "sqlite", "sqlite3", "svelte", "svg",
-    "swift", "swo", "swp", "tar", "temp", "tex", "text", "tfvars", "tgz", "tif", "tiff", "tmp",
-    "toml", "tsv", "tsx", "ttf", "txt", "vbproj", "vcxproj", "vue", "war", "wasm", "wat", "wav",
-    "webm", "webp", "whl", "woff", "woff2", "xcodeproj", "xhtml", "xls", "xlsx", "xml", "xsl",
-    "xslt", "yaml", "yml", "zig", "zsh",
+    "adoc",
+    "apk",
+    "asc",
+    "avi",
+    "avif",
+    "bak",
+    "bash",
+    "bat",
+    "bib",
+    "bin",
+    "bmp",
+    "bz2",
+    "cer",
+    "cfg",
+    "cjs",
+    "class",
+    "cmake",
+    "cmd",
+    "conf",
+    "config",
+    "cpp",
+    "crate",
+    "crt",
+    "csproj",
+    "css",
+    "csv",
+    "cxx",
+    "dart",
+    "deb",
+    "diff",
+    "dll",
+    "dmg",
+    "doc",
+    "docx",
+    "ear",
+    "egg",
+    "elf",
+    "env",
+    "eot",
+    "exe",
+    "fish",
+    "flac",
+    "fsproj",
+    "gem",
+    "gif",
+    "gql",
+    "gradle",
+    "graphql",
+    "groovy",
+    "hcl",
+    "hpp",
+    "htm",
+    "html",
+    "hxx",
+    "ico",
+    "ini",
+    "ipa",
+    "jar",
+    "java",
+    "jpeg",
+    "jpg",
+    "json",
+    "json5",
+    "jsonc",
+    "jsx",
+    "less",
+    "lib",
+    "lock",
+    "log",
+    "lua",
+    "md5",
+    "mdb",
+    "mdx",
+    "mjs",
+    "mkv",
+    "mp3",
+    "mp4",
+    "msi",
+    "nix",
+    "nupkg",
+    "obj",
+    "ogg",
+    "orig",
+    "otf",
+    "out",
+    "patch",
+    "pbxproj",
+    "pdb",
+    "pdf",
+    "pem",
+    "perl",
+    "php",
+    "pkg",
+    "png",
+    "pptx",
+    "prisma",
+    "proto",
+    "ps1",
+    "psm1",
+    "pyc",
+    "pyo",
+    "rar",
+    "rej",
+    "rlib",
+    "rmeta",
+    "rpm",
+    "rst",
+    "rtf",
+    "sass",
+    "scala",
+    "scss",
+    "sha256",
+    "sig",
+    "sln",
+    "sql",
+    "sqlite",
+    "sqlite3",
+    "svelte",
+    "svg",
+    "swift",
+    "swo",
+    "swp",
+    "tar",
+    "temp",
+    "tex",
+    "text",
+    "tfvars",
+    "tgz",
+    "tif",
+    "tiff",
+    "tmp",
+    "toml",
+    "tsv",
+    "tsx",
+    "ttf",
+    "txt",
+    "vbproj",
+    "vcxproj",
+    "vue",
+    "war",
+    "wasm",
+    "wat",
+    "wav",
+    "webm",
+    "webp",
+    "whl",
+    "woff",
+    "woff2",
+    "xcodeproj",
+    "xhtml",
+    "xls",
+    "xlsx",
+    "xml",
+    "xsl",
+    "xslt",
+    "yaml",
+    "yml",
+    "zig",
+    "zsh",
 ];
 
 fn is_valid_dns_label(label: &str) -> bool {
@@ -473,7 +616,9 @@ fn is_valid_tld_label(tld: &str) -> bool {
             return IANA_CCTLDS.binary_search(&lower.as_str()).is_ok();
         }
         if lower.len() >= 3 && lower.len() <= 63 && lower.bytes().all(|b| b.is_ascii_alphabetic()) {
-            return NON_TLD_FILE_EXTENSIONS.binary_search(&lower.as_str()).is_err();
+            return NON_TLD_FILE_EXTENSIONS
+                .binary_search(&lower.as_str())
+                .is_err();
         }
         if lower.starts_with("xn--")
             && lower.len() >= 6
@@ -481,7 +626,10 @@ fn is_valid_tld_label(tld: &str) -> bool {
             && lower[4..]
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && lower.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+            && lower
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
         {
             return true;
         }
@@ -907,11 +1055,7 @@ fn score_preprocessed(
             {
                 return None;
             }
-            Some(score_ascii_indices(
-                orig,
-                entry.basename_start,
-                indices_buf,
-            ))
+            Some(score_ascii_indices(orig, entry.basename_start, indices_buf))
         }
         PreprocessedChars::Unicode {
             orig,
@@ -950,12 +1094,7 @@ fn score_preprocessed(
 }
 
 #[inline]
-fn find_subsequence_u8(
-    lower: &[u8],
-    needle: &[u8],
-    start: usize,
-    out: &mut Vec<usize>,
-) -> bool {
+fn find_subsequence_u8(lower: &[u8], needle: &[u8], start: usize, out: &mut Vec<usize>) -> bool {
     out.clear();
     let mut cursor = start;
     for &b in needle {
@@ -1354,7 +1493,10 @@ mod tests {
             "std::vec::Vec",
         ] {
             assert!(
-                matches!(resolve_web_search_input(kw), WebSearchTarget::SearchQuery { .. }),
+                matches!(
+                    resolve_web_search_input(kw),
+                    WebSearchTarget::SearchQuery { .. }
+                ),
                 "expected SearchQuery for {kw}"
             );
         }
@@ -1416,10 +1558,8 @@ mod tests {
             None
         );
         assert_eq!(
-            format_web_search_disambiguator(
-                "https://www.google.com/search?q=rust&start=10"
-            )
-            .as_deref(),
+            format_web_search_disambiguator("https://www.google.com/search?q=rust&start=10")
+                .as_deref(),
             Some("page 2")
         );
         assert_eq!(
@@ -1441,7 +1581,10 @@ mod tests {
             format_url_host_and_path("https://github.com/microsoft/vscode/"),
             "github.com/microsoft/vscode"
         );
-        assert_eq!(format_url_host_and_path("https://github.com/"), "github.com");
+        assert_eq!(
+            format_url_host_and_path("https://github.com/"),
+            "github.com"
+        );
         assert_eq!(
             format_url_host_and_path("http://localhost:3000/"),
             "localhost:3000"
@@ -1476,7 +1619,11 @@ mod tests {
     fn preindexed_file_search_retains_top_50_across_40k_paths_and_handles_unicode() {
         let mut paths = Vec::with_capacity(40_005);
         for i in 0..40_000 {
-            paths.push(format!("packages/mod_{:03}/src/component_{:05}.rs", i / 200, i));
+            paths.push(format!(
+                "packages/mod_{:03}/src/component_{:05}.rs",
+                i / 200,
+                i
+            ));
         }
         paths.push("crates/ove-app/src/workbench.rs".into());
         paths.push("docs/中文说明.md".into());
@@ -1585,8 +1732,14 @@ mod tests {
 
     #[test]
     fn parses_file_line_query_and_searches_project_text() {
-        assert_eq!(parse_file_line_query("workbench.rs:42"), ("workbench.rs", Some(42)));
-        assert_eq!(parse_file_line_query("src/main.rs:0"), ("src/main.rs:0", None));
+        assert_eq!(
+            parse_file_line_query("workbench.rs:42"),
+            ("workbench.rs", Some(42))
+        );
+        assert_eq!(
+            parse_file_line_query("src/main.rs:0"),
+            ("src/main.rs:0", None)
+        );
         assert_eq!(parse_file_line_query("main.rs"), ("main.rs", None));
 
         let paths = vec!["crates/ove-app/src/workbench.rs".into()];
@@ -1600,12 +1753,8 @@ mod tests {
         std::fs::write(dir.join("a.rs"), "fn alpha() {}\nfn FocusGuard() {}\n").unwrap();
         std::fs::write(dir.join("bin.dat"), b"\x00\x01FocusGuard\x00").unwrap();
 
-        let text_hits = search_project_text(
-            &dir,
-            &["a.rs".into(), "bin.dat".into()],
-            "focusguard",
-            20,
-        );
+        let text_hits =
+            search_project_text(&dir, &["a.rs".into(), "bin.dat".into()], "focusguard", 20);
         assert_eq!(text_hits.len(), 1);
         assert_eq!(text_hits[0].path, "a.rs");
         assert_eq!(text_hits[0].line_number, 2);
@@ -1616,10 +1765,8 @@ mod tests {
 
     #[test]
     fn cancellable_text_search_aborts_immediately_and_supports_ascii_and_unicode() {
-        let dir = std::env::temp_dir().join(format!(
-            "ove_text_search_cancel_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ove_text_search_cancel_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1632,9 +1779,7 @@ mod tests {
 
         // Pre-cancelled token immediately stops and returns None.
         let cancelled = AtomicBool::new(true);
-        assert!(
-            search_project_text_cancellable(&dir, &files, "alpha", 20, &cancelled).is_none()
-        );
+        assert!(search_project_text_cancellable(&dir, &files, "alpha", 20, &cancelled).is_none());
 
         // Active token finds overlapping ASCII case-insensitive prefix (`aaab` inside `aaaaaB`).
         let active = AtomicBool::new(false);
@@ -1644,13 +1789,11 @@ mod tests {
         assert_eq!(ascii_hits[0].line_number, 2);
 
         // Unicode case-insensitive and CJK queries work accurately too.
-        let uni_hits =
-            search_project_text_cancellable(&dir, &files, "café", 20, &active).unwrap();
+        let uni_hits = search_project_text_cancellable(&dir, &files, "café", 20, &active).unwrap();
         assert_eq!(uni_hits.len(), 1);
         assert_eq!(uni_hits[0].line_number, 3);
 
-        let cjk_hits =
-            search_project_text_cancellable(&dir, &files, "搜索", 20, &active).unwrap();
+        let cjk_hits = search_project_text_cancellable(&dir, &files, "搜索", 20, &active).unwrap();
         assert_eq!(cjk_hits.len(), 1);
         assert_eq!(cjk_hits[0].line_number, 4);
 

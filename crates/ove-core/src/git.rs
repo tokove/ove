@@ -298,16 +298,27 @@ pub fn git_commit(root: &Path, message: &str) -> anyhow::Result<String> {
         && !prefix.is_empty()
     {
         let staged = git_command(root)
-            .args(["diff", "--cached", "--no-relative", "--no-renames", "--name-only", "-z"])
+            .args([
+                "diff",
+                "--cached",
+                "--no-relative",
+                "--no-renames",
+                "--name-only",
+                "-z",
+            ])
             .output()
             .context("failed to inspect staged changes")?;
         if !staged.status.success() {
             bail!("{}", String::from_utf8_lossy(&staged.stderr).trim());
         }
-        if staged.stdout.split(|&b| b == 0).any(|path| {
-            !path.is_empty() && !path.starts_with(prefix.as_bytes())
-        }) {
-            bail!("Staged changes exist outside the open folder. Open the repository root to commit.");
+        if staged
+            .stdout
+            .split(|&b| b == 0)
+            .any(|path| !path.is_empty() && !path.starts_with(prefix.as_bytes()))
+        {
+            bail!(
+                "Staged changes exist outside the open folder. Open the repository root to commit."
+            );
         }
     }
     let out = run_git_checked(root, &["commit", "-m", trimmed])?;
@@ -514,7 +525,17 @@ pub enum GitPatchResult {
 
 fn find_rename_source_in_head(root: &Path, git_path: &str) -> Option<String> {
     let out = git_command(root)
-        .args(["diff", "HEAD", "--relative", "-M", "--diff-filter=R", "--name-status", "-z", "--", "."])
+        .args([
+            "diff",
+            "HEAD",
+            "--relative",
+            "-M",
+            "--diff-filter=R",
+            "--name-status",
+            "-z",
+            "--",
+            ".",
+        ])
         .output()
         .ok()
         .filter(|o| o.status.success())?;
@@ -544,7 +565,12 @@ fn git_object_size(root: &Path, spec: &str) -> Option<u64> {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
 }
 
 /// Reads the line-by-line diff for `rel_path` using the exact same Git comparison range
@@ -675,7 +701,13 @@ pub fn read_git_working_diff(root: &Path, rel_path: &str) -> anyhow::Result<GitP
 
     // Untracked files do not appear in `git diff HEAD`; render them as pure additions.
     let is_untracked = git_command(root)
-        .args(["ls-files", "--others", "--exclude-standard", "--", &git_path])
+        .args([
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            &git_path,
+        ])
         .output()
         .is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
 
@@ -896,9 +928,15 @@ pub fn compute_hunk_diff(old_text: &str, new_text: &str, context_lines: usize) -
     let mut lines = Vec::new();
 
     for group in groups {
-        let old_start = group.first().map(|op| op.old_range().start + 1).unwrap_or(1);
+        let old_start = group
+            .first()
+            .map(|op| op.old_range().start + 1)
+            .unwrap_or(1);
         let old_end = group.last().map(|op| op.old_range().end).unwrap_or(0);
-        let new_start = group.first().map(|op| op.new_range().start + 1).unwrap_or(1);
+        let new_start = group
+            .first()
+            .map(|op| op.new_range().start + 1)
+            .unwrap_or(1);
         let new_end = group.last().map(|op| op.new_range().end).unwrap_or(0);
         let old_len = old_end.saturating_sub(old_start.saturating_sub(1));
         let new_len = new_end.saturating_sub(new_start.saturating_sub(1));
@@ -943,7 +981,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("ove_git_{tag}_{}_{nanos}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ove_git_{tag}_{}_{nanos}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1037,9 +1076,21 @@ mod tests {
         let hunks = compute_hunk_diff(&old, &new, 2);
         assert_eq!(hunks[0].kind, DiffLineKind::HunkHeader);
         assert!(hunks[0].text.starts_with("@@ -23,"));
-        assert!(hunks.len() < 10, "expected collapsed hunk, got {}", hunks.len());
-        assert!(hunks.iter().any(|l| l.kind == DiffLineKind::Removed && l.text == "line 25"));
-        assert!(hunks.iter().any(|l| l.kind == DiffLineKind::Added && l.text == "line 25 edited"));
+        assert!(
+            hunks.len() < 10,
+            "expected collapsed hunk, got {}",
+            hunks.len()
+        );
+        assert!(
+            hunks
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Removed && l.text == "line 25")
+        );
+        assert!(
+            hunks
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Added && l.text == "line 25 edited")
+        );
     }
 
     #[test]
@@ -1061,7 +1112,14 @@ mod tests {
         assert_eq!((summary.total_added, summary.total_removed), (1, 1));
         assert_eq!(read_git_head_file(&workspace, "file.txt"), "original\n");
         let patch = read_git_working_diff(&workspace, "file.txt").unwrap();
-        assert!(matches!(patch, GitPatchResult::Lines { added: 1, removed: 1, .. }));
+        assert!(matches!(
+            patch,
+            GitPatchResult::Lines {
+                added: 1,
+                removed: 1,
+                ..
+            }
+        ));
 
         git_stage_all(&workspace).unwrap();
         let staged = run_git_checked(&root, &["diff", "--cached", "--name-only"]).unwrap();
@@ -1124,7 +1182,10 @@ mod tests {
         assert!(branches.contains(&"feature-x".to_string()));
 
         git_checkout_branch(&dir, "feature-x").unwrap();
-        assert_eq!(collect_git_summary(&dir).branch.as_deref(), Some("feature-x"));
+        assert_eq!(
+            collect_git_summary(&dir).branch.as_deref(),
+            Some("feature-x")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1178,10 +1239,21 @@ mod tests {
         git_commit(&peer, "Remote change").unwrap();
         git_push(&peer).unwrap();
 
-        run_git_checked(&root, &["update-ref", "-d", "refs/remotes/origin/feature/with-history"]).unwrap();
+        run_git_checked(
+            &root,
+            &[
+                "update-ref",
+                "-d",
+                "refs/remotes/origin/feature/with-history",
+            ],
+        )
+        .unwrap();
         git_pull(&root).unwrap();
         let pulled_content = fs::read_to_string(root.join("file.txt")).unwrap();
-        assert_eq!(pulled_content.lines().collect::<Vec<_>>(), ["remote change"]);
+        assert_eq!(
+            pulled_content.lines().collect::<Vec<_>>(),
+            ["remote change"]
+        );
         let commits = git_history(&root).unwrap();
         assert_eq!(
             commits
@@ -1391,14 +1463,26 @@ mod tests {
                         .count(),
                     1
                 );
-                assert!(lines.iter().any(|l| l.kind == DiffLineKind::Context && l.text == "line1"));
-                assert!(lines.iter().any(|l| l.kind == DiffLineKind::Removed && l.text == "line2"));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.kind == DiffLineKind::Context && l.text == "line1")
+                );
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.kind == DiffLineKind::Removed && l.text == "line2")
+                );
                 assert!(
                     lines
                         .iter()
                         .any(|l| l.kind == DiffLineKind::Added && l.text == "line2_updated")
                 );
-                assert!(lines.iter().any(|l| l.kind == DiffLineKind::Context && l.text == "line4"));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.kind == DiffLineKind::Context && l.text == "line4")
+                );
             }
             other => panic!("expected text patch lines, got {other:?}"),
         }
@@ -1439,7 +1523,10 @@ mod tests {
                 added,
                 removed,
             } => {
-                assert_eq!(added, 1, "expected only item[1].txt addition, lines={lines:?}");
+                assert_eq!(
+                    added, 1,
+                    "expected only item[1].txt addition, lines={lines:?}"
+                );
                 assert_eq!(removed, 0);
                 assert!(lines.iter().any(|l| l.text == "from-bracket"));
                 assert!(
@@ -1453,10 +1540,21 @@ mod tests {
         // Staging item[1].txt must NOT stage item1.txt either.
         git_stage_file(&dir, "item[1].txt").unwrap();
         let summary = collect_git_summary(&dir);
-        let bracket = summary.files.iter().find(|f| f.path == "item[1].txt").unwrap();
-        let plain = summary.files.iter().find(|f| f.path == "item1.txt").unwrap();
+        let bracket = summary
+            .files
+            .iter()
+            .find(|f| f.path == "item[1].txt")
+            .unwrap();
+        let plain = summary
+            .files
+            .iter()
+            .find(|f| f.path == "item1.txt")
+            .unwrap();
         assert!(bracket.staged);
-        assert!(!plain.staged, "staging item[1].txt must not stage item1.txt");
+        assert!(
+            !plain.staged,
+            "staging item[1].txt must not stage item1.txt"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1506,7 +1604,10 @@ mod tests {
                 added,
                 removed,
             } => {
-                assert_eq!(added, 1, "renamed file diff should report +1, not +11: {lines:?}");
+                assert_eq!(
+                    added, 1,
+                    "renamed file diff should report +1, not +11: {lines:?}"
+                );
                 assert_eq!(removed, 0);
                 assert_eq!(
                     lines
@@ -1536,9 +1637,9 @@ mod tests {
                 assert_eq!(added, 0);
                 assert_eq!(removed, 0);
                 assert!(
-                    lines
-                        .iter()
-                        .any(|l| l.kind == DiffLineKind::HunkHeader && l.text.contains("before.txt")),
+                    lines.iter().any(
+                        |l| l.kind == DiffLineKind::HunkHeader && l.text.contains("before.txt")
+                    ),
                     "pure rename should explain origin in header: {lines:?}"
                 );
             }
@@ -1628,8 +1729,14 @@ mod tests {
                         && l.new_line == Some(2)
                         && l.text.is_empty()
                 }));
-                let rem = lines.iter().find(|l| l.kind == DiffLineKind::Removed).unwrap();
-                let add = lines.iter().find(|l| l.kind == DiffLineKind::Added).unwrap();
+                let rem = lines
+                    .iter()
+                    .find(|l| l.kind == DiffLineKind::Removed)
+                    .unwrap();
+                let add = lines
+                    .iter()
+                    .find(|l| l.kind == DiffLineKind::Added)
+                    .unwrap();
                 assert_eq!(rem.old_line, Some(3));
                 assert_eq!(add.new_line, Some(3));
             }
@@ -1665,8 +1772,14 @@ mod tests {
                 removed,
             } => {
                 assert_eq!((added, removed), (1, 1));
-                let rem = lines.iter().find(|l| l.kind == DiffLineKind::Removed).unwrap();
-                let add = lines.iter().find(|l| l.kind == DiffLineKind::Added).unwrap();
+                let rem = lines
+                    .iter()
+                    .find(|l| l.kind == DiffLineKind::Removed)
+                    .unwrap();
+                let add = lines
+                    .iter()
+                    .find(|l| l.kind == DiffLineKind::Added)
+                    .unwrap();
                 assert_eq!(rem.old_line, Some(3), "expected line 3 removed: {lines:?}");
                 assert_eq!(add.new_line, Some(3), "expected line 3 added: {lines:?}");
             }

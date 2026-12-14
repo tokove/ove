@@ -79,7 +79,8 @@ pub fn format_code(
     }
 
     for spec in specs {
-        let Some(resolved_bin) = resolve_tool_path(spec.bin, workspace_root, spec.prefer_node_modules)
+        let Some(resolved_bin) =
+            resolve_tool_path(spec.bin, workspace_root, spec.prefer_node_modules)
         else {
             continue;
         };
@@ -106,8 +107,8 @@ fn candidate_formatters(
     language: &str,
 ) -> Vec<FormatterSpec> {
     let file_str = file_path.to_string_lossy().to_string();
-    let has_biome_config = workspace_root.join("biome.json").is_file()
-        || workspace_root.join("biome.jsonc").is_file();
+    let has_biome_config =
+        workspace_root.join("biome.json").is_file() || workspace_root.join("biome.jsonc").is_file();
 
     match language {
         "rust" => {
@@ -842,7 +843,12 @@ mod tests {
         assert!(language_has_formatter_candidates("rust"));
 
         let rs_path = dir.join("main.rs");
-        match format_code(&dir, &rs_path, "rust", "fn main(){let x=1;println!(\"{x}\");}\n") {
+        match format_code(
+            &dir,
+            &rs_path,
+            "rust",
+            "fn main(){let x=1;println!(\"{x}\");}\n",
+        ) {
             FormatOutcome::Formatted { text, formatter } => {
                 assert_eq!(formatter, "rustfmt");
                 assert!(text.contains("fn main() {\n"));
@@ -866,10 +872,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn formatter_timeout_enforces_hard_deadline_even_when_grandchild_holds_pipes() {
-        let dir = std::env::temp_dir().join(format!(
-            "ove_fmt_timeout_pipe_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("ove_fmt_timeout_pipe_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

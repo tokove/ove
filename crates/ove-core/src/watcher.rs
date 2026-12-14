@@ -65,7 +65,8 @@ impl WorkspaceWatcher {
                 if impact.content_dirty {
                     content_flag.store(true, Ordering::Release);
                 }
-                if !impact.changed_paths.is_empty() && !all_flag.load(Ordering::Relaxed)
+                if !impact.changed_paths.is_empty()
+                    && !all_flag.load(Ordering::Relaxed)
                     && let Ok(mut guard) = paths_slot.lock()
                 {
                     for rel in impact.changed_paths {
@@ -309,7 +310,10 @@ mod tests {
             EventKind::Create(notify::event::CreateKind::File),
             vec![root.join(".git/objects/ab/123456")],
         );
-        assert_eq!(classify_watch_event(&root, &git_objects), WatchImpact::default());
+        assert_eq!(
+            classify_watch_event(&root, &git_objects),
+            WatchImpact::default()
+        );
 
         let target_build = make_event(
             EventKind::Create(notify::event::CreateKind::File),
@@ -342,7 +346,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("ove_watch_test_{}_{nanos}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ove_watch_test_{}_{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
 
         let watcher = WorkspaceWatcher::start(dir.clone()).expect("watcher must start");

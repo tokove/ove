@@ -77,39 +77,40 @@ impl NativeEventSubscriptions {
         let nav_done = nav.clone();
         let ctrl_done = controller.clone();
         let mut token: i64 = 0;
-        let done_handler = NavigationCompletedEventHandler::create(Box::new(move |webview, args| {
-            let mut nav_id = None;
-            let mut succeeded = true;
-            let mut err_label = None;
-            if let Some(a) = args {
-                let mut id: u64 = 0;
-                if unsafe { a.NavigationId(&mut id) }.is_ok() {
-                    nav_id = Some(id);
-                }
-                let mut is_ok = BOOL(1);
-                if unsafe { a.IsSuccess(&mut is_ok) }.is_ok() && !is_ok.as_bool() {
-                    succeeded = false;
-                    let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
-                    if unsafe { a.WebErrorStatus(&mut status) }.is_ok() {
-                        err_label = web_error_status_label(status.0);
-                    } else {
-                        err_label = Some("Load failed");
+        let done_handler =
+            NavigationCompletedEventHandler::create(Box::new(move |webview, args| {
+                let mut nav_id = None;
+                let mut succeeded = true;
+                let mut err_label = None;
+                if let Some(a) = args {
+                    let mut id: u64 = 0;
+                    if unsafe { a.NavigationId(&mut id) }.is_ok() {
+                        nav_id = Some(id);
+                    }
+                    let mut is_ok = BOOL(1);
+                    if unsafe { a.IsSuccess(&mut is_ok) }.is_ok() && !is_ok.as_bool() {
+                        succeeded = false;
+                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                        if unsafe { a.WebErrorStatus(&mut status) }.is_ok() {
+                            err_label = web_error_status_label(status.0);
+                        } else {
+                            err_label = Some("Load failed");
+                        }
                     }
                 }
-            }
-            let final_url = webview.as_ref().and_then(read_source);
-            let doc_title = webview.as_ref().and_then(read_title);
-            let applied = nav_done.on_navigation_completed_with_url(
-                nav_id, succeeded, err_label, final_url, doc_title,
-            );
-            if applied {
-                reapply_tab_zoom_if_drifted(&ctrl_done, &nav_done);
-                if let Some(wv) = webview {
-                    sync_history(&wv, &nav_done);
+                let final_url = webview.as_ref().and_then(read_source);
+                let doc_title = webview.as_ref().and_then(read_title);
+                let applied = nav_done.on_navigation_completed_with_url(
+                    nav_id, succeeded, err_label, final_url, doc_title,
+                );
+                if applied {
+                    reapply_tab_zoom_if_drifted(&ctrl_done, &nav_done);
+                    if let Some(wv) = webview {
+                        sync_history(&wv, &nav_done);
+                    }
                 }
-            }
-            Ok(())
-        }));
+                Ok(())
+            }));
         if unsafe { wv.add_NavigationCompleted(&done_handler, &mut token) }.is_ok() {
             subs.navigation_completed = Some(token);
         }
@@ -151,12 +152,13 @@ impl NativeEventSubscriptions {
 
         let nav_title = nav.clone();
         let mut token: i64 = 0;
-        let title_handler = DocumentTitleChangedEventHandler::create(Box::new(move |webview, _| {
-            if let Some(wv) = webview {
-                sync_title(&wv, &nav_title);
-            }
-            Ok(())
-        }));
+        let title_handler =
+            DocumentTitleChangedEventHandler::create(Box::new(move |webview, _| {
+                if let Some(wv) = webview {
+                    sync_title(&wv, &nav_title);
+                }
+                Ok(())
+            }));
         if unsafe { wv.add_DocumentTitleChanged(&title_handler, &mut token) }.is_ok() {
             subs.document_title_changed = Some(token);
         }
@@ -288,7 +290,9 @@ fn sync_zoom_factor(
     }
 }
 
-fn read_source(wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) -> Option<String> {
+fn read_source(
+    wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+) -> Option<String> {
     let mut pwstr = PWSTR::null();
     if unsafe { wv.Source(&mut pwstr) }.is_ok() {
         let url = take_pwstr(pwstr);

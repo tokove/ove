@@ -231,7 +231,10 @@ mod tests {
         let _retired2 = tracker.begin_in_flight(h2);
         assert_eq!(tracker.in_flight_count(), 2);
 
-        assert_eq!(tracker.resolve_init(h1, true), InitResolution::DisposeRetired);
+        assert_eq!(
+            tracker.resolve_init(h1, true),
+            InitResolution::DisposeRetired
+        );
         assert_eq!(tracker.resolve_init(h2, true), InitResolution::MountReady);
         assert_eq!(tracker.in_flight_count(), 0);
         let m = tracker.metrics();
@@ -247,7 +250,10 @@ mod tests {
         let _retired = tracker.begin_in_flight(h1);
         tracker.mark_retired(h1, false);
 
-        assert_eq!(tracker.resolve_init(h1, false), InitResolution::DisposeRetired);
+        assert_eq!(
+            tracker.resolve_init(h1, false),
+            InitResolution::DisposeRetired
+        );
         assert_eq!(tracker.in_flight_count(), 0);
         assert_eq!(tracker.metrics().failed, 1);
     }
@@ -265,7 +271,10 @@ mod tests {
         assert!(tracker.closing_app_flag().load(Ordering::Acquire));
         assert!(r1.load(Ordering::Acquire));
         assert_eq!(tracker.in_flight_count(), 0);
-        assert_eq!(tracker.resolve_init(h1, true), InitResolution::IgnoreClosing);
+        assert_eq!(
+            tracker.resolve_init(h1, true),
+            InitResolution::IgnoreClosing
+        );
     }
 
     #[test]
