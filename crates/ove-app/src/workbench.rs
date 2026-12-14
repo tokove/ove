@@ -4131,7 +4131,15 @@ impl OveWorkbench {
                                 };
                                 if let Some(next_rel) = updated_rel {
                                     code.path = self.workspace_root.join(&next_rel);
-                                    code.language = language_from_path(&next_rel).to_string();
+                                    let language = language_from_path(&next_rel);
+                                    if code.language != language {
+                                        code.language = language.to_owned();
+                                        if let Some(editor) = self.code_editors.get(&id) {
+                                            editor.update(cx, |state, cx| {
+                                                state.set_highlighter(language, cx);
+                                            });
+                                        }
+                                    }
                                     tab.title = next_rel
                                         .rsplit('/')
                                         .next()
