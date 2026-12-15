@@ -953,8 +953,10 @@ mod tests {
                     "wrong raster size for {asset_path} at {scale}x"
                 );
                 let pixels = image.as_bytes(0).expect("rasterized frame bytes");
+                let (pixels, remainder) = pixels.as_chunks::<4>();
+                assert!(remainder.is_empty(), "expected complete BGRA pixels");
                 assert!(
-                    pixels.chunks_exact(4).any(|bgra| bgra[3] > 0),
+                    pixels.iter().any(|bgra| bgra[3] > 0),
                     "rasterized {asset_path} at {scale}x must contain visible pixels"
                 );
             }

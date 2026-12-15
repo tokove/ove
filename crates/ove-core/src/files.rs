@@ -113,9 +113,6 @@ pub fn is_transient_file_lock_error(err: &anyhow::Error) -> bool {
         let Some(io_err) = cause.downcast_ref::<std::io::Error>() else {
             return false;
         };
-        if io_err.kind() == std::io::ErrorKind::WouldBlock {
-            return true;
-        }
         #[cfg(windows)]
         if io_err
             .raw_os_error()
@@ -123,7 +120,7 @@ pub fn is_transient_file_lock_error(err: &anyhow::Error) -> bool {
         {
             return true;
         }
-        false
+        io_err.kind() == std::io::ErrorKind::WouldBlock
     })
 }
 
@@ -168,14 +165,9 @@ impl ProjectIndex {
             .git_global(true)
             .git_exclude(true)
             .filter_entry(|entry| {
-                let name = entry.file_name().to_string_lossy();
-                if entry.depth() > 0
+                !(entry.depth() > 0
                     && entry.file_type().is_some_and(|ft| ft.is_dir())
-                    && excluded_tree_directory(&name)
-                {
-                    return false;
-                }
-                true
+                    && excluded_tree_directory(&entry.file_name().to_string_lossy()))
             })
             .build();
 
