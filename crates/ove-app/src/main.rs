@@ -75,6 +75,7 @@ fn main() {
         .with_assets(OveAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.bind_keys(terminal_dock::terminal_key_bindings());
             register_ove_fonts(cx);
             syntax::init();
             apply_ove_theme(cx);

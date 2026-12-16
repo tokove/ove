@@ -25,6 +25,13 @@ use crate::theme::{OvePalette, ove_icon};
 
 const DEFAULT_TERMINAL_FONT_SIZE: f32 = 11.0;
 
+const TERMINAL_CONTEXT: &str = "OveTerminal";
+
+// Suppress GPUI's root focus traversal so handle_key_down can send Tab to the PTY.
+pub(crate) fn terminal_key_bindings() -> [KeyBinding; 2] {
+    ["tab", "shift-tab"].map(|key| KeyBinding::new(key, NoAction, Some(TERMINAL_CONTEXT)))
+}
+
 /// Events emitted from an individual terminal pane up to the workbench.
 #[derive(Debug, Clone)]
 pub enum TerminalPaneEvent {
@@ -741,7 +748,9 @@ impl Render for TerminalPaneView {
 
         div()
             .id(("terminal-pane", pane_id))
-            .key_context("OveTerminal")
+            .when(is_focused && self.session.is_some() && !exited, |pane| {
+                pane.key_context(TERMINAL_CONTEXT)
+            })
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
@@ -1375,6 +1384,45 @@ pub fn render_terminal_split_tree(
 #[cfg(test)]
 mod tests {
     use super::compute_split_first_px;
+
+    #[::core::prelude::v1::test]
+    fn terminal_tab_reaches_shell_without_disabling_focus_navigation_elsewhere() {
+        use super::{TERMINAL_CONTEXT, terminal_key_bindings};
+        use gpui_kit::component::input::IndentInline;
+        use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke};
+        use ove_terminal::{encode_key, keymap::KeyModifiers};
+
+        // Stand in for GPUI's private root focus actions.
+        let mut keys = Keymap::new(vec![
+            KeyBinding::new("tab", IndentInline, Some("Root")),
+            KeyBinding::new("shift-tab", IndentInline, Some("Root")),
+        ]);
+        keys.add_bindings(terminal_key_bindings());
+        let path = [
+            KeyContext::parse("Root").unwrap(),
+            KeyContext::parse(TERMINAL_CONTEXT).unwrap(),
+        ];
+        for (key, expected) in [
+            ("tab", b"\t".as_slice()),
+            ("shift-tab", b"\x1b[Z".as_slice()),
+        ] {
+            let input = [Keystroke::parse(key).unwrap()];
+            assert_eq!(keys.bindings_for_input(&input, &path[..1]).0.len(), 1);
+            let (actions, pending) = keys.bindings_for_input(&input, &path);
+            assert!(
+                actions.is_empty() && !pending,
+                "{key} intercepted before keydown"
+            );
+            let mods = KeyModifiers {
+                shift: input[0].modifiers.shift,
+                ..Default::default()
+            };
+            assert_eq!(
+                encode_key(&input[0].key, None, mods, false).as_deref(),
+                Some(expected)
+            );
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn split_first_px_honors_saved_ratio_within_container_bounds() {
