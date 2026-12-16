@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{EditorState, InputEvent, InputState, Position, TextareaState};
+use gpui_kit::component::input::{
+    EditorState, InputEvent, InputState, Position, TabSize, TextareaState,
+};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
@@ -2049,6 +2051,10 @@ impl OveWorkbench {
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(lang)
+                .tab_size(TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                })
                 .line_number(true)
                 .soft_wrap(true)
                 .searchable(true)
